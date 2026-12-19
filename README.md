@@ -1,6 +1,6 @@
 # godot-save-doctor
 
-[English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md)
+[English](https://github.com/sik8h/godot-save-doctor/blob/main/README.md) · [한국어](https://github.com/sik8h/godot-save-doctor/blob/main/README.ko.md) · [日本語](https://github.com/sik8h/godot-save-doctor/blob/main/README.ja.md) · [简体中文](https://github.com/sik8h/godot-save-doctor/blob/main/README.zh-CN.md) · [Español](https://github.com/sik8h/godot-save-doctor/blob/main/README.es.md)
 
 An offline CLI that inspects Godot save files: it checks them against a
 schema, previews rule-based migrations, ranks recovery candidates when
@@ -483,7 +483,7 @@ names.
 
 ## What it checks
 
-Findings carry a check code (`GSD001`–`GSD041`, table below; at 0.4.1
+Findings carry a check code (`GSD001`–`GSD041`, table below; at 0.4.2
 the table may still change) and a severity of `error`, `warning`, or
 `info`. Categories include:
 
@@ -721,6 +721,38 @@ The repository root also ships a composite GitHub Action that runs
 | `baseline` | Optional path to a baseline JSON file; recorded findings are suppressed and counted in the summary |
 | `config` | Optional path to a config JSON file; the inputs above take precedence over its values |
 
+Inputs are passed through environment variables, never interpolated
+into the shell script, and `paths` entries are handed to the tool
+after a `--` separator, so a path that looks like an option (for
+example `--fail-on`) is treated as a file path and cannot weaken
+the check or write files. Even so, do not feed untrusted text
+(such as a pull-request title) into these inputs.
+
+### pre-commit
+
+A pre-commit hook is also provided:
+
+```yaml
+- repo: https://github.com/sik8h/godot-save-doctor
+  rev: main
+  hooks:
+    - id: godot-save-doctor
+      args: [--schema, schema.json, --fail-on, warning]
+      files: ^saves/
+```
+
+Extra `check` options go in `args`. By default the hook matches
+every `.json`, `.cfg`, and `.tres` file (including backup
+suffixes, case-insensitively), so narrow it with `files:` to your
+save fixtures; unrelated JSON such as a commented tsconfig would
+otherwise be reported as corrupt. Note the trade-off: because
+`args` must stay usable, the hook cannot put a `--` separator
+before the filenames pre-commit appends, so a committed file
+whose name looks like an option (for example
+`--config=evil.json`) would be parsed as an option. Do not run
+this hook on untrusted filenames; use the GitHub Action above
+(which does use `--`) for pull-request content.
+
 ## Limitations
 
 - Text formats only (JSON, ConfigFile `.cfg`, `.tres`). Binary saves
@@ -748,4 +780,4 @@ The repository root also ships a composite GitHub Action that runs
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](https://github.com/sik8h/godot-save-doctor/blob/main/LICENSE).

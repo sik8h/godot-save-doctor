@@ -1,5 +1,5 @@
 include README.md README.ko.md README.ja.md README.zh-CN.md README.es.md
-include LICENSE CHANGELOG.md CONTRIBUTING.md
+include LICENSE CHANGELOG.md CONTRIBUTING.md SECURITY.md
 include action.yml .pre-commit-hooks.yaml
 recursive-include example *
 recursive-include tests *.py

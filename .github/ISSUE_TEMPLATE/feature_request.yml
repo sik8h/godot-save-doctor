@@ -9,8 +9,9 @@ body:
         ## Scope reminder
 
         godot-save-doctor inspects **text** save formats only: JSON,
-        ConfigFile (`.cfg`), and `.tres` text resources. Binary formats
-        such as `.res` are reported as unsupported, not parsed.
+        ConfigFile (`.cfg`), and `.tres` text resources. Binary `.res`
+        files get bounded header diagnostics only; the body is never
+        parsed. Other binary formats are reported as unsupported.
 
         The tool also does **not** repair saves automatically. `triage`
         ranks recovery candidates with reasons, and `migrate` previews

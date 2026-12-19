@@ -58,7 +58,7 @@ import tempfile
 import time
 from urllib.parse import quote
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"
 TOOL = "godot-save-doctor"
 
 MAX_DEPTH = 100
@@ -230,7 +230,7 @@ _TEXT_SAFE_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t",
                       "\x1b": "\\x1b"}
 
 
-def _text_safe(value):
+def _text_safe(value, keep_crlf=False):
     """Escape control characters for plain-text output.
 
     Paths, key names, and messages can carry save- or
@@ -238,14 +238,22 @@ def _text_safe(value):
     key could repaint the terminal or forge extra report lines
     (e.g. a fake "summary:" line).  Text output therefore shows
     C0/C1 controls, DEL, bidi overrides, line/paragraph separators,
-    and lone surrogates as visible escapes.  JSON, HTML, SARIF, and
-    GitHub formats keep their own escaping and are unchanged.
+    and lone surrogates as visible escapes.  HTML and GitHub
+    annotation output apply the same visible escaping (on top of
+    their own markup/workflow-command escaping) so a raw ESC or
+    bidi override cannot reach a CI log terminal or visually
+    disguise text in a rendered report; JSON and SARIF keep the
+    exact strings inside JSON string escaping.  ``keep_crlf``
+    leaves CR/LF raw for callers that percent-encode them next
+    (GitHub workflow commands).
     """
     text = str(value)
     out = []
     for ch in text:
         code = ord(ch)
-        if ch in _TEXT_SAFE_ESCAPES:
+        if keep_crlf and ch in ("\r", "\n"):
+            out.append(ch)
+        elif ch in _TEXT_SAFE_ESCAPES:
             out.append(_TEXT_SAFE_ESCAPES[ch])
         elif code < 0x20 or 0x7F <= code <= 0x9F \
                 or 0x202A <= code <= 0x202E \
@@ -3621,7 +3629,9 @@ def print_findings(findings, indent="  "):
 
 
 def _github_escape(text, property_value=False):
-    text = (str(text).replace("%", "%25")
+    # Visible-escape controls/bidi first (CI logs are terminals);
+    # CR/LF stay raw here so they become %0D/%0A below.
+    text = (_text_safe(text, keep_crlf=True).replace("%", "%25")
             .replace("\r", "%0D").replace("\n", "%0A"))
     if property_value:
         text = text.replace(":", "%3A").replace(",", "%2C")
@@ -3868,8 +3878,13 @@ _BADGE_CLASSES = frozenset((
 
 
 def _esc(text):
-    """Escape a dynamic string for HTML text/attribute contexts."""
-    return html.escape(_clean_text(text), quote=True)
+    """Escape a dynamic string for HTML text/attribute contexts.
+
+    Control characters, bidi overrides, and line/paragraph
+    separators become visible escapes (as in text output) before
+    markup escaping, so they cannot visually disguise report text.
+    """
+    return html.escape(_text_safe(text), quote=True)
 
 
 def _badge(text, cls):

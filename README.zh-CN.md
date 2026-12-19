@@ -1,6 +1,6 @@
 # godot-save-doctor
 
-[English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md)
+[English](https://github.com/sik8h/godot-save-doctor/blob/main/README.md) · [한국어](https://github.com/sik8h/godot-save-doctor/blob/main/README.ko.md) · [日本語](https://github.com/sik8h/godot-save-doctor/blob/main/README.ja.md) · [简体中文](https://github.com/sik8h/godot-save-doctor/blob/main/README.zh-CN.md) · [Español](https://github.com/sik8h/godot-save-doctor/blob/main/README.es.md)
 
 一个离线检查 Godot 存档文件的 CLI：按架构（schema）检查存档、
 预览基于规则的迁移，在存在多个存档或备份文件时对恢复候选排序、
@@ -402,7 +402,7 @@ Variant、其他样本中是普通值的字段会放宽为 `any`。带错误或�
 
 ## 检查内容
 
-每条发现都带有检查代码（`GSD001`–`GSD041`，见下表；0.4.1 阶段
+每条发现都带有检查代码（`GSD001`–`GSD041`，见下表；0.4.2 阶段
 代码表仍可能变化）和严重程度（`error`、`warning` 或 `info`）。
 类别包括：
 
@@ -624,6 +624,26 @@ godot-save-doctor check save-v2.json --schema schema-v2.json
 | `baseline` | 可选。基线 JSON 文件路径；记录的发现会被抑制并在摘要中计数 |
 | `config` | 可选。配置 JSON 文件路径；上述输入优先于其中的值 |
 
+输入通过环境变量传递，绝不直接拼进 shell 脚本；`paths` 的每一项
+都放在 `--` 分隔符之后传给工具，因此形如 `--fail-on` 的路径也会
+被当作文件路径，无法削弱检查或写入文件。即便如此，也不要把
+PR 标题等不可信文本喂给这些输入。
+
+### pre-commit
+
+还提供 pre-commit 钩子：
+
+```yaml
+- repo: https://github.com/sik8h/godot-save-doctor
+  rev: main
+  hooks:
+    - id: godot-save-doctor
+      args: [--schema, schema.json, --fail-on, warning]
+      files: ^saves/
+```
+
+额外的 `check` 选项放在 `args` 中。默认匹配所有 `.json`、`.cfg`、`.tres` 文件（包括备份后缀，不区分大小写），请用 `files:` 缩小到存档夹具目录；带注释的 tsconfig 等无关 JSON 否则会被报告为损坏。注意取舍：为了让 `args` 可用，无法在 pre-commit 追加的文件名之前放 `--` 分隔符，因此形如 `--config=evil.json` 的文件名会被解析为选项。不要对不可信文件名使用此钩子；拉取请求内容请使用上面带 `--` 的 GitHub Action。
+
 ## 限制
 
 - 仅支持文本格式（JSON、ConfigFile `.cfg`、`.tres`）。二进制存档
@@ -646,4 +666,4 @@ godot-save-doctor check save-v2.json --schema schema-v2.json
 
 ## 许可证
 
-MIT。见 [LICENSE](LICENSE)。
+MIT。见 [LICENSE](https://github.com/sik8h/godot-save-doctor/blob/main/LICENSE)。

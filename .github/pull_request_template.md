@@ -25,10 +25,13 @@ Confirm each item still holds after your change:
 
 - [ ] No command modifies the original save file. `migrate --output`
       still refuses the original path, even with `--force`.
-- [ ] Reports print key paths only, never save values (values from the
-      user's own rules file are the only exception).
+- [ ] Reports print key paths only, never save values. The only
+      exceptions are explicit opt-ins: values from the user's own
+      rules file in a migration preview, `diff --show-values`, and
+      `init-rules --copy-values` — none enabled by config or default.
 - [ ] Binary or unsupported input is reported as a finding, not a crash
-      or traceback.
+      or traceback. `.res` gets header diagnostics only
+      (`GSD006`/`GSD040`/`GSD041`); the body is never parsed.
 - [ ] Nothing here claims automatic repair. `triage` ranks candidates
       with reasons; the decision stays with the user.
 - [ ] No original save files, real values, or secrets in code, tests,
@@ -38,7 +41,8 @@ Confirm each item still holds after your change:
 
 <!-- Paste the exact commands and their results. -->
 
-- [ ] `python -m unittest discover -s tests -v` passes
+- [ ] `python3 -m unittest discover -s tests -v` passes
+      (`python -m unittest discover -s tests -v` on Windows)
       (state the test count: ___ tests)
 - [ ] New behavior has a test that fails without this change
 - [ ] Example files under `example/` still behave as documented

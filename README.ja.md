@@ -1,6 +1,6 @@
 # godot-save-doctor
 
-[English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md)
+[English](https://github.com/sik8h/godot-save-doctor/blob/main/README.md) · [한국어](https://github.com/sik8h/godot-save-doctor/blob/main/README.ko.md) · [日本語](https://github.com/sik8h/godot-save-doctor/blob/main/README.ja.md) · [简体中文](https://github.com/sik8h/godot-save-doctor/blob/main/README.zh-CN.md) · [Español](https://github.com/sik8h/godot-save-doctor/blob/main/README.es.md)
 
 Godot のセーブファイルをオフラインで検査する CLI です。スキーマに
 対するチェック、ルールベースのマイグレーションのプレビュー、複数の
@@ -470,7 +470,7 @@ bash と zsh では選択肢オプションの等号形式（例: `--format=json
 
 ## チェック内容
 
-指摘にはチェックコード（`GSD001`〜`GSD041`、下表。0.4.1 のため表は
+指摘にはチェックコード（`GSD001`〜`GSD041`、下表。0.4.2 のため表は
 変わる場合がある）と重大度（`error`、`warning`、`info`）が付きます。
 カテゴリは次のとおりです。
 
@@ -704,6 +704,28 @@ godot-save-doctor check save-v2.json --schema schema-v2.json
 | `baseline` | 任意。ベースライン JSON ファイルのパス。記録された指摘は抑制され、要約に件数が表示されます |
 | `config` | 任意。設定 JSON ファイルのパス。上記の入力が設定ファイルの値より優先されます |
 
+入力はシェルスクリプトに直接埋め込まず環境変数で渡し、`paths`
+の各項目は `--` 区切りの後ろでツールに渡されるため、`--fail-on`
+のようにオプションに見えるパスもファイルパスとして扱われ、
+チェックを弱めたりファイルを書いたりできません。それでも、
+PR タイトルのような信頼できないテキストをこれらの入力に
+渡さないでください。
+
+### pre-commit
+
+pre-commit フックも提供しています。
+
+```yaml
+- repo: https://github.com/sik8h/godot-save-doctor
+  rev: main
+  hooks:
+    - id: godot-save-doctor
+      args: [--schema, schema.json, --fail-on, warning]
+      files: ^saves/
+```
+
+追加の `check` オプションは `args` に入れます。既定ではすべての `.json`・`.cfg`・`.tres` ファイル（バックアップ接尾辞含む、大文字小文字を区別しない）に一致するので、`files:` でセーブフィクスチャに絞ってください。コメント付き tsconfig のような無関係な JSON が破損として報告されることがあります。トレードオフに注意: `args` を使えるようにするため、pre-commit が後ろに付けるファイル名の前に `--` 区切りを置けず、`--config=evil.json` のようなオプション形式のファイル名はオプションとして解釈されます。信頼できないファイル名にはこのフックを使わず、プルリクエストの内容には `--` を使う上記の GitHub Action を使ってください。
+
 ## 制限事項
 
 - テキスト形式のみ対応（JSON、ConfigFile `.cfg`、`.tres`）。バイナリ
@@ -731,4 +753,4 @@ godot-save-doctor check save-v2.json --schema schema-v2.json
 
 ## ライセンス
 
-MIT。[LICENSE](LICENSE) を参照してください。
+MIT。[LICENSE](https://github.com/sik8h/godot-save-doctor/blob/main/LICENSE) を参照してください。

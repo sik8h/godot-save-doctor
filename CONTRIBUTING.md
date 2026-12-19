@@ -10,13 +10,17 @@ Thanks for your interest in godot-save-doctor.
   writes only to a new `--output` file, and writing over the original
   stays refused even with `--force`.
 - Never print save values. Reports contain file paths, check codes, line
-  numbers, and key paths only. The one exception is a migration preview
-  showing values that come from the user's own rules file.
+  numbers, and key paths only. The only exceptions are explicit opt-ins:
+  a migration preview showing values from the user's own rules file,
+  `diff --show-values`, and `init-rules --copy-values`. None of these
+  may be enabled by a config file or become a default.
 - Do not oversell recovery. `triage` ranks candidates and explains why;
   it does not repair, merge, or restore files, and documentation must
   not claim otherwise.
-- Text formats only (JSON, ConfigFile `.cfg`, `.tres`). Binary formats
-  are reported as unsupported; support for a binary format needs an
+- Text formats only (JSON, ConfigFile `.cfg`, `.tres`). Binary `.res`
+  files get bounded header diagnostics only (`GSD006`/`GSD040`/`GSD041`,
+  `binary_resource` metadata); the body is never parsed. Other binary
+  formats are reported as unsupported. Parsing a binary body needs an
   issue first, with sample files and a parsing plan.
 - Keep the five READMEs (`README.md`, `README.ko.md`, `README.ja.md`,
   `README.zh-CN.md`, `README.es.md`) in sync: same structure, same

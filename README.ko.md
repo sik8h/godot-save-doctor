@@ -1,6 +1,6 @@
 # godot-save-doctor
 
-[English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md)
+[English](https://github.com/sik8h/godot-save-doctor/blob/main/README.md) · [한국어](https://github.com/sik8h/godot-save-doctor/blob/main/README.ko.md) · [日本語](https://github.com/sik8h/godot-save-doctor/blob/main/README.ja.md) · [简体中文](https://github.com/sik8h/godot-save-doctor/blob/main/README.zh-CN.md) · [Español](https://github.com/sik8h/godot-save-doctor/blob/main/README.es.md)
 
 Godot 저장 파일을 오프라인으로 검사하는 CLI입니다. 스키마 기준으로
 저장 파일을 검사하고, 규칙 기반 마이그레이션을 미리 보여 주고, 저장
@@ -446,7 +446,7 @@ ext/sub 리소스 섹션 변경은 제외하고 표준 오류에 건수를 알�
 
 ## 검사 항목
 
-발견 항목에는 검사 코드(`GSD001`~`GSD041`, 아래 표. 0.4.1이라 표는
+발견 항목에는 검사 코드(`GSD001`~`GSD041`, 아래 표. 0.4.2이라 표는
 바뀔 수 있음)와 심각도(`error`, `warning`, `info`)가 붙습니다. 범주는
 다음과 같습니다.
 
@@ -673,6 +673,27 @@ godot-save-doctor check save-v2.json --schema schema-v2.json
 | `baseline` | 선택. 기준선 JSON 파일 경로. 기록된 발견은 억제되고 요약에 개수가 표시됩니다 |
 | `config` | 선택. 설정 JSON 파일 경로. 위 입력이 설정 파일 값보다 우선합니다 |
 
+입력은 셸 스크립트에 직접 끼워 넣지 않고 환경 변수로 전달하며,
+`paths` 항목은 `--` 구분자 뒤에 도구로 넘기므로 `--fail-on`처럼
+옵션으로 보이는 경로도 파일 경로로 처리돼 검사를 약화하거나
+파일을 쓸 수 없습니다. 그래도 PR 제목 같은 비신뢰 텍스트를
+이 입력에 넣지 마세요.
+
+### pre-commit
+
+pre-commit 훅도 제공합니다.
+
+```yaml
+- repo: https://github.com/sik8h/godot-save-doctor
+  rev: main
+  hooks:
+    - id: godot-save-doctor
+      args: [--schema, schema.json, --fail-on, warning]
+      files: ^saves/
+```
+
+추가 `check` 옵션은 `args`에 넣습니다. 기본값은 모든 `.json`·`.cfg`·`.tres` 파일(백업 접미사 포함, 대소문자 무관)에 매칭되므로 `files:`로 저장 픽스처 폴더로 좁히세요. 주석 있는 tsconfig 같은 무관한 JSON이 손상으로 보고될 수 있습니다. 트레이드오프 주의: `args`를 쓸 수 있어야 해서 pre-commit이 뒤에 붙이는 파일명 앞에 `--` 구분자를 넣을 수 없으므로, `--config=evil.json`처럼 옵션 형태인 파일명은 옵션으로 해석됩니다. 신뢰할 수 없는 파일명에는 이 훅을 쓰지 말고, 풀 리퀘스트 내용에는 `--`를 쓰는 위 GitHub Action을 쓰세요.
+
 ## 한계
 
 - 텍스트 형식만 지원합니다(JSON, ConfigFile `.cfg`, `.tres`). 바이너리
@@ -699,4 +720,4 @@ godot-save-doctor check save-v2.json --schema schema-v2.json
 
 ## 라이선스
 
-MIT. [LICENSE](LICENSE)를 참조하세요.
+MIT. [LICENSE](https://github.com/sik8h/godot-save-doctor/blob/main/LICENSE)를 참조하세요.

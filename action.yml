@@ -56,10 +56,12 @@ runs:
         GSD_SCRIPT: ${{ github.action_path }}/godot_save_doctor.py
       run: |
         set -f
+        # Strip CR so CRLF-separated paths do not keep a trailing \r.
+        GSD_PATHS=$(printf '%s' "$GSD_PATHS" | tr -d '\r')
         # Intentional word splitting for the whitespace-separated paths.
         # shellcheck disable=SC2206
         paths=($GSD_PATHS)
-        args=(check "${paths[@]}" --format github)
+        args=(check --format github)
         if [ -n "$GSD_FAIL_ON" ]; then
           args+=(--fail-on "$GSD_FAIL_ON")
         fi
@@ -72,4 +74,8 @@ runs:
         if [ -n "$GSD_CONFIG" ]; then
           args+=(--config "$GSD_CONFIG")
         fi
+        # Paths go last, behind --, so a path that looks like an option
+        # (for example --fail-on) is treated as a file path, never as
+        # a flag that could weaken the check or write files.
+        args+=(-- "${paths[@]}")
         python "$GSD_SCRIPT" "${args[@]}"

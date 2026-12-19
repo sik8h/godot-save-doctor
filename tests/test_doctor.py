@@ -150,7 +150,7 @@ class TestMeta(DoctorTestCase):
     def test_version(self):
         proc = run_cli("--version")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("0.4.1", proc.stdout)
+        self.assertIn("0.4.2", proc.stdout)
 
     def test_help_lists_commands(self):
         proc = run_cli("--help")
@@ -2716,6 +2716,23 @@ class TestGithubFormat(DoctorTestCase):
         proc = run_cli("triage", "--format", "github", path)
         self.assertEqual(proc.returncode, 2)
 
+    def test_annotation_escapes_control_and_bidi_characters(self):
+        # Regression: ESC/bidi/U+2028/U+0085 in a key (and path)
+        # reached CI logs raw; only CR/LF were percent-encoded.
+        key = "\x1b[31mRED\u202eevil\u2028line\u0085next\nfake"
+        path = self.write_json("\x1b[31m\u202esave.json", {key: 1})
+        schema = self.write_json("schema.json", {
+            "unknown_keys": "error", "known_keys": []})
+        proc = run_cli("check", "--format", "github",
+                       "--schema", schema, path)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        for raw in ("\x1b", "\u202e", "\u2028", "\u0085"):
+            self.assertNotIn(raw, proc.stdout)
+        self.assertIn("\\x1b[31mRED\\u202eevil\\u2028line\\x85next"
+                      "%0Afake", proc.stdout)
+        self.assertIn("file=", proc.stdout)
+        self.assertIn("\\x1b[31m\\u202esave.json", proc.stdout)
+
 
 class TestSarifFormat(DoctorTestCase):
     def check_sarif(self, *args):
@@ -3225,6 +3242,24 @@ class TestHtmlFormat(DoctorTestCase):
         self.assertNotIn("<script>alert", proc.stdout)
         self.assertNotIn("<script>key", proc.stdout)
         self.assertIn("&lt;script&gt;", proc.stdout)
+
+    def test_control_and_bidi_characters_are_visible_escapes(self):
+        # Regression: ESC/bidi/U+2028/U+0085 in a key or filename
+        # were emitted raw into HTML, where a bidi override can
+        # visually disguise report text.
+        key = "\x1b[31mRED\u202eevil\u2028line\u0085next"
+        path = self.write_json("\x1b[31m\u202esave.json", {key: 1})
+        schema = self.write_json("schema.json", {
+            "unknown_keys": "error", "known_keys": []})
+        for proc in (self.check_html("--schema", schema, path),
+                     self.triage_html("--schema", schema, path),
+                     run_cli("report", "--format", "html",
+                             "--schema", schema, path)):
+            for raw in ("\x1b", "\u202e", "\u2028", "\u0085"):
+                self.assertNotIn(raw, proc.stdout)
+            self.assertIn("\\x1b[31mRED\\u202eevil\\u2028line\\x85next",
+                          proc.stdout)
+            self.assertIn("\\x1b[31m\\u202esave.json", proc.stdout)
 
     def test_values_never_printed_check_and_triage(self):
         secret = "SECRET-TOKEN-9f27-do-not-print"
@@ -5438,7 +5473,7 @@ elif _mode == "replace":
         self.write_json("save.json", save)
         self.write_json("schema.json", SCHEMA)
         self.write_json("base.json", {
-            "tool": "godot-save-doctor", "version": "0.4.1",
+            "tool": "godot-save-doctor", "version": "0.4.2",
             "findings": [{"path": "Save.json", "code": "GSD022",
                           "key": "player.hp", "severity": "error"}]})
         proc = self.run_patched(

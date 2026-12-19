@@ -3,4 +3,4 @@
   description: Check Godot save files (JSON, ConfigFile, .tres, including .bak/.old/.tmp backups) for corruption.
   entry: godot-save-doctor check
   language: python
-  files: \.(json|cfg|tres)(\.(corrupt\.)?(bak|old|tmp))?$
+  files: (?i)\.(json|cfg|tres)(\.(corrupt\.)?(bak|old|tmp))*$

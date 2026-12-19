@@ -1,6 +1,6 @@
 # godot-save-doctor
 
-[English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md)
+[English](https://github.com/sik8h/godot-save-doctor/blob/main/README.md) · [한국어](https://github.com/sik8h/godot-save-doctor/blob/main/README.ko.md) · [日本語](https://github.com/sik8h/godot-save-doctor/blob/main/README.ja.md) · [简体中文](https://github.com/sik8h/godot-save-doctor/blob/main/README.zh-CN.md) · [Español](https://github.com/sik8h/godot-save-doctor/blob/main/README.es.md)
 
 Una CLI sin conexión que inspecciona archivos de guardado de Godot: los
 comprueba contra un esquema, previsualiza migraciones basadas en
@@ -523,7 +523,7 @@ sugieren nombres de archivo.
 ## Qué comprueba
 
 Los hallazgos llevan un código de comprobación (`GSD001`–`GSD041`,
-tabla siguiente; en 0.4.1 la tabla aún puede cambiar) y una severidad
+tabla siguiente; en 0.4.2 la tabla aún puede cambiar) y una severidad
 `error`, `warning` o `info`. Las categorías incluyen:
 
 - Archivos vacíos, contenido binario / bytes NUL, UTF-8 no válido, un
@@ -772,6 +772,29 @@ La raíz del repositorio también incluye una GitHub Action compuesta
 | `baseline` | Opcional. Ruta a un archivo JSON de línea base; los hallazgos registrados se suprimen y se cuentan en el resumen |
 | `config` | Opcional. Ruta a un archivo JSON de configuración; las entradas anteriores tienen prioridad sobre sus valores |
 
+Las entradas se pasan por variables de entorno, nunca se interpolan
+en el script de shell, y cada entrada de `paths` se entrega a la
+herramienta tras un separador `--`, de modo que una ruta que parece
+una opción (por ejemplo `--fail-on`) se trata como ruta de archivo
+y no puede debilitar la comprobación ni escribir archivos. Aun así,
+no pases texto no confiable (como el título de un PR) a estas
+entradas.
+
+### pre-commit
+
+También se ofrece un hook de pre-commit:
+
+```yaml
+- repo: https://github.com/sik8h/godot-save-doctor
+  rev: main
+  hooks:
+    - id: godot-save-doctor
+      args: [--schema, schema.json, --fail-on, warning]
+      files: ^saves/
+```
+
+Las opciones extra de `check` van en `args`. Por defecto coincide con todos los archivos `.json`, `.cfg` y `.tres` (incluidos sufijos de copia, sin distinguir mayúsculas), así que acótalo con `files:` a tus fixtures de guardado; un JSON ajeno como un tsconfig con comentarios se reportaría como corrupto. Ten en cuenta el compromiso: para que `args` siga siendo usable, no se puede poner un separador `--` antes de los nombres que pre-commit añade, así que un archivo llamado como una opción (por ejemplo `--config=evil.json`) se interpretaría como opción. No uses este hook con nombres no confiables; para contenido de pull requests usa la GitHub Action anterior, que sí usa `--`.
+
 ## Limitaciones
 
 - Solo formatos de texto (JSON, ConfigFile `.cfg`, `.tres`). Los
@@ -802,4 +825,4 @@ La raíz del repositorio también incluye una GitHub Action compuesta
 
 ## Licencia
 
-MIT. Consulta [LICENSE](LICENSE).
+MIT. Consulta [LICENSE](https://github.com/sik8h/godot-save-doctor/blob/main/LICENSE).

@@ -5,7 +5,54 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.4.1] - 2026-12-19
+## [0.4.2] - 2026-12-20
+
+### Changed
+
+- Package metadata: the PyPI summary is now a single shorter
+  sentence, keywords add `configfile`, `tres`, `diff`, and
+  `triage` (matching the repository topics), and project URLs
+  add Changelog and Security links.
+- README language-switcher and `LICENSE` links in all five
+  READMEs are now absolute GitHub URLs, so they keep working
+  when the README is rendered outside the repository (for
+  example on PyPI) as well as on GitHub.
+
+### Fixed
+
+- The pre-commit hook file pattern now matches
+  case-insensitively and allows repeated backup suffixes
+  (`save.JSON`, `save.json.bak.bak`), matching what the tool
+  itself accepts. All five READMEs now document pre-commit
+  usage, including narrowing with `files:` and the filename
+  argument-injection trade-off (no `--` separator, so option
+  shaped filenames are parsed as options; use the GitHub Action
+  for untrusted content).
+- The composite GitHub Action now passes `paths` entries after a
+  `--` separator (options first), so a path that looks like an
+  option (for example `--fail-on never` or `--write-baseline`)
+  is treated as a file path and cannot weaken the CI gate or
+  write files; CR characters are stripped so CRLF-separated
+  paths work. All five READMEs document this.
+- HTML and GitHub annotation output now show control
+  characters, bidi overrides, and line/paragraph separators
+  (including U+2028 and U+0085) in paths, keys, and messages as
+  visible escapes, matching text output. Previously a raw ESC
+  or bidi override in a key or filename reached CI logs and
+  rendered HTML reports unchanged; GitHub CR/LF percent-encoding
+  (`%0D`/`%0A`) is unchanged.
+
+### Documentation
+
+- Contribution docs now match the tool: `CONTRIBUTING.md` and the
+  pull-request template list the explicit value-printing opt-ins
+  (`diff --show-values`, `init-rules --copy-values`) alongside
+  rules-file values, describe `.res` header diagnostics instead of
+  plain "unsupported", and the bug-report template gained a `.res`
+  input-format option. Added `SECURITY.md` with the reporting
+  route, supported versions, and the no-save-values principle.
+
+## [0.4.1] - 2026-12-20
 
 ### Added
 
