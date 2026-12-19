@@ -4,8 +4,9 @@
 
 Godot のセーブファイルをオフラインで検査する CLI です。スキーマに
 対するチェック、ルールベースのマイグレーションのプレビュー、複数の
-セーブ／バックアップファイルがある場合の復旧候補の順位付けと、
-2 つのセーブファイルのキーパス比較を行います。CI、カスタマーサポート、ゲームを実行せずにプレイヤーのセーブ
+セーブ／バックアップファイルがある場合の復旧候補の順位付け、
+スロットごとの概要 `report`、2 つのセーブファイルのキーパス比較を
+行います。CI、カスタマーサポート、ゲームを実行せずにプレイヤーのセーブ
 ファイルを調べる用途を想定しています。
 
 本ツールは非公式であり、Godot プロジェクトとの提携や承認はありません。
@@ -91,7 +92,7 @@ godot-save-doctor --help
 | `--fail-on error\|warning\|never` | 終了コード 1 になる最低の重大度（デフォルト `error`） |
 | `--max-file-mb N` | `N` MB より大きいファイルを報告（デフォルト `16`。上限超過は警告してパースを続け、64MB 超過はエラーでパースしない） |
 | `--project-root DIR` | `.tres` の `ext_resource` に書かれた `res://` パスが `DIR` 配下に存在するか確認 |
-| `--checksum auto\|off` | チェックサムサイドカー（`<file>.sha256` / `<file>.md5`）があれば検証（デフォルト `auto`）。`migrate`・`triage`・`report`・`diff` にもあります |
+| `--checksum auto\|off` | チェックサムサイドカー（`<file>.sha256` / `<file>.md5`）があれば検証（デフォルト `auto`）。`migrate`・`triage`・`report`・`diff`・`init-schema`・`init-rules` にもあります |
 | `--config FILE` | 設定 JSON ファイルから設定を読む（下記参照。`migrate`・`triage`・`report`・`diff` でも可） |
 | `--baseline FILE` | ベースライン `FILE` に記録された既知の指摘を抑制（`check` 専用、下記参照） |
 | `--write-baseline FILE` | 現在の指摘をベースライン `FILE` に記録（有効＋抑制済み、終了コードは有効な指摘基準のまま） |
@@ -283,7 +284,10 @@ JSON 要約に `candidates_total`、`candidates_shown`、
 
 セーブの横にチェックサムサイドカー（ファイル名全体に `.sha256` か
 `.md5` を付けたもの。例: `save.json.sha256`）があれば、`check`・
-`migrate`・`triage` が自動で検証します（`--checksum off` で無効化）。
+`migrate`・`triage`・`report`・`diff` が自動で検証します
+（`--checksum off` で無効化）。`init-schema` と `init-rules` も
+サンプルのサイドカーを検証し、チェックサム不一致のサンプルは
+`--checksum off` がなければ拒否します。
 coreutils 形式（`<hex>  save.json`）と hex のみの形式の両方を受け付け、
 ハッシュはディスク上のバイト列そのままで計算します。サイドカーが
 なくても指摘にはならず、拡張子を置き換えた `save.sha256` のような
@@ -350,7 +354,9 @@ CSS のみ、`default-src 'none'` の Content-Security-Policy 付き）。
 なしで収まり、印刷にも適しています。セーブ値とチェックサムの
 ダイジェストは決して含まれません。ファイルパスはコマンドラインで
 指定したとおりに表示されるため、共有する前に確認してください。
-`migrate` は `html` 形式を拒否します（終了コード 2）。
+`migrate` は `html` 形式を拒否し（終了コード 2）、`diff` には
+`html` の選択肢自体がないため（`text` と `json` のみ）、指定すると
+使用法エラーになります（終了コード 2）。
 
 ### 設定ファイル
 
@@ -446,20 +452,25 @@ rename/coerce 候補も知らせます。バージョン段階はスキーマ推
 ### `completion`
 
 `bash`、`zsh`、`fish` 向けのシェル補完スクリプトを表示します。例:
-`godot-save-doctor completion bash`。出力はシェルの慣例に従って保存
-または読み込んでください。
+`godot-save-doctor completion bash`。bash では bash-completion が読み込む
+場所に保存するか、直接読み込んでください。zsh では `compinit` の実行前に
+`fpath` 上のディレクトリに `_godot-save-doctor` として保存するか、
+`compinit` の後に直接読み込んでください。fish では
+`~/.config/fish/completions/godot-save-doctor.fish` として保存してください。
+bash と zsh では選択肢オプションの等号形式（例: `--format=json`）も補完
+され、数値・パターンオプションの値の位置ではファイル名を提案しません。
 
 ### 終了コード
 
 | コード | 意味 |
 | --- | --- |
 | 0 | `--fail-on` の重大度以上の指摘なし（`triage`・`report` では `viable` な候補／スロットが 1 つ以上、`diff` では差分なし、または `--exit-zero` 指定時の差分あり、`check --watch` では Ctrl-C で停止） |
-| 1 | `--fail-on` の重大度以上の指摘あり。`triage`・`report` では `viable` な候補／スロットなし、`migrate` ではバージョン不一致、または書き込み前のスキーマ検証による中止、`diff` では差分あり、またはパース失敗 |
+| 1 | `--fail-on` の重大度以上の指摘あり。`triage`・`report` では `viable` な候補／スロットなし、`migrate` ではバージョン不一致、マイグレーション操作の失敗（`GSD027`）、または書き込み前のスキーマ検証による中止、`diff` では差分あり、またはパース失敗 |
 | 2 | 使用法または入出力エラー（入力ファイルが存在しない場合を含む） |
 
 ## チェック内容
 
-指摘にはチェックコード（`GSD001`〜`GSD041`、下表。0.4.0 のため表は
+指摘にはチェックコード（`GSD001`〜`GSD041`、下表。0.4.1 のため表は
 変わる場合がある）と重大度（`error`、`warning`、`info`）が付きます。
 カテゴリは次のとおりです。
 
@@ -515,7 +526,7 @@ rename/coerce 候補も知らせます。バージョン段階はスキーマ推
 | `GSD030` | warning | 不正な uid |
 | `GSD031` | error / warning | `[resource]` セクションなし・重複 |
 | `GSD032` | warning | ext/sub リソースの id 欠落 |
-| `GSD033` | error | セクション外のプロパティ |
+| `GSD033` | error | セクション外のプロパティ、または `[gd_resource]`/`[ext_resource]` ヘッダー下のプロパティ（そのヘッダーにプロパティ本体はない） |
 | `GSD034` | warning | 未知の ExtResource/SubResource 参照 |
 | `GSD035` | error | チェックサムサイドカー不一致（セーブ破損かサイドカーが古い可能性） |
 | `GSD036` | warning | チェックサムサイドカー形式エラー、検証不可 |
@@ -587,6 +598,10 @@ summary: {files, errors, warnings, infos, suppressed}}`。
   破滅的バックトラッキングを起こしやすい形（`(a+)+` のような入れ子
   量指定子、`(a|aa)+` のような曖昧な量指定選択肢）は実行せず、
   スキーマの使用法エラー（終了コード 2）として拒否します。
+  10000 文字を超える文字列は、マッチング時間を抑えるため
+  `pattern` と照合せず、代わりにパターンを検査しなかった旨の
+  `GSD022` エラーとして報告されるので、長すぎる値が制約を
+  黙って回避することはありません。
 - `unknown_keys` は `"warn"`（警告）、`"error"`、`"ignore"`（省略時の
   デフォルト）のいずれかです。`known_keys` と併用すると、リストにない
   トップレベルキーが報告されます。
@@ -613,6 +628,9 @@ summary: {files, errors, warnings, infos, suppressed}}`。
   32段より深いネストはスキーマ使用法エラー（終了コード2）です。
 
 開始用テンプレートは `godot-save-doctor init-schema` で取得できます。
+`items`/`values` の使用例がリポジトリにあります：
+`example/schema_items_values.json` が `example/save_slots.json`
+（インベントリ配列の要素と動的キーのスロットマップ）を検査します。
 
 ## マイグレーションルール形式
 
@@ -642,6 +660,8 @@ summary: {files, errors, warnings, infos, suppressed}}`。
 `godot-save-doctor init-rules` で取得できます。
 `"draft": true` と表示されたルール（推論した草案）は、確認して
 フィールドを削除するまで `migrate` が拒否します。
+`example/rules_draft.json` はそのような推論草案の例で、
+`example/save_v1.json` と `example/save_v2.json` から生成しました。
 
 例 — まずプレビューし、次に新しいファイルへ書き込みます。
 
@@ -664,6 +684,26 @@ godot-save-doctor check save-v2.json --schema schema-v2.json
 `check` をセーブフィクスチャとマイグレーションルールの回帰ゲートとして
 使えます。
 
+### GitHub Action (`action.yml`)
+
+リポジトリのルートには、`check --format github` を代わりに実行する
+複合（composite）GitHub Action も含まれています。
+
+```yaml
+- uses: sik8h/godot-save-doctor@main
+  with:
+    paths: saves/ example/save_v2.json
+    schema: example/schema.json
+```
+
+| 入力 | 意味 |
+| --- | --- |
+| `paths` | 必須。チェックするセーブファイル／ディレクトリのパスを空白区切りで列挙。ディレクトリは再帰的にスキャンされます。グロブは展開されず、空白を含むパスはここではサポートされません |
+| `schema` | 任意。スキーマ JSON ファイルのパス |
+| `fail-on` | 任意。`error`・`warning`・`never`。空にすると設定ファイルの値、なければツールのデフォルト `error` を使います |
+| `baseline` | 任意。ベースライン JSON ファイルのパス。記録された指摘は抑制され、要約に件数が表示されます |
+| `config` | 任意。設定 JSON ファイルのパス。上記の入力が設定ファイルの値より優先されます |
+
 ## 制限事項
 
 - テキスト形式のみ対応（JSON、ConfigFile `.cfg`、`.tres`）。バイナリ
@@ -681,6 +721,12 @@ godot-save-doctor check save-v2.json --schema schema-v2.json
 - すべてのチェックに合格しても、ゲームの意味上は誤ったファイルの
   場合があります（例：到達不能なゲーム状態にある正常範囲の数値）。
   スキーマはこのリスクを減らしますが、なくしはしません。
+- Windows では、Python で長いパスが有効化されていない場合、
+  従来の 260 文字制限を超えるパスを開けないことがあります。
+  深いセーブフォルダーで使用法エラーが出たら、パスを短くするか
+  長いパスを有効化してください。マイグレーション出力は、元の
+  `.tres`（または JSON/ConfigFile）が CRLF でも常に LF 改行で
+  書き直されます。
 - 実機の Windows ではまだ検証されていません。
 
 ## ライセンス

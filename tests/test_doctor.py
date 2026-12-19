@@ -150,7 +150,7 @@ class TestMeta(DoctorTestCase):
     def test_version(self):
         proc = run_cli("--version")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("0.4.0", proc.stdout)
+        self.assertIn("0.4.1", proc.stdout)
 
     def test_help_lists_commands(self):
         proc = run_cli("--help")
@@ -564,6 +564,139 @@ inventory = PoolStringArray( "potion", "key" )
         proc = run_cli("check", EXAMPLE / "player_godot3.tres")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
+    def test_unknown_section_warns_gsd028(self):
+        path = self.write(
+            "player.tres",
+            '[gd_resource type="Resource" load_steps=1 format=3]\n\n'
+            "[mystery]\nhp = 80\n\n[resource]\nhp = 80\n")
+        proc, report = self.check_json(path)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.codes(report), ["GSD028"])
+        self.assertEqual(self.severities(report), ["warning"])
+        proc, report = self.check_json("--fail-on", "warning", path)
+        self.assertEqual(proc.returncode, 1)
+
+    def test_load_steps_mismatch_warns_gsd029(self):
+        # VALID_TRES has one ext_resource, so load_steps must be 2.
+        text = VALID_TRES.replace("load_steps=2", "load_steps=9")
+        path = self.write("player.tres", text)
+        proc, report = self.check_json(path)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.codes(report), ["GSD029"])
+        self.assertEqual(self.severities(report), ["warning"])
+        proc, report = self.check_json("--fail-on", "warning", path)
+        self.assertEqual(proc.returncode, 1)
+
+    def test_malformed_uid_warns_gsd030(self):
+        text = VALID_TRES.replace('uid="uid://exampleplayersave"',
+                                  'uid="not a uid!!"')
+        path = self.write("player.tres", text)
+        proc, report = self.check_json(path)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.codes(report), ["GSD030"])
+        self.assertEqual(self.severities(report), ["warning"])
+        proc, report = self.check_json("--fail-on", "warning", path)
+        self.assertEqual(proc.returncode, 1)
+
+    def test_missing_resource_section_is_gsd031_error(self):
+        path = self.write(
+            "player.tres",
+            '[gd_resource type="Resource" load_steps=1 format=3]\n')
+        proc, report = self.check_json(path)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(self.codes(report), ["GSD031"])
+        self.assertEqual(self.severities(report), ["error"])
+
+    def test_duplicate_resource_section_warns_gsd031(self):
+        path = self.write(
+            "player.tres",
+            '[gd_resource type="Resource" load_steps=1 format=3]\n\n'
+            "[resource]\nhp = 80\n\n[resource]\nhp = 90\n")
+        proc, report = self.check_json(path)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.codes(report), ["GSD031"])
+        self.assertEqual(self.severities(report), ["warning"])
+        proc, report = self.check_json("--fail-on", "warning", path)
+        self.assertEqual(proc.returncode, 1)
+
+    def test_property_outside_any_section_is_gsd033_error(self):
+        path = self.write(
+            "player.tres",
+            "hp = 80\n"
+            '[gd_resource type="Resource" load_steps=1 format=3]\n\n'
+            "[resource]\nhp = 80\n")
+        proc, report = self.check_json(path)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("GSD033", self.codes(report))
+        finding = self.findings(report)[self.codes(report).index("GSD033")]
+        self.assertEqual(finding["severity"], "error")
+        self.assertEqual(finding["line"], 1)
+
+    def test_property_under_gd_resource_header_is_gsd033_error(self):
+        # [gd_resource] carries attributes only; a property under it
+        # is never read by Godot and must not pass silently.
+        path = self.write(
+            "player.tres",
+            '[gd_resource type="Resource" load_steps=1 format=3]\n'
+            "hp = 80\n"
+            "inventory = [\n"
+            '"potion",\n'
+            "]\n\n"
+            "[resource]\nmp = 10\n")
+        proc, report = self.check_json(path)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertEqual(self.codes(report), ["GSD033", "GSD033"])
+        self.assertEqual(self.severities(report), ["error", "error"])
+        findings = self.findings(report)
+        self.assertEqual([f["line"] for f in findings], [2, 3])
+        self.assertEqual([f["key"] for f in findings],
+                         ["hp", "inventory"])
+
+    def test_property_under_ext_resource_header_is_gsd033_error(self):
+        path = self.write(
+            "player.tres",
+            '[gd_resource type="Resource" load_steps=2 format=3]\n\n'
+            '[ext_resource type="Script" '
+            'path="res://scripts/player_save.gd" id="1_abcd"]\n'
+            "hp = 80\n\n"
+            "[resource]\n"
+            'script = ExtResource("1_abcd")\nmp = 10\n')
+        proc, report = self.check_json(path)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertEqual(self.codes(report), ["GSD033"])
+        self.assertEqual(self.severities(report), ["error"])
+        finding = self.findings(report)[0]
+        self.assertEqual(finding["line"], 4)
+        self.assertEqual(finding["key"], "hp")
+
+    def test_sub_resource_properties_still_pass(self):
+        path = self.write(
+            "player.tres",
+            '[gd_resource type="Resource" load_steps=2 format=3]\n\n'
+            '[sub_resource type="Resource" id="Resource_1"]\n'
+            "hp = 80\n\n"
+            "[resource]\n"
+            'inner = SubResource("Resource_1")\nmp = 10\n')
+        proc, report = self.check_json(path)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.codes(report), [])
+
+
+
+    def test_bare_word_value_not_quoted_in_finding(self):
+        path = self.write("leak.tres", '[gd_resource type="Resource" format=3]\n\n'
+                          '[resource]\nsecret_note = SENTINEL_SECRET_9f3k2\n')
+        for fmt in ("text", "json"):
+            proc = run_cli("check", "--format", fmt, path)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("GSD014", proc.stdout)
+            self.assertNotIn("SENTINEL_SECRET_9f3k2", proc.stdout)
+        path2 = self.write("leak2.tres", '[gd_resource type="Resource" format=3]\n\n'
+                           '[resource]\nx = SENTINEL_SECRET_9f3k2(1 2)\n')
+        proc = run_cli("check", path2)
+        self.assertEqual(proc.returncode, 1)
+        self.assertNotIn("SENTINEL_SECRET_9f3k2", proc.stdout)
+
 
 class TestResHeader(DoctorTestCase):
     """Bounded .res header diagnostics: GSD006 always, body unread."""
@@ -835,7 +968,13 @@ class TestSchema(DoctorTestCase):
         # before any matching happens.
         save = self.write_json("save.json", {"name": "a" * 35 + "!"})
         for pattern in (r"(a+)+$", r"(a|aa)+$", r"a*a*a*a*$",
-                        r"(\w+\s?)*$", r"a{10001}", "a" * 513):
+                        r"(\w+\s?)*$", r"a{10001}", "a" * 513,
+                        # Named groups: the whole (?P<name> prefix
+                        # must be consumed, or "<name>" reads as a
+                        # literal separator and these slip through.
+                        r"(?P<n>a+)+$", r"(?P<name>a+)+$",
+                        r"(?P<n>a|aa)+$", r"(?P<n>a*)*b",
+                        r"(?P<n>a+){2,}$"):
             with self.subTest(pattern=pattern[:24]):
                 schema = self.write_json("pattern-schema.json", {
                     "fields": {"name": {"type": "string",
@@ -853,6 +992,10 @@ class TestSchema(DoctorTestCase):
             (r"^(ab|cd)+$", "abcdab"),
             (r"^v?\d+(\.\d+)*$", "v1.2.3"),
             (r"^[^@\s]+@[^@\s]+\.[^@\s]+$", "a@b.co"),
+            (r"^(?P<word>[A-Za-z]+)$", "abc"),
+            (r"^(?P<date>\d{4})-(?P<month>\d{2})$", "2026-12"),
+            (r"^(?P<n>ab|cd)+$", "abcd"),
+            (r"^(?P<n>[a-z]+-)+$", "ab-cd-"),
         ]
         for pattern, value in cases:
             with self.subTest(pattern=pattern):
@@ -863,6 +1006,26 @@ class TestSchema(DoctorTestCase):
                 proc = run_cli("check", "--schema", schema, save)
                 self.assertEqual(proc.returncode, 0,
                                  proc.stdout + proc.stderr)
+
+    def test_pattern_not_checked_for_overlong_string_is_reported(self):
+        # Regression: values over 10000 characters silently
+        # skipped the pattern check, so a non-matching value
+        # passed with no finding.  The skip is now a GSD022
+        # error; exactly 10000 characters is still checked.
+        schema = self.write_json("pattern-schema.json", {
+            "fields": {"name": {"type": "string",
+                                "pattern": r"^z+$"}}})
+        save = self.write_json("save.json", {"name": "z" * 10000})
+        proc = run_cli("check", "--schema", schema, save)
+        self.assertEqual(proc.returncode, 0,
+                         proc.stdout + proc.stderr)
+        for value in ("z" * 10001, "a" * 20000):
+            save = self.write_json("save.json", {"name": value})
+            proc = run_cli("check", "--schema", schema, save)
+            self.assertEqual(proc.returncode, 1,
+                             proc.stdout + proc.stderr)
+            self.assertIn("GSD022", proc.stdout)
+            self.assertIn("pattern was not checked", proc.stdout)
 
     def test_text_output_escapes_control_characters(self):
         # Regression: a key carrying ESC/newline was printed raw in
@@ -1417,6 +1580,30 @@ class TestMigrate(DoctorTestCase):
         self.assertNotIn(secret, proc.stderr)
 
 
+    def test_operation_failure_is_gsd027_and_writes_nothing(self):
+        save = self.write_json(
+            "bad.json", {"version": 1, "player": {"hp": "full"}})
+        rules = self.write_json("clamp_rules.json", {
+            "from_version": 1, "to_version": 2, "version_path": "version",
+            "operations": [{"op": "clamp", "path": "player.hp",
+                            "min": 0, "max": 9999}],
+        })
+        out = self.dir / "bad_v2.json"
+        proc = run_cli("migrate", save, "--rules", rules,
+                       "--format", "json", "--output", out)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertFalse(report["ok"])
+        codes = [f["code"] for f in report["findings"]]
+        self.assertEqual(codes, ["GSD027"])
+        self.assertEqual(report["findings"][0]["severity"], "error")
+        self.assertEqual(report["findings"][0]["key"], "player.hp")
+        self.assertFalse(out.exists())
+        self.assertEqual(
+            json.loads(save.read_text(encoding="utf-8"))["player"]["hp"],
+            "full")
+
+
 CHAIN = {
     "version_path": "version",
     "steps": [
@@ -1430,6 +1617,8 @@ CHAIN = {
         ]},
     ],
 }
+
+
 
 
 class TestMigrateChain(DoctorTestCase):
@@ -1461,6 +1650,41 @@ class TestMigrateChain(DoctorTestCase):
         self.assertNotIn("legacy_flag", migrated)
         self.assertEqual(migrated["settings"]["volume"], 0.8)
         self.assertEqual(self.source.read_bytes(), self.original_bytes)
+
+    def test_chain_skipped_coerce_text_preview_and_output(self):
+        # Regression: a skipped coerce change record lacked "to",
+        # so the text renderer crashed with KeyError after the
+        # output file had already been written (exit 2 with the
+        # output in place). Preview and --output must both exit 0.
+        rules = self.write_json("skip_coerce.json", {
+            "version_path": "version",
+            "steps": [{"from": 1, "to": 2, "operations": [
+                {"op": "coerce", "path": "nope", "to": "integer"},
+                {"op": "clamp", "path": "also_nope", "min": 0,
+                 "max": 10},
+            ]}],
+        })
+        proc = run_cli("migrate", self.source, "--rules", rules)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("skipped coerce nope to integer", proc.stdout)
+        self.assertIn("skipped clamp also_nope (min 0, max 10)",
+                      proc.stdout)
+        out = self.dir / "skipped_out.json"
+        proc = run_cli("migrate", self.source, "--rules", rules,
+                       "--output", out)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("skipped coerce nope to integer", proc.stdout)
+        self.assertEqual(
+            json.loads(out.read_text(encoding="utf-8"))["version"], 2)
+        self.assertEqual(self.source.read_bytes(), self.original_bytes)
+        proc = run_cli("migrate", self.source, "--rules", rules,
+                       "--format", "json")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        skipped = [c for c in json.loads(proc.stdout)["changes"]
+                   if c["status"] == "skipped"]
+        self.assertEqual(
+            [(c["op"], c.get("to")) for c in skipped],
+            [("coerce", "integer"), ("clamp", None)])
 
     def test_chain_to_version_stops_early(self):
         out = self.dir / "save_v2.json"
@@ -2431,6 +2655,17 @@ class TestExamples(DoctorTestCase):
                        "--rules", EXAMPLE / "rules.json")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
+    def test_example_items_values_schema_passes(self):
+        proc = run_cli("check", "--schema",
+                       EXAMPLE / "schema_items_values.json",
+                       EXAMPLE / "save_slots.json")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_example_draft_rules_refused(self):
+        proc = run_cli("migrate", EXAMPLE / "save_v1.json",
+                       "--rules", EXAMPLE / "rules_draft.json")
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+
     def test_example_triage(self):
         proc = run_cli("triage", EXAMPLE / "corrupted.json",
                        EXAMPLE / "save_backup.json.bak")
@@ -2672,6 +2907,113 @@ class TestCompletion(DoctorTestCase):
     def test_missing_shell_is_usage_error(self):
         proc = run_cli("completion")
         self.assertEqual(proc.returncode, 2)
+
+    def bash_complete(self, words, cword, cwd=None):
+        proc = run_cli("completion", "bash")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        script = self.write("completion.bash", proc.stdout)
+        driver = (
+            'source "$1"; shift; COMP_CWORD="$1"; shift; '
+            'COMP_WORDS=("$@"); _godot_save_doctor; '
+            'printf "%s\\n" "${COMPREPLY[@]}"')
+        try:
+            done = subprocess.run(
+                ["bash", "-c", driver, "bash", str(script),
+                 str(cword)] + words,
+                capture_output=True, text=True, cwd=cwd, timeout=30)
+        except FileNotFoundError:
+            self.skipTest("bash not available")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return [line for line in done.stdout.splitlines() if line]
+
+    def test_bash_completion_equals_form_choices(self):
+        # COMP_WORDBREAKS splits --format=json at the = sign.
+        self.assertEqual(
+            self.bash_complete(
+                ["godot-save-doctor", "check", "--format", "=", "js"],
+                4),
+            ["json"])
+        # One-word equals form (COMP_WORDBREAKS without =).
+        self.assertEqual(
+            self.bash_complete(
+                ["godot-save-doctor", "check", "--format=js"], 2),
+            ["--format=json"])
+        self.assertEqual(
+            self.bash_complete(
+                ["godot-save-doctor", "triage", "--format=ht"], 2),
+            ["--format=html"])
+        # migrate has no html format, in either form.
+        self.assertEqual(
+            self.bash_complete(
+                ["godot-save-doctor", "migrate", "--format=ht"], 2),
+            [])
+        self.assertEqual(
+            self.bash_complete(
+                ["godot-save-doctor", "check", "--checksum=o"], 2),
+            ["--checksum=off"])
+
+    def test_bash_completion_equals_form_paths_and_numbers(self):
+        self.write("alpha.json", "{}")
+        self.assertEqual(
+            self.bash_complete(
+                ["godot-save-doctor", "check", "--schema=al"], 2,
+                cwd=self.dir),
+            ["--schema=alpha.json"])
+        # Numeric/pattern values get no candidates, and the script
+        # suppresses the -o default file-name fallback for them.
+        self.assertEqual(
+            self.bash_complete(
+                ["godot-save-doctor", "check", "--max-file-mb", ""],
+                3),
+            [])
+        proc = run_cli("completion", "bash")
+        self.assertIn("compopt +o default", proc.stdout)
+        for option in ("--max-file-mb", "--exclude", "--top",
+                       "--ignore", "--watch-interval"):
+            self.assertIn(option, proc.stdout)
+
+    def test_zsh_completion_equals_form_and_value_kinds(self):
+        proc = run_cli("completion", "zsh")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("--format=*)", proc.stdout)
+        self.assertIn("--format=json", proc.stdout)
+        self.assertIn("--checksum=off", proc.stdout)
+        self.assertIn('IPREFIX="${words[CURRENT]%%=*}="', proc.stdout)
+        # Numeric/pattern options return without offering _files.
+        self.assertIn("--max-file-mb=*|--exclude=*", proc.stdout)
+        self.assertIn("--max-file-mb|--exclude|", proc.stdout)
+
+    def test_zsh_completion_source_does_not_run(self):
+        proc = run_cli("completion", "zsh")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # Guarded: runs only when autoloaded, registers otherwise.
+        self.assertIn("*:loadautofunc", proc.stdout)
+        self.assertIn(
+            "compdef _godot_save_doctor godot-save-doctor",
+            proc.stdout)
+        self.assertNotIn('\n_godot_save_doctor "$@"', proc.stdout)
+        script = self.write("_godot-save-doctor", proc.stdout)
+        try:
+            done = subprocess.run(
+                ["zsh", "-f", "-c",
+                 'source "$1"; echo sourced=$?', "zsh", str(script)],
+                capture_output=True, text=True, timeout=30)
+        except FileNotFoundError:
+            self.skipTest("zsh not available")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("sourced=0", done.stdout)
+        self.assertEqual(done.stderr, "")
+        # Sourced after compinit, it registers for completion.
+        dump = Path(self.dir) / "zcompdump"
+        done = subprocess.run(
+            ["zsh", "-f", "-c",
+             'autoload -Uz compinit; '
+             'compinit -u -C -d "$2"; source "$1"; '
+             'print "comps=${_comps[godot-save-doctor]}"',
+             "zsh", str(script), str(dump)],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("comps=_godot_save_doctor", done.stdout)
 
 
 class TestChecksum(DoctorTestCase):
@@ -3367,6 +3709,55 @@ class TestConfig(DoctorTestCase):
             self.assertIn("init-config", proc.stdout, shell)
             self.assertIn("config", proc.stdout, shell)
 
+
+
+    def test_project_root_from_config_relative(self):
+        # project_root in config resolves relative to the config file.
+        (self.dir / "proj" / "scripts").mkdir(parents=True)
+        path = self.write("player.tres", VALID_TRES)
+        cfg = self.config({"project_root": "../proj",
+                           "fail_on": "warning"})
+        proc = run_cli("check", "--config", cfg, path)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("GSD018", proc.stdout)
+        self.write("proj/scripts/player_save.gd", "extends Resource\n")
+        proc = run_cli("check", "--config", cfg, path)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_diff_input_formats_from_config(self):
+        old = self.write("old.dat", '{"hp": 80}')
+        new = self.write("new.dat", "[player]\nhp=80\n")
+        cfg = self.config({"input_format_old": "json",
+                           "input_format_new": "config"})
+        proc = run_cli("diff", "--config", cfg, old, new)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("[json]", proc.stdout)
+        self.assertIn("[config]", proc.stdout)
+        self.assertIn("player (object, 1 key)", proc.stdout)
+
+    def test_diff_stat_from_config(self):
+        old = self.write_json("old.json", {"hp": 1})
+        new = self.write_json("new.json", {"hp": 2, "mp": 3})
+        cfg = self.config({"stat": True})
+        proc = run_cli("diff", "--config", cfg, old, new)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertEqual(
+            proc.stdout.strip(),
+            "summary: 1 added, 0 removed, 1 changed, "
+            "0 type-changed, 0 unchanged")
+        proc = run_cli("diff", old, new)
+        self.assertIn("~ hp", proc.stdout)
+
+    def test_diff_strict_number_types_from_config(self):
+        old = self.write("old.json", '{"hp": 1}')
+        new = self.write("new.json", '{"hp": 1.0}')
+        proc = run_cli("diff", old, new)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        cfg = self.config({"strict_number_types": True})
+        proc = run_cli("diff", "--config", cfg, old, new)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("! hp (integer -> number)", proc.stdout)
+        self.assertIn("1 type-changed", proc.stdout)
 
 class TestDirectoryScan(DoctorTestCase):
     def paths(self, report):
@@ -4696,6 +5087,29 @@ class TestReport(DoctorTestCase):
                          [[0, pair["total_changes"]],
                           [pair["total_changes"], 0]])
 
+    def test_pair_counts_unsorted_nested_keys(self):
+        # Count-only mode visits dict keys unsorted; the counters
+        # must still match a full diff exactly, including nested
+        # dicts with case-varied keys and every change kind.
+        a = self.write_json("slot1.json", {
+            "Zeta": {"b": 1, "A": [1, {"y": 2, "x": 3}], "gone": None},
+            "alpha": {"hp": 80, "flag": True},
+            "Mid": [1, 2, 3]})
+        b = self.write_json("slot2.json", {
+            "alpha": {"flag": 1, "hp": 75, "new": "s"},
+            "Mid": [1, 9, 3, 4],
+            "Zeta": {"A": [1, {"x": 3, "y": 5}], "b": "one"},
+            "fresh": {"deep": [True]}})
+        proc, report = self.report_json(a, b)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        pair = report["pairs"][0]
+        diff = run_cli("diff", "--format", "json", a, b)
+        summary = json.loads(diff.stdout)["summary"]
+        for key in ("added", "removed", "changed",
+                    "type_changed", "unchanged", "total_changes"):
+            self.assertEqual(pair[key], summary[key], key)
+        self.assertGreater(pair["total_changes"], 0)
+
     def test_completion_report(self):
         for shell in ("bash", "zsh"):
             proc = run_cli("completion", shell)
@@ -4884,6 +5298,180 @@ class TestWatch(DoctorTestCase):
             self.assertIn("watch", proc.stdout, shell)
             self.assertIn("watch-interval", proc.stdout, shell)
             self.assertIn("watch-max-runs", proc.stdout, shell)
+
+
+class TestWindowsCompat(DoctorTestCase):
+    """Windows fixes that POSIX cannot exercise natively.
+
+    A sitecustomize shim in the child process simulates the Windows
+    behaviours (normcase case folding, FILE_ATTRIBUTE_HIDDEN,
+    transient PermissionError from os.replace); the CLI itself is
+    still exercised black-box through subprocess.
+    """
+
+    SHIM = """
+import os
+_mode = os.environ.get("GSD_TEST_PATCH", "")
+if _mode == "normcase":
+    os.path.normcase = lambda p: p.lower().replace("\\\\", "/")
+elif _mode == "hidden":
+    _orig_scandir = os.scandir
+
+    class _Stat:
+        def __init__(self, st, attrs):
+            self._st = st
+            self.st_file_attributes = attrs
+
+        def __getattr__(self, name):
+            return getattr(self._st, name)
+
+    class _Entry:
+        def __init__(self, entry):
+            self._entry = entry
+            self.name = entry.name
+            self.path = entry.path
+
+        def is_symlink(self):
+            return self._entry.is_symlink()
+
+        def is_dir(self, follow_symlinks=True):
+            return self._entry.is_dir(follow_symlinks=follow_symlinks)
+
+        def is_file(self, follow_symlinks=True):
+            return self._entry.is_file(follow_symlinks=follow_symlinks)
+
+        def stat(self, follow_symlinks=True):
+            attrs = 0x2 if self.name in ("secret.json", "vault") else 0
+            return _Stat(self._entry.stat(
+                follow_symlinks=follow_symlinks), attrs)
+
+    class _Scan:
+        def __init__(self, path):
+            self._path = path
+
+        def __enter__(self):
+            with _orig_scandir(self._path) as it:
+                return iter([_Entry(e) for e in it])
+
+        def __exit__(self, *exc):
+            return False
+
+    os.scandir = lambda path=".": _Scan(path)
+elif _mode == "replace":
+    _orig_replace = os.replace
+    _fails = [int(os.environ.get("GSD_TEST_REPLACE_FAILS", "2"))]
+
+    def _replace(src, dst):
+        if _fails[0] > 0:
+            _fails[0] -= 1
+            raise PermissionError("simulated transient lock")
+        return _orig_replace(src, dst)
+
+    os.replace = _replace
+"""
+
+    def run_patched(self, mode, *args, cwd=None, extra_env=None):
+        shim_dir = self.dir / "shim"
+        shim_dir.mkdir(exist_ok=True)
+        (shim_dir / "sitecustomize.py").write_text(
+            self.SHIM, encoding="utf-8")
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(shim_dir)
+        env["GSD_TEST_PATCH"] = mode
+        env.update(extra_env or {})
+        return subprocess.run(
+            [sys.executable, str(CLI), *[str(a) for a in args]],
+            capture_output=True, text=True, timeout=60,
+            cwd=cwd, env=env)
+
+    def names(self, report):
+        return [Path(f["path"]).name for f in report["files"]]
+
+    def test_legacy_console_encoding_does_not_crash(self):
+        save = self.write_json("한글세이브.json", VALID_SAVE)
+        env = dict(os.environ, PYTHONIOENCODING="ascii")
+        proc = subprocess.run(
+            [sys.executable, str(CLI), "check", "--format", "json",
+             str(save)],
+            capture_output=True, timeout=60, env=env)
+        self.assertEqual(proc.returncode, 0,
+                         proc.stderr.decode("utf-8", "replace"))
+        report = json.loads(proc.stdout.decode("utf-8"))
+        self.assertIn("한글세이브.json", report["files"][0]["path"])
+        proc = subprocess.run(
+            [sys.executable, str(CLI), "check",
+             str(self.dir / "없는파일.json")],
+            capture_output=True, timeout=60, env=env)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("없는파일.json", proc.stderr.decode("utf-8"))
+
+    def test_skip_dirs_case_insensitive(self):
+        root = self.dir / "saves"
+        self.write_json("saves/save.json", VALID_SAVE)
+        for skip in (".GODOT", ".Git", ".HG", ".Svn"):
+            self.write_json("saves/%s/inner.json" % skip, VALID_SAVE)
+        for extra in ((), ("--include-hidden",)):
+            proc, report = self.check_json(*(extra + (root,)))
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            self.assertEqual(self.names(report), ["save.json"])
+
+    def test_windows_hidden_attribute_excluded(self):
+        root = self.dir / "saves"
+        self.write_json("saves/save.json", VALID_SAVE)
+        self.write_json("saves/secret.json", VALID_SAVE)
+        self.write_json("saves/vault/inner.json", VALID_SAVE)
+        proc = self.run_patched(
+            "hidden", "check", "--format", "json", root)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.names(json.loads(proc.stdout)),
+                         ["save.json"])
+        proc = self.run_patched(
+            "hidden", "check", "--format", "json",
+            "--include-hidden", root)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(sorted(self.names(json.loads(proc.stdout))),
+                         ["inner.json", "save.json", "secret.json"])
+
+    def test_baseline_key_normcase(self):
+        save = json.loads(json.dumps(VALID_SAVE))
+        save["player"]["hp"] = -1
+        self.write_json("save.json", save)
+        self.write_json("schema.json", SCHEMA)
+        self.write_json("base.json", {
+            "tool": "godot-save-doctor", "version": "0.4.1",
+            "findings": [{"path": "Save.json", "code": "GSD022",
+                          "key": "player.hp", "severity": "error"}]})
+        proc = self.run_patched(
+            "normcase", "check", "--format", "json", "save.json",
+            "--schema", "schema.json", "--baseline", "base.json",
+            cwd=self.dir)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["summary"]["suppressed"], 1)
+        self.assertEqual(report["summary"]["errors"], 0)
+
+    def test_replace_retries_transient_lock(self):
+        save = self.write_json("save.json", V1_SAVE)
+        rules = self.write_json("rules.json", RULES)
+        out = self.dir / "out.json"
+        proc = self.run_patched(
+            "replace", "migrate", save, "--rules", rules,
+            "--output", out)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(
+            json.loads(out.read_text(encoding="utf-8"))["version"], 2)
+        # A lock that never clears still fails cleanly, writes
+        # nothing, and leaves no temp file behind.
+        out2 = self.dir / "out2.json"
+        proc = self.run_patched(
+            "replace", "migrate", save, "--rules", rules,
+            "--output", out2,
+            extra_env={"GSD_TEST_REPLACE_FAILS": "99"})
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertFalse(out2.exists())
+        self.assertEqual(
+            [p.name for p in self.dir.iterdir()
+             if "godot-save-doctor-migrate" in p.name], [])
 
 
 if __name__ == "__main__":

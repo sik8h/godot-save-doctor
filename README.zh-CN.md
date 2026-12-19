@@ -3,8 +3,8 @@
 [English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md)
 
 一个离线检查 Godot 存档文件的 CLI：按架构（schema）检查存档、
-预览基于规则的迁移，在存在多个存档或备份文件时对恢复候选排序，
-并按key路径比较两个存档。
+预览基于规则的迁移，在存在多个存档或备份文件时对恢复候选排序、
+用 `report` 汇总各槽位概览，并按 key 路径比较两个存档。
 适用于 CI、客户支持，以及不运行游戏就排查玩家存档。
 
 本工具为非官方工具，与 Godot 项目无隶属关系，也未获其背书。
@@ -84,7 +84,7 @@ godot-save-doctor --help
 | `--fail-on error\|warning\|never` | 使退出码为 1 的最低严重程度（默认 `error`） |
 | `--max-file-mb N` | 标记大于 `N` MB 的文件（默认 `16`；超过上限时警告并继续解析，超过 64MB 时为错误且不解析） |
 | `--project-root DIR` | 对 `.tres` 文件，验证 `ext_resource` 中的 `res://` 路径在 `DIR` 下是否存在 |
-| `--checksum auto\|off` | 存在校验和附属文件（`<file>.sha256` / `<file>.md5`）时进行验证（默认 `auto`）；`migrate`、`triage`、`report` 与 `diff` 也有此选项 |
+| `--checksum auto\|off` | 存在校验和附属文件（`<file>.sha256` / `<file>.md5`）时进行验证（默认 `auto`）；`migrate`、`triage`、`report`、`diff`、`init-schema` 与 `init-rules` 也有此选项 |
 | `--config FILE` | 从配置 JSON 文件读取设置（见下；`migrate`、`triage`、`report`、`diff` 也可用） |
 | `--baseline FILE` | 抑制基线 `FILE` 中记录的已知 finding（仅 `check`，见下） |
 | `--write-baseline FILE` | 将当前 finding 记录到基线 `FILE`（活跃+已抑制；退出码仍按活跃 finding） |
@@ -245,8 +245,10 @@ index`），因此在中间插入会使后续条目移位。使用
 ### 校验和附属文件
 
 如果存档旁有校验和附属文件（完整文件名加 `.sha256` 或 `.md5`，
-例如 `save.json.sha256`），`check`、`migrate` 与 `triage` 会自动
-验证（可用 `--checksum off` 关闭）。coreutils 格式
+例如 `save.json.sha256`），`check`、`migrate`、`triage`、`report`
+与 `diff` 会自动验证（可用 `--checksum off` 关闭）。`init-schema`
+与 `init-rules` 也会验证样本的附属文件，校验和不匹配的样本在
+未指定 `--checksum off` 时会被拒绝。coreutils 格式
 （`<hex>  save.json`）和纯 hex 格式都可接受，哈希按磁盘上的原始
 字节计算。没有附属文件不会报告问题；替换扩展名的 `save.sha256`
 会被忽略；备份文件只用自己的附属文件（`save.json.bak.sha256`）
@@ -302,7 +304,8 @@ godot-save-doctor report saves/ --format html > report.html
 浅色/深色偏好，在窄屏幕上无需横向滚动即可显示，也适合打印。
 存档值和校验和摘要永不包含在内。文件路径按命令行给定的样子
 显示，分享报告前请先检查。`migrate` 会拒绝 `html` 格式
-（退出码 2）。
+（退出码 2）；`diff` 根本没有 `html` 选项（只有 `text` 和
+`json`），指定它属于用法错误（退出码 2）。
 
 ### 配置文件
 
@@ -382,20 +385,24 @@ Variant、其他样本中是普通值的字段会放宽为 `any`。带错误或�
 ### `completion`
 
 打印 `bash`、`zsh` 或 `fish` 的 shell 补全脚本，例如
-`godot-save-doctor completion bash`。请按所用 shell 的惯例保存或加载
-输出。
+`godot-save-doctor completion bash`。bash 请保存到 bash-completion 加载的
+位置，或直接加载。zsh 请在运行 `compinit` 之前保存为 `fpath` 目录中的
+`_godot-save-doctor`，或在 `compinit` 之后直接加载。fish 请保存为
+`~/.config/fish/completions/godot-save-doctor.fish`。在 bash 和 zsh 中，
+选项值也支持等号形式补全（例如 `--format=json`），数值或模式选项的
+值位置不会建议文件名。
 
 ### 退出码
 
 | 代码 | 含义 |
 | --- | --- |
 | 0 | 没有达到 `--fail-on` 严重程度的发现（`triage`/`report` 时：至少一个 `viable` 候选/槽位；`diff` 时：无差异，或指定 `--exit-zero` 时有差异；`check --watch` 时：用 Ctrl-C 停止） |
-| 1 | 有达到 `--fail-on` 严重程度的发现；`triage`/`report` 时无 `viable` 候选/槽位；`migrate` 时版本不符，或写入前因模式验证中止；`diff` 时有差异或文件解析失败 |
+| 1 | 有达到 `--fail-on` 严重程度的发现；`triage`/`report` 时无 `viable` 候选/槽位；`migrate` 时版本不符、迁移操作失败（`GSD027`），或写入前因模式验证中止；`diff` 时有差异或文件解析失败 |
 | 2 | 用法或 I/O 错误（包括输入文件不存在） |
 
 ## 检查内容
 
-每条发现都带有检查代码（`GSD001`–`GSD041`，见下表；0.4.0 阶段
+每条发现都带有检查代码（`GSD001`–`GSD041`，见下表；0.4.1 阶段
 代码表仍可能变化）和严重程度（`error`、`warning` 或 `info`）。
 类别包括：
 
@@ -449,7 +456,7 @@ Variant、其他样本中是普通值的字段会放宽为 `any`。带错误或�
 | `GSD030` | warning | uid 格式错误 |
 | `GSD031` | error / warning | 没有 `[resource]` 段（或重复） |
 | `GSD032` | warning | ext/sub 资源缺少 id |
-| `GSD033` | error | 段外属性 |
+| `GSD033` | error | 段外属性，或 `[gd_resource]`/`[ext_resource]` 头下的属性（这些头没有属性正文） |
 | `GSD034` | warning | 未知的 ExtResource/SubResource 引用 |
 | `GSD035` | error | 校验和附属文件不匹配（存档可能损坏，或附属文件已过期） |
 | `GSD036` | warning | 校验和附属文件格式错误，无法验证 |
@@ -518,6 +525,9 @@ summary: {files, errors, warnings, infos, suppressed}}`。
   `pattern` 最长 512 个字符，重复上限为 10000；容易引发灾难性回溯
   的形式（例如 `(a+)+` 这样的嵌套量词、`(a|aa)+` 这样的歧义量词
   分支）不会被执行，而是作为模式用法错误拒绝（退出码 2）。
+  超过 10000 个字符的字符串不会与 `pattern` 匹配（为限制匹配
+  时间），而是报告为说明未检查模式的 `GSD022` 错误，因此过长
+  的值无法悄悄绕过该约束。
 - `unknown_keys` 可取 `"warn"`（警告）、`"error"` 或 `"ignore"`
   （省略时的默认值）。与 `known_keys` 一起使用时，报告不在已知列表
   中的顶层键。
@@ -540,6 +550,9 @@ summary: {files, errors, warnings, infos, suppressed}}`。
   模式用法错误（退出码2）。
 
 运行 `godot-save-doctor init-schema` 可获得起始模板。
+仓库中附有 `items`/`values` 使用示例：
+`example/schema_items_values.json` 检查 `example/save_slots.json`
+（物品栏数组元素与动态键槽位映射）。
 
 ## 迁移规则格式
 
@@ -568,6 +581,8 @@ summary: {files, errors, warnings, infos, suppressed}}`。
 使用相同的点号表示。运行 `godot-save-doctor init-rules` 可获得
 起始模板。标有 `"draft": true` 的规则（推断草案）在检查并删除
 该字段之前会被 `migrate` 拒绝。
+`example/rules_draft.json` 就是这样的推断草案示例，
+由 `example/save_v1.json` 与 `example/save_v2.json` 生成。
 
 示例——先预览，再写入新文件：
 
@@ -589,6 +604,26 @@ godot-save-doctor check save-v2.json --schema schema-v2.json
 当发现达到 `--fail-on` 严重程度时，退出码会使任务失败，因此
 `check` 可用作存档夹具和迁移规则的回归门禁。
 
+### GitHub Action (`action.yml`)
+
+仓库根目录还附带一个复合（composite）GitHub Action，可代为运行
+`check --format github`：
+
+```yaml
+- uses: sik8h/godot-save-doctor@main
+  with:
+    paths: saves/ example/save_v2.json
+    schema: example/schema.json
+```
+
+| 输入 | 含义 |
+| --- | --- |
+| `paths` | 必填。要检查的存档文件和/或目录路径，以空白分隔；目录会递归扫描。不展开 glob 模式，此处不支持含空格的路径 |
+| `schema` | 可选。架构 JSON 文件路径 |
+| `fail-on` | 可选：`error`、`warning` 或 `never`。留空则使用配置文件的值，否则使用工具默认值 `error` |
+| `baseline` | 可选。基线 JSON 文件路径；记录的发现会被抑制并在摘要中计数 |
+| `config` | 可选。配置 JSON 文件路径；上述输入优先于其中的值 |
+
 ## 限制
 
 - 仅支持文本格式（JSON、ConfigFile `.cfg`、`.tres`）。二进制存档
@@ -603,6 +638,10 @@ godot-save-doctor check save-v2.json --schema schema-v2.json
   （标有 `"draft": true`，检查前 `migrate` 会拒绝）。
 - 通过全部检查的文件在游戏语义上仍可能是错的（例如一个数值正常
   但游戏状态不可能）。架构能降低这种风险，但不能消除。
+- 在 Windows 上，如果未为 Python 启用长路径支持，超过经典
+  260 字符限制的路径可能无法打开。若深层存档文件夹报告用法
+  错误，请缩短路径或启用长路径。迁移输出始终使用 LF 换行，
+  即使原始 `.tres`（或 JSON/ConfigFile）使用的是 CRLF。
 - 尚未在真实 Windows 机器上验证。
 
 ## 许可证

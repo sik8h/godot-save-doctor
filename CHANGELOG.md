@@ -5,6 +5,90 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-19
+
+### Added
+
+- Examples: `example/save_slots.json` with
+  `example/schema_items_values.json` (array `items` and map
+  `values` sub-specs) and `example/rules_draft.json`, an
+  inferred `init-rules --from-diff` draft that `migrate`
+  refuses until reviewed; referenced from all five READMEs.
+
+### Fixed
+
+- A skipped `coerce` operation (path not present) no longer
+  crashes the text migrate report with `KeyError: 'to'`; the
+  skipped change record now carries its `to` target like an
+  applied one (skipped `clamp` likewise carries its bounds).
+  The migrate report is also rendered in full before the output
+  file is written, so a rendering failure can never leave a
+  written output behind a failure exit code.
+
+- GSD014 messages no longer quote the offending bare-word or
+  constructor token from a damaged value literal (length only),
+  so save values cannot leak through parse-error messages.
+
+- `.tres` properties written under a `[gd_resource]` or
+  `[ext_resource]` header are now a `GSD033` error instead of
+  passing silently. Those headings carry attributes only and
+  have no property body, so Godot never reads such a property
+  and the value would be lost without any sign; properties
+  belong in `[resource]` or `[sub_resource]` (an unknown
+  section still only warns `GSD028`, for forward compatibility).
+  Documented in the README code table, all five languages.
+
+- Shell completion: the zsh script no longer fails when sourced
+  directly; it runs only when autoloaded by `compinit` from
+  `fpath` and otherwise registers itself with `compdef` (the
+  README now distinguishes the two install routes for all five
+  languages). Bash and zsh complete choice options in equals
+  form (`--format=json`, including bash's word-break split at
+  `=`), complete file names after `--schema=`-style path
+  options, and no longer suggest file names for numeric or
+  pattern option values (`--max-file-mb`, `--exclude`, ...).
+
+- Schema `pattern` safety: named groups are now parsed whole
+  (`(?P<name>...)`), closing a ReDoS bypass where
+  `(?P<n>a+)+$`-style patterns (nested quantifier, ambiguous
+  alternation, `{2,}` repeats) slipped past the static check
+  because `<name>` was misread as a literal separator and then
+  hung matching on adversarial values; they are refused as a
+  schema usage error (exit code 2) like their unnamed forms,
+  while ordinary named-group patterns still match. Strings
+  longer than 10000 characters are no longer silently exempt
+  from `pattern` matching: the skip is reported as a `GSD022`
+  error stating the pattern was not checked (documented in the
+  README schema section, all five languages).
+
+- Windows compatibility fixes from a static audit (real Windows
+  hardware still unverified): stdout/stderr are reconfigured to
+  UTF-8 with `backslashreplace` at startup, so legacy console code
+  pages (cp949 etc.) can no longer crash report printing with
+  `UnicodeEncodeError` on paths or keys outside the code page, and
+  redirected reports get a consistent encoding. Directory scans
+  now match the skipped VCS/Godot directory names
+  case-insensitively (`.GODOT`, `.Git`) and treat the Windows
+  hidden file attribute as hidden, not just dot-prefixed names.
+  Baseline matching folds the comparison key with
+  `os.path.normcase`, so a baseline recorded as `Save.json`
+  matches a run naming `save.json` on Windows (the stored path
+  form is unchanged). Atomic output writes (migrate `--output`,
+  `--write-baseline`) retry `os.replace` briefly on
+  `PermissionError`, riding out transient locks from the game,
+  antivirus scanners, or the search indexer. The README
+  limitations now state the Windows 260-character path limit and
+  that migration output always uses LF line endings even for CRLF
+  originals.
+
+### Changed
+
+- `report` pair-matrix counting no longer sorts every dict's keys:
+  count-only diff counters do not depend on visit order, so the
+  sort (with its case-folding key function) is skipped when no
+  change entries are built. Output is unchanged; full `diff`
+  keeps its sorted, deterministic entry order.
+
 ## [0.4.0] - 2026-12-19
 
 ### Added
@@ -110,54 +194,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   covers them. Mixing id styles across layouts — a string id or
   a `uid` attribute in `format=2`, an integer id in `format=3` —
   is reported as the new warning `GSD039`; parsing continues.
-
-### Fixed
-
-- Security audit fixes. `migrate --output` now writes through a
-  randomly named, exclusively created temporary file in the output
-  directory (like `--write-baseline`) instead of the predictable
-  `<output>.godot-save-doctor.tmp` path, so a planted symlink at
-  the old temp path can no longer redirect the write onto the
-  original or another input file. Schema `pattern` values are
-  capped at 512 characters with repeat bounds up to 10000, and
-  shapes prone to catastrophic backtracking (nested quantifiers
-  such as `(a+)+`, ambiguous quantified alternation such as
-  `(a|aa)+`, quantified backreferences, long runs of overlapping
-  variable-length segments) are refused as a schema usage error
-  (exit code 2) instead of hanging the check; ordinary patterns
-  are unaffected. Plain-text output now escapes control
-  characters (ESC, newlines, bidi overrides, and similar) in
-  paths, key names, and messages, so a crafted key cannot repaint
-  the terminal or forge report lines; JSON, HTML, SARIF, and
-  GitHub formats keep their existing escaping.
-
-- `.tres` ext/sub resource ids are separate namespaces, as in
-  Godot: an `[ext_resource]` and a `[sub_resource]` may now share
-  the same id without a false `GSD017` error, and references are
-  checked against their own kind, so `ExtResource(...)` pointing
-  at a sub-resource id is reported as `GSD034`.
-
-- Documentation consistency: the READMEs now list `report` among the
-  read-only commands, name every command that accepts `--checksum`,
-  `--config`, `--exclude`, and `--include-hidden`, cover the
-  `migrate` schema-validation abort, `diff --exit-zero`, and
-  `check --watch` Ctrl-C cases in the exit-code table, and state in
-  Limitations that `init-schema --from` infers a draft schema while
-  migration rules cannot be inferred. The package description now
-  mentions `diff` and slot comparison reports.
-
-### Changed
-
-- Faster `diff` and `report`: equal subtrees are recognised by one
-  strict equality pass (bool never equals a number, NaN equals
-  NaN, `--strict-number-types` and `--ignore` semantics unchanged)
-  instead of a sorted per-leaf walk, and the `report` pair matrix
-  counts changes without building path text or change entries.
-  Output and counts are unchanged.
-
-
-### Added
-
 - `check --watch`: keep checking while a game runs. The inputs
   (files and/or directories, plus the schema/baseline files) are
   polled every `--watch-interval` seconds (default 1) and the
@@ -202,6 +238,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   errors. Config keys `schema` and `to_version` join `rules` for
   `migrate`; shell completion covers the new options. Single-step
   rules files are unchanged.
+
+### Fixed
+
+- Security audit fixes. `migrate --output` now writes through a
+  randomly named, exclusively created temporary file in the output
+  directory (like `--write-baseline`) instead of the predictable
+  `<output>.godot-save-doctor.tmp` path, so a planted symlink at
+  the old temp path can no longer redirect the write onto the
+  original or another input file. Schema `pattern` values are
+  capped at 512 characters with repeat bounds up to 10000, and
+  shapes prone to catastrophic backtracking (nested quantifiers
+  such as `(a+)+`, ambiguous quantified alternation such as
+  `(a|aa)+`, quantified backreferences, long runs of overlapping
+  variable-length segments) are refused as a schema usage error
+  (exit code 2) instead of hanging the check; ordinary patterns
+  are unaffected. Plain-text output now escapes control
+  characters (ESC, newlines, bidi overrides, and similar) in
+  paths, key names, and messages, so a crafted key cannot repaint
+  the terminal or forge report lines; JSON, HTML, SARIF, and
+  GitHub formats keep their existing escaping.
+
+- `.tres` ext/sub resource ids are separate namespaces, as in
+  Godot: an `[ext_resource]` and a `[sub_resource]` may now share
+  the same id without a false `GSD017` error, and references are
+  checked against their own kind, so `ExtResource(...)` pointing
+  at a sub-resource id is reported as `GSD034`.
+
+- Documentation consistency: the READMEs now list `report` among the
+  read-only commands, name every command that accepts `--checksum`,
+  `--config`, `--exclude`, and `--include-hidden`, cover the
+  `migrate` schema-validation abort, `diff --exit-zero`, and
+  `check --watch` Ctrl-C cases in the exit-code table, and state in
+  Limitations that `init-schema --from` infers a draft schema while
+  migration rules cannot be inferred. The package description now
+  mentions `diff` and slot comparison reports.
+
+### Changed
+
+- Faster `diff` and `report`: equal subtrees are recognised by one
+  strict equality pass (bool never equals a number, NaN equals
+  NaN, `--strict-number-types` and `--ignore` semantics unchanged)
+  instead of a sorted per-leaf walk, and the `report` pair matrix
+  counts changes without building path text or change entries.
+  Output and counts are unchanged.
 
 ## [0.2.1] - 2026-12-19
 
@@ -340,17 +420,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Config keys `exclude`, `include_hidden`, `max_files`,
   `max_total_mb` (and `top` for `triage`) are supported; a CLI
   `--exclude` replaces the config list.
-
-### Changed
-
-- Faster JSON nesting-depth scan: strings are stripped and bracket
-  depth is computed with C-level operations instead of a
-  character-by-character Python loop. Depth judgement is unchanged,
-  including brackets inside strings, escaped quotes, unterminated
-  strings, and the 100-level boundary.
-
-### Added
-
 - `completion` command printing bash, zsh, or fish completion scripts,
   and a `check --format github` output that emits GitHub Actions
   annotations (one per finding) for CI.
@@ -400,6 +469,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--write-baseline`) are CLI-only. `init-config` prints or writes a
   template without overwriting. `migrate` and `triage` also gained
   `--max-file-mb` and `--project-root`.
+
+### Changed
+
+- Faster JSON nesting-depth scan: strings are stripped and bracket
+  depth is computed with C-level operations instead of a
+  character-by-character Python loop. Depth judgement is unchanged,
+  including brackets inside strings, escaped quotes, unterminated
+  strings, and the 100-level boundary.
 
 ## [0.1.0] - 2026-12-19
 

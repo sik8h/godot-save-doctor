@@ -4,8 +4,8 @@
 
 Godot 저장 파일을 오프라인으로 검사하는 CLI입니다. 스키마 기준으로
 저장 파일을 검사하고, 규칙 기반 마이그레이션을 미리 보여 주고, 저장
-파일이나 백업이 여러 개 있을 때 복구 후보 순위를 매기고, 저장 파일
-두 개를 키 경로로 비교합니다. CI, 고객
+파일이나 백업이 여러 개 있을 때 복구 후보 순위를 매기고, 슬롯별
+개요를 `report`로 보여 주고, 저장 파일 두 개를 키 경로로 비교합니다. CI, 고객
 지원, 게임을 실행하지 않고 플레이어 저장 파일을 디버깅하는 용도를
 상정합니다.
 
@@ -92,7 +92,7 @@ godot-save-doctor --help
 | `--fail-on error\|warning\|never` | 종료코드 1이 되는 최소 심각도 (기본값 `error`) |
 | `--max-file-mb N` | `N` MB보다 큰 파일을 표시 (기본값 `16`. 한도 초과는 경고 후 파싱을 계속하고, 64MB 초과는 오류이며 파싱하지 않음) |
 | `--project-root DIR` | `.tres`의 `ext_resource`에 적힌 `res://` 경로가 `DIR` 아래에 실제로 있는지 확인 |
-| `--checksum auto\|off` | 체크섬 사이드카(`<파일>.sha256` / `<파일>.md5`)가 있으면 검증 (기본값 `auto`). `migrate`·`triage`·`report`·`diff`에도 있음 |
+| `--checksum auto\|off` | 체크섬 사이드카(`<파일>.sha256` / `<파일>.md5`)가 있으면 검증 (기본값 `auto`). `migrate`·`triage`·`report`·`diff`·`init-schema`·`init-rules`에도 있음 |
 | `--config FILE` | 설정 JSON 파일에서 설정 읽기 (아래 참조, `migrate`·`triage`·`report`·`diff`도 가능) |
 | `--baseline FILE` | 기준선 `FILE`에 기록된 알려진 finding 억제 (`check` 전용, 아래 참조) |
 | `--write-baseline FILE` | 현재 finding을 기준선 `FILE`에 기록 (활성+억제, 종료코드는 활성 finding 기준 유지) |
@@ -271,7 +271,10 @@ Godot이 다시 저장할 때 리소스 id를 바꿀 수 있어, 내용이 같�
 
 저장 파일 옆에 체크섬 사이드카(파일명 전체에 `.sha256` 또는 `.md5`를
 붙인 형태, 예: `save.json.sha256`)가 있으면 `check`·`migrate`·
-`triage`가 자동으로 검증합니다(`--checksum off`로 끌 수 있음).
+`triage`·`report`·`diff`가 자동으로 검증합니다(`--checksum off`로
+끌 수 있음). `init-schema`와 `init-rules`도 샘플 사이드카를
+검증하며, 체크섬이 불일치하는 샘플은 `--checksum off`가 없으면
+거부합니다.
 coreutils 형식(`<hex>  save.json`)과 hex만 있는 형식을 모두 받고,
 해시는 디스크의 원본 바이트 그대로 계산합니다. 사이드카가 없어도
 문제 삼지 않으며, 확장자를 바꾼 `save.sha256` 같은 이름은 무시하고,
@@ -336,7 +339,8 @@ godot-save-doctor report saves/ --format html > report.html
 맞으며, 인쇄에도 적합합니다. 저장 값과 체크섬 다이제스트는 절대
 포함되지 않습니다. 파일 경로는 명령줄에 입력한 그대로 표시되므로
 보고서를 공유하기 전에 경로를 확인하세요. `migrate`는 `html`
-형식을 거부합니다(종료코드 2).
+형식을 거부하고(종료코드 2), `diff`에는 `html` 선택지 자체가
+없어(`text`·`json`만 있음) 지정하면 사용법 오류입니다(종료코드 2).
 
 ### 설정 파일
 
@@ -424,20 +428,25 @@ ext/sub 리소스 섹션 변경은 제외하고 표준 오류에 건수를 알�
 ### `completion`
 
 `bash`, `zsh`, `fish`용 셸 자동완성 스크립트를 출력합니다. 예:
-`godot-save-doctor completion bash`. 출력은 사용하는 셸의 관례대로
-저장하거나 불러오세요.
+`godot-save-doctor completion bash`. bash는 bash-completion이 불러오는
+위치에 저장하거나 직접 불러오세요. zsh는 `compinit` 실행 전에 `fpath`
+디렉터리에 `_godot-save-doctor`로 저장하거나, `compinit` 뒤에 직접
+불러오세요. fish는 `~/.config/fish/completions/godot-save-doctor.fish`로
+저장하세요. bash와 zsh에서는 선택값 옵션의 등호 형태(예:
+`--format=json`)도 완성되고, 숫자·패턴 옵션 값 자리에는 파일명을
+제안하지 않습니다.
 
 ### 종료코드
 
 | 코드 | 의미 |
 | --- | --- |
 | 0 | `--fail-on` 심각도 이상의 발견 없음 (`triage`·`report`는 `viable` 후보/슬롯이 하나 이상, `diff`는 차이 없음 또는 `--exit-zero` 지정 시 차이 있음, `check --watch`는 Ctrl-C로 중단) |
-| 1 | `--fail-on` 심각도 이상의 발견 있음. `triage`·`report`는 `viable` 후보/슬롯 없음, `migrate`는 버전 불일치 또는 쓰기 전 스키마 검증 중단, `diff`는 차이 있음 또는 파싱 실패 |
+| 1 | `--fail-on` 심각도 이상의 발견 있음. `triage`·`report`는 `viable` 후보/슬롯 없음, `migrate`는 버전 불일치, 마이그레이션 연산 실패(`GSD027`) 또는 쓰기 전 스키마 검증 중단, `diff`는 차이 있음 또는 파싱 실패 |
 | 2 | 사용법·입출력 오류 (없는 입력 파일 포함) |
 
 ## 검사 항목
 
-발견 항목에는 검사 코드(`GSD001`~`GSD041`, 아래 표. 0.4.0이라 표는
+발견 항목에는 검사 코드(`GSD001`~`GSD041`, 아래 표. 0.4.1이라 표는
 바뀔 수 있음)와 심각도(`error`, `warning`, `info`)가 붙습니다. 범주는
 다음과 같습니다.
 
@@ -490,7 +499,7 @@ ConfigFile 중복 섹션·키, `.tres` 속성 중복).
 | `GSD030` | warning | 잘못된 uid |
 | `GSD031` | error / warning | `[resource]` 섹션 없음·중복 |
 | `GSD032` | warning | ext/sub 리소스 id 누락 |
-| `GSD033` | error | 섹션 밖 속성 |
+| `GSD033` | error | 섹션 밖 속성, 또는 `[gd_resource]`/`[ext_resource]` 헤더 아래 속성(해당 헤더에는 속성 본문이 없음) |
 | `GSD034` | warning | 알 수 없는 ExtResource/SubResource 참조 |
 | `GSD035` | error | 체크섬 사이드카 불일치 (저장 손상 또는 사이드카 낡음 가능) |
 | `GSD036` | warning | 체크섬 사이드카 형식 오류, 검증 불가 |
@@ -560,6 +569,10 @@ summary: {files, errors, warnings, infos, suppressed}}`.
   512자, 반복 상한은 10000까지이며, 파국적 백트래킹을 일으키기 쉬운
   형태(`(a+)+` 같은 중첩 수량자, `(a|aa)+` 같은 모호한 수량 선택지)는
   실행하지 않고 스키마 사용법 오류(종료코드 2)로 거부합니다.
+  10000자를 넘는 문자열은 매칭 시간 상한을 위해 `pattern`과
+  대조하지 않으며, 대신 패턴을 검사하지 않았음을 알리는
+  `GSD022` 오류로 보고되므로 긴 값이 제약을 조용히 우회할 수
+  없습니다.
 - `unknown_keys`는 `"warn"`(경고), `"error"`, `"ignore"`(생략 시
   기본값) 중 하나입니다. `known_keys`와 함께 쓰면 목록에 없는 최상위
   키가 보고됩니다.
@@ -585,6 +598,9 @@ summary: {files, errors, warnings, infos, suppressed}}`.
   2)입니다.
 
 시작 템플릿은 `godot-save-doctor init-schema`로 받을 수 있습니다.
+`items`/`values` 사용 예제가 저장소에 있습니다:
+`example/schema_items_values.json`이 `example/save_slots.json`
+(인벤토리 배열 원소와 동적 키 슬롯 맵)을 검사합니다.
 
 ## 마이그레이션 규칙 형식
 
@@ -613,6 +629,8 @@ summary: {files, errors, warnings, infos, suppressed}}`.
 템플릿은 `godot-save-doctor init-rules`로 받을 수 있습니다.
 `"draft": true`로 표시된 규칙(추론 초안)은 검토 후 필드를
 지울 때까지 `migrate`가 거부합니다.
+`example/rules_draft.json`이 그런 추론 초안 예제로,
+`example/save_v1.json`과 `example/save_v2.json`에서 생성했습니다.
 
 예 — 먼저 미리 보고, 그다음 새 파일에 씁니다.
 
@@ -635,6 +653,26 @@ godot-save-doctor check save-v2.json --schema schema-v2.json
 `check`를 저장 픽스처와 마이그레이션 규칙의 회귀 게이트로 쓸 수
 있습니다.
 
+### GitHub Action (`action.yml`)
+
+저장소 루트에는 `check --format github`를 대신 실행하는 복합
+(composite) GitHub Action도 들어 있습니다.
+
+```yaml
+- uses: sik8h/godot-save-doctor@main
+  with:
+    paths: saves/ example/save_v2.json
+    schema: example/schema.json
+```
+
+| 입력 | 의미 |
+| --- | --- |
+| `paths` | 필수. 검사할 저장 파일·디렉터리 경로를 공백으로 구분해 나열하며, 디렉터리는 재귀 스캔합니다. 글로브는 확장되지 않고, 공백이 든 경로는 여기서 지원하지 않습니다 |
+| `schema` | 선택. 스키마 JSON 파일 경로 |
+| `fail-on` | 선택. `error`·`warning`·`never`. 비워 두면 설정 파일 값을, 없으면 도구 기본값 `error`를 씁니다 |
+| `baseline` | 선택. 기준선 JSON 파일 경로. 기록된 발견은 억제되고 요약에 개수가 표시됩니다 |
+| `config` | 선택. 설정 JSON 파일 경로. 위 입력이 설정 파일 값보다 우선합니다 |
+
 ## 한계
 
 - 텍스트 형식만 지원합니다(JSON, ConfigFile `.cfg`, `.tres`). 바이너리
@@ -652,6 +690,11 @@ godot-save-doctor check save-v2.json --schema schema-v2.json
 - 모든 검사를 통과해도 게임 의미상 틀린 파일일 수 있습니다(예: 불가능한
   게임 상태에 있는 정상 범위 숫자). 스키마가 이 위험을 줄이지만
   없애지는 못합니다.
+- Windows에서는 긴 경로 지원이 Python에 활성화되지 않은 경우
+  고전적인 260자 제한을 넘는 경로를 열지 못할 수 있습니다.
+  깊은 저장 폴더에서 사용법 오류가 나면 경로를 줄이거나 긴 경로를
+  활성화하세요. 마이그레이션 출력은 원본 `.tres`(또는
+  JSON/ConfigFile)가 CRLF였어도 항상 LF 줄바꿈으로 다시 씁니다.
 - 실제 Windows 기기에서는 아직 검증되지 않았습니다.
 
 ## 라이선스

@@ -48,8 +48,10 @@ body:
         - check (schema and corruption findings)
         - migrate (rules and preview)
         - triage (candidate ranking)
-        - init-schema / init-rules templates
-        - Output formats (text / JSON)
+        - report (slot overview)
+        - diff (key-path comparison)
+        - init-schema / init-rules / init-config / completion
+        - Output formats (text / JSON / github / sarif / html)
         - Documentation
         - Other
     validations:

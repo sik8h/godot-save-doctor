@@ -4,7 +4,8 @@
 
 An offline CLI that inspects Godot save files: it checks them against a
 schema, previews rule-based migrations, ranks recovery candidates when
-several save or backup files exist, and diffs two saves by key path. It is meant for CI, customer support,
+several save or backup files exist, summarizes save slots in a
+`report`, and diffs two saves by key path. It is meant for CI, customer support,
 and debugging a player's save file without running the game.
 
 This is an unofficial tool. It is not affiliated with or endorsed by the
@@ -92,7 +93,7 @@ schema violations.
 | `--fail-on error\|warning\|never` | Lowest severity that makes the exit code 1 (default `error`) |
 | `--max-file-mb N` | Flag files larger than `N` MB (default `16`; over the limit is a warning and parsing continues, but files over 64 MB are an error and are not parsed) |
 | `--project-root DIR` | For `.tres` files, verify that `res://` paths in `ext_resource` entries exist under `DIR` |
-| `--checksum auto\|off` | Verify checksum sidecars (`<file>.sha256` / `<file>.md5`) when present (default `auto`); also available on `migrate`, `triage`, `report`, and `diff` |
+| `--checksum auto\|off` | Verify checksum sidecars (`<file>.sha256` / `<file>.md5`) when present (default `auto`); also available on `migrate`, `triage`, `report`, `diff`, `init-schema`, and `init-rules` |
 | `--config FILE` | Read settings from a config JSON file (see below; also on `migrate`, `triage`, `report`, and `diff`) |
 | `--baseline FILE` | Suppress known findings recorded in baseline `FILE` (`check` only; see below) |
 | `--write-baseline FILE` | Record current findings to baseline `FILE` (active + suppressed; exit code still reflects active findings) |
@@ -287,8 +288,11 @@ Recency is scored relative to all candidates.
 ### Checksum sidecars
 
 If a save has a checksum sidecar — the full file name plus `.sha256`
-or `.md5`, such as `save.json.sha256` — `check`, `migrate`, and
-`triage` verify it automatically (`--checksum off` skips this). Both
+or `.md5`, such as `save.json.sha256` — `check`, `migrate`,
+`triage`, `report`, and `diff` verify it automatically
+(`--checksum off` skips this). `init-schema` and `init-rules`
+verify sample sidecars too and reject a sample whose checksum
+mismatches, unless `--checksum off` is given. Both
 coreutils lines (`<hex>  save.json`) and a bare hex digest are
 accepted, and the hash covers the file bytes exactly as on disk. A
 missing sidecar is not a finding, and an extension-replaced name such
@@ -356,7 +360,9 @@ the system light/dark preference, fits narrow screens without
 horizontal scrolling, and is print-friendly. Save values and checksum
 digests are never included. File paths are shown as given on the
 command line, so check them before sharing a report. `migrate`
-rejects the `html` format (exit code 2).
+rejects the `html` format (exit code 2), and `diff` has no `html`
+choice at all (only `text` and `json`), so asking for it is a
+usage error (exit code 2).
 
 ### Config file
 
@@ -458,20 +464,26 @@ draft for review, not automatic migration.
 ### `completion`
 
 Prints a shell completion script for `bash`, `zsh`, or `fish`, for
-example `godot-save-doctor completion bash`. Save or source the output
-according to your shell's conventions.
+example `godot-save-doctor completion bash`. For bash, save the output
+where bash-completion loads it or source it. For zsh, save it as
+`_godot-save-doctor` in a directory on `fpath` before `compinit` runs,
+or source it after `compinit`. For fish, save it as
+`~/.config/fish/completions/godot-save-doctor.fish`. In bash and zsh,
+choice options also complete in equals form (for example
+`--format=json`), and numeric or pattern options do not suggest file
+names.
 
 ### Exit codes
 
 | Code | Meaning |
 | --- | --- |
 | 0 | No findings at or above the `--fail-on` severity (for `triage`/`report`: at least one `viable` candidate/slot; for `diff`: no differences, or differences with `--exit-zero`; for `check --watch`: stopped with Ctrl-C) |
-| 1 | Findings at or above the `--fail-on` severity; for `triage`/`report`, no `viable` candidate/slot; for `migrate`, a version mismatch or a schema-validation abort before writing; for `diff`, differences found or a file that did not parse |
+| 1 | Findings at or above the `--fail-on` severity; for `triage`/`report`, no `viable` candidate/slot; for `migrate`, a version mismatch, a migration operation failure (`GSD027`), or a schema-validation abort before writing; for `diff`, differences found or a file that did not parse |
 | 2 | Usage or I/O error, including a missing input file |
 
 ## What it checks
 
-Findings carry a check code (`GSD001`–`GSD041`, table below; at 0.4.0
+Findings carry a check code (`GSD001`–`GSD041`, table below; at 0.4.1
 the table may still change) and a severity of `error`, `warning`, or
 `info`. Categories include:
 
@@ -528,7 +540,7 @@ Duplicate keys and sections are warnings, and the later value wins
 | `GSD030` | warning | malformed uid |
 | `GSD031` | error / warning | no `[resource]` section (or duplicate) |
 | `GSD032` | warning | ext/sub resource missing id |
-| `GSD033` | error | property outside any section |
+| `GSD033` | error | property outside any section, or under a `[gd_resource]`/`[ext_resource]` header (those headings have no property body) |
 | `GSD034` | warning | unknown ExtResource/SubResource reference |
 | `GSD035` | error | checksum mismatch with sidecar (save may be corrupted, or sidecar stale) |
 | `GSD036` | warning | checksum sidecar malformed; not verified |
@@ -601,6 +613,10 @@ A schema is a JSON file describing the save layout you expect:
   backtracking (nested quantifiers such as `(a+)+`, ambiguous
   quantified alternation such as `(a|aa)+`) are refused as a
   schema usage error (exit code 2) instead of being executed.
+  A string longer than 10000 characters is not matched against
+  `pattern` (to bound matching time); instead it is reported as
+  a `GSD022` error stating the pattern was not checked, so an
+  over-long value cannot silently bypass the constraint.
 - `unknown_keys` accepts `"warn"` (warning), `"error"`, or `"ignore"`
   (the default when omitted). Together with `known_keys` it reports
   top-level keys that are not in the known list.
@@ -629,6 +645,9 @@ A schema is a JSON file describing the save layout you expect:
   32 levels, is a schema usage error (exit code 2).
 
 Run `godot-save-doctor init-schema` for a starting template.
+A worked `items`/`values` example ships in the repository:
+`example/schema_items_values.json` checks `example/save_slots.json`
+(inventory array elements and a dynamic-key slots map).
 
 ## Migration rules format
 
@@ -658,6 +677,8 @@ the same dot notation as schemas. Run
 `godot-save-doctor init-rules` for a starting template. Rules
 marked `"draft": true` (inferred drafts) are refused by `migrate`
 until they are reviewed and the field is removed.
+`example/rules_draft.json` is such an inferred draft, generated
+from `example/save_v1.json` and `example/save_v2.json`.
 
 Example — preview first, then write to a new file:
 
@@ -680,6 +701,26 @@ The exit code fails the job when findings reach the `--fail-on`
 severity, which makes `check` usable as a regression gate for save
 fixtures and migration rules.
 
+### GitHub Action (`action.yml`)
+
+The repository root also ships a composite GitHub Action that runs
+`check --format github` for you:
+
+```yaml
+- uses: sik8h/godot-save-doctor@main
+  with:
+    paths: saves/ example/save_v2.json
+    schema: example/schema.json
+```
+
+| Input | Meaning |
+| --- | --- |
+| `paths` | Required. Save file and/or directory paths to check, separated by whitespace; directories are scanned recursively. Glob patterns are not expanded, and paths containing spaces are not supported here |
+| `schema` | Optional path to a schema JSON file |
+| `fail-on` | Optional: `error`, `warning`, or `never`. Leave empty to use the config file value, or the tool default (`error`) |
+| `baseline` | Optional path to a baseline JSON file; recorded findings are suppressed and counted in the summary |
+| `config` | Optional path to a config JSON file; the inputs above take precedence over its values |
+
 ## Limitations
 
 - Text formats only (JSON, ConfigFile `.cfg`, `.tres`). Binary saves
@@ -697,6 +738,12 @@ fixtures and migration rules.
 - A file that passes every check can still be semantically wrong for
   your game (for example, a valid number in an impossible game state).
   The schema narrows this risk but does not remove it.
+- On Windows, paths longer than the classic 260-character limit
+  may fail to open unless long-path support is enabled for Python;
+  shorten the path or enable long paths if a deep save folder
+  reports a usage error. Migration output always uses LF line
+  endings, even when the original `.tres` (or JSON/ConfigFile)
+  used CRLF.
 - Not yet verified on a real Windows machine.
 
 ## License

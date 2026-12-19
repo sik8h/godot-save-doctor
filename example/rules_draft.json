@@ -1,0 +1,27 @@
+{
+  "draft": true,
+  "from_version": 1,
+  "to_version": 2,
+  "version_path": "version",
+  "operations": [
+    {
+      "op": "rename",
+      "from": "gold",
+      "to": "coins"
+    },
+    {
+      "op": "coerce",
+      "path": "level",
+      "to": "integer"
+    },
+    {
+      "op": "set_default",
+      "path": "settings.volume",
+      "value": null
+    },
+    {
+      "op": "remove",
+      "path": "legacy_flag"
+    }
+  ]
+}

@@ -3,10 +3,11 @@
 [English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md)
 
 Una CLI sin conexión que inspecciona archivos de guardado de Godot: los
-comprueba contra un esquema, previsualiza migraciones basadas en reglas
-ordena candidatos de recuperación cuando existen varios archivos de
-guardado o copias de seguridad, y compara dos guardados por ruta de
-clave. Está pensada para CI, soporte al cliente
+comprueba contra un esquema, previsualiza migraciones basadas en
+reglas, ordena candidatos de recuperación cuando existen varios
+archivos de guardado o copias de seguridad, resume las ranuras en
+un `report` y compara dos guardados por ruta de clave. Está pensada
+para CI, soporte al cliente
 y depurar el guardado de un jugador sin ejecutar el juego.
 
 Es una herramienta no oficial. No está afiliada al proyecto Godot ni
@@ -98,7 +99,7 @@ Comprueba uno o más archivos de guardado en busca de corrupción y, con
 | `--fail-on error\|warning\|never` | Severidad mínima que hace que el código de salida sea 1 (por defecto `error`) |
 | `--max-file-mb N` | Señalar archivos de más de `N` MB (por defecto `16`; superar el límite es una advertencia y el análisis continúa, pero los archivos de más de 64 MB son un error y no se analizan) |
 | `--project-root DIR` | Para archivos `.tres`, verificar que las rutas `res://` de `ext_resource` existan bajo `DIR` |
-| `--checksum auto\|off` | Verificar los archivos de suma de comprobación (`<file>.sha256` / `<file>.md5`) si existen (por defecto `auto`); también en `migrate`, `triage`, `report` y `diff` |
+| `--checksum auto\|off` | Verificar los archivos de suma de comprobación (`<file>.sha256` / `<file>.md5`) si existen (por defecto `auto`); también en `migrate`, `triage`, `report`, `diff`, `init-schema` e `init-rules` |
 | `--config FILE` | Leer ajustes de un archivo JSON de configuración (ver abajo; también en `migrate`, `triage`, `report` y `diff`) |
 | `--baseline FILE` | Suprimir los hallazgos conocidos registrados en la línea base `FILE` (solo `check`; ver abajo) |
 | `--write-baseline FILE` | Registrar los hallazgos actuales en la línea base `FILE` (activos + suprimidos; el código de salida sigue reflejando los activos) |
@@ -313,8 +314,11 @@ los candidatos.
 
 Si una partida tiene un archivo de suma de comprobación junto a ella
 (el nombre completo más `.sha256` o `.md5`, como `save.json.sha256`),
-`check`, `migrate` y `triage` lo verifican automáticamente
-(`--checksum off` lo desactiva). Se aceptan líneas coreutils
+`check`, `migrate`, `triage`, `report` y `diff` lo verifican
+automáticamente (`--checksum off` lo desactiva). `init-schema` e
+`init-rules` también verifican los archivos de las muestras y
+rechazan una muestra cuya suma no coincida, salvo con
+`--checksum off`. Se aceptan líneas coreutils
 (`<hex>  save.json`) y un resumen hex suelto, y el hash cubre los
 bytes exactos en disco. Que no haya archivo no es un hallazgo, un
 nombre con la extensión reemplazada como `save.sha256` se ignora, y
@@ -388,7 +392,9 @@ estrechas sin desplazamiento horizontal y es apto para imprimir.
 Nunca incluye valores del guardado ni resúmenes de suma de
 comprobación. Las rutas se muestran tal como se dieron en la línea
 de comandos, así que revísalas antes de compartir un informe.
-`migrate` rechaza el formato `html` (código de salida 2).
+`migrate` rechaza el formato `html` (código de salida 2), y `diff`
+ni siquiera tiene la opción `html` (solo `text` y `json`), así que
+pedirla es un error de uso (código de salida 2).
 
 ### Archivo de configuración
 
@@ -497,21 +503,27 @@ automática.
 ### `completion`
 
 Imprime un script de completado de shell para `bash`, `zsh` o `fish`,
-por ejemplo `godot-save-doctor completion bash`. Guarda o carga la
-salida según las convenciones de tu shell.
+por ejemplo `godot-save-doctor completion bash`. En bash, guarda la
+salida donde la carga bash-completion o cárgala directamente. En zsh,
+guárdala como `_godot-save-doctor` en un directorio de `fpath` antes de
+ejecutar `compinit`, o cárgala después de `compinit`. En fish, guárdala
+como `~/.config/fish/completions/godot-save-doctor.fish`. En bash y zsh,
+las opciones con valores a elegir también se completan con signo igual
+(por ejemplo `--format=json`), y las opciones numéricas o de patrón no
+sugieren nombres de archivo.
 
 ### Códigos de salida
 
 | Código | Significado |
 | --- | --- |
 | 0 | Sin hallazgos en o por encima de la severidad `--fail-on` (en `triage`/`report`: al menos un candidato/ranura `viable`; en `diff`: sin diferencias, o con diferencias si se usa `--exit-zero`; en `check --watch`: detenido con Ctrl-C) |
-| 1 | Hallazgos en o por encima de la severidad `--fail-on`; en `triage`/`report`, ningún candidato/ranura `viable`; en `migrate`, versión no coincidente o interrupción por validación de esquema antes de escribir; en `diff`, diferencias o un archivo que no se pudo analizar |
+| 1 | Hallazgos en o por encima de la severidad `--fail-on`; en `triage`/`report`, ningún candidato/ranura `viable`; en `migrate`, versión no coincidente, fallo de una operación de migración (`GSD027`) o interrupción por validación de esquema antes de escribir; en `diff`, diferencias o un archivo que no se pudo analizar |
 | 2 | Error de uso o de E/S, incluido un archivo de entrada inexistente |
 
 ## Qué comprueba
 
 Los hallazgos llevan un código de comprobación (`GSD001`–`GSD041`,
-tabla siguiente; en 0.4.0 la tabla aún puede cambiar) y una severidad
+tabla siguiente; en 0.4.1 la tabla aún puede cambiar) y una severidad
 `error`, `warning` o `info`. Las categorías incluyen:
 
 - Archivos vacíos, contenido binario / bytes NUL, UTF-8 no válido, un
@@ -570,7 +582,7 @@ duplicadas y propiedades `.tres` duplicadas).
 | `GSD030` | warning | uid mal formado |
 | `GSD031` | error / warning | sin sección `[resource]` (o duplicada) |
 | `GSD032` | warning | recurso ext/sub sin id |
-| `GSD033` | error | propiedad fuera de toda sección |
+| `GSD033` | error | propiedad fuera de toda sección, o bajo la cabecera `[gd_resource]`/`[ext_resource]` (esas cabeceras no tienen cuerpo de propiedades) |
 | `GSD034` | warning | referencia ExtResource/SubResource desconocida |
 | `GSD035` | error | discrepancia con el archivo de suma (partida corrupta o archivo obsoleto) |
 | `GSD036` | warning | archivo de suma con formato incorrecto; no verificado |
@@ -647,7 +659,11 @@ esperas:
   propensas a un retroceso catastrófico (cuantificadores anidados
   como `(a+)+`, alternancias cuantificadas ambiguas como
   `(a|aa)+`) se rechazan como error de uso del esquema (código de
-  salida 2) en lugar de ejecutarse.
+  salida 2) en lugar de ejecutarse. Una cadena de más de 10000
+  caracteres no se compara con `pattern` (para acotar el tiempo
+  de coincidencia); en su lugar se informa como un error
+  `GSD022` que indica que el patrón no se comprobó, así un valor
+  demasiado largo no puede eludir la restricción en silencio.
 - `unknown_keys` acepta `"warn"` (advertencia), `"error"` o `"ignore"`
   (el valor por defecto si se omite). Junto con `known_keys` reporta las
   claves de nivel superior que no están en la lista conocida.
@@ -679,7 +695,9 @@ esperas:
   niveles, es un error de uso del esquema (código de salida 2).
 
 Ejecuta `godot-save-doctor init-schema` para obtener una plantilla
-inicial.
+inicial. El repositorio incluye un ejemplo de `items`/`values`:
+`example/schema_items_values.json` comprueba `example/save_slots.json`
+(elementos del inventario y un mapa de ranuras con claves dinámicas).
 
 ## Formato de las reglas de migración
 
@@ -710,6 +728,8 @@ notación con puntos que los esquemas. Ejecuta
 `godot-save-doctor init-rules` para obtener una plantilla inicial.
 Las reglas marcadas `"draft": true` (borradores inferidos) son
 rechazadas por `migrate` hasta revisarlas y eliminar el campo.
+`example/rules_draft.json` es un borrador inferido de ejemplo,
+generado desde `example/save_v1.json` y `example/save_v2.json`.
 
 Ejemplo: primero la vista previa y luego escribir en un archivo nuevo.
 
@@ -732,6 +752,26 @@ El código de salida hace fallar el trabajo cuando los hallazgos alcanzan
 la severidad `--fail-on`, lo que permite usar `check` como puerta de
 regresión para fixtures de guardado y reglas de migración.
 
+### GitHub Action (`action.yml`)
+
+La raíz del repositorio también incluye una GitHub Action compuesta
+(composite) que ejecuta `check --format github` por ti:
+
+```yaml
+- uses: sik8h/godot-save-doctor@main
+  with:
+    paths: saves/ example/save_v2.json
+    schema: example/schema.json
+```
+
+| Entrada | Significado |
+| --- | --- |
+| `paths` | Obligatoria. Rutas de archivos de guardado y/o directorios a comprobar, separadas por espacios; los directorios se escanean recursivamente. Los patrones glob no se expanden y aquí no se admiten rutas con espacios |
+| `schema` | Opcional. Ruta a un archivo JSON de esquema |
+| `fail-on` | Opcional: `error`, `warning` o `never`. Déjala vacía para usar el valor del archivo de configuración o el predeterminado de la herramienta (`error`) |
+| `baseline` | Opcional. Ruta a un archivo JSON de línea base; los hallazgos registrados se suprimen y se cuentan en el resumen |
+| `config` | Opcional. Ruta a un archivo JSON de configuración; las entradas anteriores tienen prioridad sobre sus valores |
+
 ## Limitaciones
 
 - Solo formatos de texto (JSON, ConfigFile `.cfg`, `.tres`). Los
@@ -752,6 +792,12 @@ regresión para fixtures de guardado y reglas de migración.
   semánticamente incorrecto para tu juego (por ejemplo, un número válido
   en un estado de juego imposible). El esquema reduce este riesgo, pero
   no lo elimina.
+- En Windows, las rutas que superan el límite clásico de 260
+  caracteres pueden no abrirse si el soporte de rutas largas no
+  está activado para Python; acorta la ruta o actívalo si una
+  carpeta de guardado profunda da un error de uso. La salida de
+  la migración siempre usa saltos de línea LF, aunque el `.tres`
+  original (o JSON/ConfigFile) usara CRLF.
 - Aún no verificado en una máquina Windows real.
 
 ## Licencia

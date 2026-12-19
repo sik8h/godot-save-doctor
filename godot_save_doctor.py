@@ -58,7 +58,7 @@ import tempfile
 import time
 from urllib.parse import quote
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 TOOL = "godot-save-doctor"
 
 MAX_DEPTH = 100
@@ -141,6 +141,7 @@ DIFF_FINGERPRINT_CACHE_LIMIT = 200000
 # overlapping variable-length segments) are refused as a schema
 # usage error instead of being executed.
 SCHEMA_PATTERN_MAX_LENGTH = 512
+SCHEMA_PATTERN_MAX_VALUE_LENGTH = 10000
 SCHEMA_PATTERN_MAX_REPEAT = 10000
 
 INFER_VERSION_CANDIDATES = {
@@ -186,7 +187,8 @@ RULE_DESCRIPTIONS = {
     "GSD030": "malformed uid",
     "GSD031": ".tres has no [resource] section",
     "GSD032": "ext/sub resource missing id",
-    "GSD033": "property outside any section",
+    "GSD033": "property outside any section or under a "
+              "[gd_resource]/[ext_resource] header",
     "GSD034": "unknown Ext/SubResource reference",
     "GSD035": "checksum mismatch",
     "GSD036": "checksum sidecar malformed",
@@ -344,6 +346,17 @@ def _entry_is_link(entry):
     return bool(attrs & 0x400)  # FILE_ATTRIBUTE_REPARSE_POINT
 
 
+def _entry_is_hidden(entry):
+    """True for dot names and Windows FILE_ATTRIBUTE_HIDDEN entries."""
+    if entry.name.startswith("."):
+        return True
+    try:
+        attrs = entry.stat(follow_symlinks=False).st_file_attributes
+    except (OSError, AttributeError):
+        return False
+    return bool(attrs & 0x2)  # FILE_ATTRIBUTE_HIDDEN
+
+
 def _scan_directory(root, input_format, exclude, include_hidden):
     """Recursively collect supported candidates under one root.
 
@@ -374,7 +387,7 @@ def _scan_directory(root, input_format, exclude, include_hidden):
             name = entry.name
             child_rel = name if not rel else rel + "/" + name
             child_display = os.path.join(display, name)
-            if name.startswith(".") and not include_hidden:
+            if not include_hidden and _entry_is_hidden(entry):
                 continue
             if _matches_exclude(child_rel, exclude):
                 continue
@@ -388,7 +401,7 @@ def _scan_directory(root, input_format, exclude, include_hidden):
                 raise UsageError("cannot access %s: %s"
                                  % (child_display, exc.strerror or exc))
             if is_dir:
-                if name in SCAN_SKIP_DIRS:
+                if name.casefold() in SCAN_SKIP_DIRS:
                     continue
                 child_depth = depth + 1
                 if child_depth > MAX_SCAN_DEPTH:
@@ -631,10 +644,10 @@ class VariantParser:
                     if ch2 == ")":
                         self.pos += 1
                         break
-                    self.error("expected ',' or ')' in %s(...)" % word)
+                    self.error("expected ',' or ')' in constructor call")
                 return VariantValue(word, args)
-            self.error("unknown bare word %r" % word)
-        self.error("unexpected character %r" % ch)
+            self.error("unknown bare word (%d characters)" % len(word))
+        self.error("unexpected character")
 
     def parse_string(self):
         quote = self.text[self.pos]
@@ -1092,7 +1105,7 @@ def _parse_header_attrs(rest):
         parser.pos = match.end()
         parser.skip_ws()
         if parser.peek() != "=":
-            raise VariantError("expected '=' after header attribute %s" % name)
+            raise VariantError("expected '=' after header attribute")
         parser.pos += 1
         attrs[name] = parser.parse_value(0)
 
@@ -1284,6 +1297,20 @@ def parse_tres_text(text, project_root=None):
         value_text, last = _collect_value(lines, i - 1, value_text)
         start_idx = i - 1
         i = last + 1
+        if current in ("gd_resource", "ext_resource"):
+            # These headings carry attributes only and have no
+            # property body in the .tres format; Godot never reads
+            # a property written under one, so the value would be
+            # silently lost.  Flag it instead of dropping it (the
+            # multi-line value above is still consumed so following
+            # lines parse normally).
+            findings.append(finding(
+                "GSD033", "error",
+                "property under [%s] header; [%s] has no property "
+                "body, properties belong in [resource] or "
+                "[sub_resource]" % (current, current),
+                line=lineno, key=key))
+            continue
         if current in ("resource", "sub_resource"):
             if key in current_keys:
                 findings.append(finding(
@@ -1312,8 +1339,7 @@ def parse_tres_text(text, project_root=None):
                     id_styles.append(("int", lineno))
                 elif isinstance(arg, str):
                     id_styles.append(("str", lineno))
-        if current in ("ext_resource", "sub_resource") \
-                and current_section is not None:
+        if current == "sub_resource" and current_section is not None:
             current_section[key] = value
         if current == "resource":
             data["resource"][key] = value
@@ -2198,8 +2224,16 @@ def _check_schema_pattern(pattern):
                     raise _UnsafePattern("unterminated conditional")
                 pos[0] = close + 1
             else:
+                # Consume the whole group prefix: named groups
+                # (?P<name>...), lookarounds (?= (?! (?<= (?<!,
+                # atomic (?>...), non-capturing (?:...), and
+                # inline flags (?i) / (?i:...).  Consuming only
+                # "?P" would leave "<name>" to be parsed as a
+                # literal separator, letting (?P<n>a+)+ slip past
+                # the nested-quantifier check.
                 match = re.match(
-                    r"\?(?:[:=!>P]|<[^>]*>|[a-zA-Z-]*[:)])", rest)
+                    r"\?(?:P<[^>]+>|<=|<!|[:=!>]"
+                    r"|[a-zA-Z]*(?:-[a-zA-Z]*)?[:)])", rest)
                 if match:
                     pos[0] += match.end()
                     if match.group(0).endswith(")"):
@@ -2590,11 +2624,21 @@ def _check_schema_spec(value, spec, path, findings,
             findings.append(finding(
                 "GSD022", "error", "string is longer than max_length",
                 key=path))
-        if spec.get("pattern") and len(value) <= 10000 \
-                and not re.search(spec["pattern"], value):
-            findings.append(finding(
-                "GSD022", "error", "string does not match the pattern",
-                key=path))
+        if spec.get("pattern"):
+            if len(value) > SCHEMA_PATTERN_MAX_VALUE_LENGTH:
+                # Never skip silently: an over-long value could
+                # otherwise bypass the pattern constraint.
+                findings.append(finding(
+                    "GSD022", "error",
+                    "string is longer than %d characters; "
+                    "pattern was not checked"
+                    % SCHEMA_PATTERN_MAX_VALUE_LENGTH,
+                    key=path))
+            elif not re.search(spec["pattern"], value):
+                findings.append(finding(
+                    "GSD022", "error",
+                    "string does not match the pattern",
+                    key=path))
     if isinstance(value, list):
         if spec.get("min_items") is not None \
                 and len(value) < spec["min_items"]:
@@ -2980,9 +3024,14 @@ def apply_migration(data, rules, fmt):
                 path = _normalize_path(op["path"], fmt)
                 value = get_path(new_data, path)
                 if value is _MISSING:
-                    changes.append({"op": name, "path": path,
-                                    "status": "skipped",
-                                    "note": "path not present"})
+                    entry = {"op": name, "path": path,
+                             "status": "skipped",
+                             "note": "path not present"}
+                    if op.get("min") is not None:
+                        entry["min"] = op["min"]
+                    if op.get("max") is not None:
+                        entry["max"] = op["max"]
+                    changes.append(entry)
                     continue
                 if isinstance(value, bool) \
                         or not isinstance(value, (int, float)):
@@ -3007,6 +3056,7 @@ def apply_migration(data, rules, fmt):
                 value = get_path(new_data, path)
                 if value is _MISSING:
                     changes.append({"op": name, "path": path,
+                                    "to": op["to"],
                                     "status": "skipped",
                                     "note": "path not present"})
                     continue
@@ -3367,6 +3417,17 @@ def _baseline_path(path):
     return os.path.normpath(text).replace(os.sep, "/")
 
 
+def _baseline_key(path):
+    """Comparison key for a baseline path.
+
+    ``os.path.normcase`` folds case (and separators) on Windows, so a
+    baseline recorded as ``Save.json`` still matches a run naming
+    ``save.json``; on POSIX it is the identity.  Only the comparison
+    key is folded — the stored/displayed path keeps its given form.
+    """
+    return os.path.normcase(_baseline_path(path))
+
+
 def load_baseline(path):
     """Load and strictly validate a baseline file; UsageError if bad."""
     data = load_json_file(path, "baseline")
@@ -3412,14 +3473,14 @@ def apply_baseline(results, entries):
     """
     pool = {}
     for idx, entry in enumerate(entries):
-        pool.setdefault((entry["path"], entry["code"], entry["key"]),
-                        []).append(idx)
+        pool.setdefault((_baseline_key(entry["path"]), entry["code"],
+                         entry["key"]), []).append(idx)
     used = [False] * len(entries)
     pending = []  # (result, finding) not suppressed in the first pass
     for result in results:
         result["suppressed"] = []
         active = []
-        norm = _baseline_path(result["path"])
+        norm = _baseline_key(result["path"])
         for order, item in enumerate(result["findings"]):
             item["_order"] = order
             chosen = None
@@ -3462,6 +3523,26 @@ def _same_file(path_a, path_b):
         return False
 
 
+def _replace_with_retry(src, dst):
+    """os.replace with a short retry on PermissionError.
+
+    On Windows the destination can be transiently locked by the
+    game, an antivirus scanner, or the search indexer; a few short
+    retries ride that out instead of failing the whole write.  Other
+    errors propagate immediately.
+    """
+    delay = 0.01
+    for attempt in range(5):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(delay)
+            delay *= 2
+
+
 def write_baseline(path, results, protected_paths):
     """Atomically write active+suppressed findings as a baseline.
 
@@ -3502,7 +3583,7 @@ def write_baseline(path, results, protected_paths):
                 prefix=".godot-save-doctor-baseline-", delete=False) as fh:
             tmp_path = fh.name
             fh.write(text)
-        os.replace(tmp_path, path)
+        _replace_with_retry(tmp_path, path)
         tmp_path = None
     except OSError as exc:
         raise UsageError("cannot write baseline %s: %s"
@@ -3519,16 +3600,24 @@ def write_baseline(path, results, protected_paths):
     return len(entries)
 
 
-def print_findings(findings, indent="  "):
+def findings_lines(findings, indent="  "):
+    lines = []
     for item in findings:
         where = ""
         if "line" in item:
             where += " line %d" % item["line"]
         if "key" in item:
             where += " key %s" % _text_safe(item["key"])
-        print("%s%s %s%s: %s" % (indent, item["severity"].upper(),
-                                  item["code"], where,
-                                  _text_safe(item["message"])))
+        lines.append("%s%s %s%s: %s" % (indent,
+                                        item["severity"].upper(),
+                                        item["code"], where,
+                                        _text_safe(item["message"])))
+    return lines
+
+
+def print_findings(findings, indent="  "):
+    for line in findings_lines(findings, indent):
+        print(line)
 
 
 def _github_escape(text, property_value=False):
@@ -4408,6 +4497,73 @@ def _run_check(args, watch_run=None):
     return 1 if fail_reached(results, args.fail_on) else 0
 
 
+
+def render_migrate_report(args, result, ok, output_written, chain_report,
+                          changes, findings, summary):
+    """Render the migrate report to a string without printing.
+
+    cmd_migrate renders before writing the output file, so a
+    rendering failure can never leave a written output behind a
+    failure exit code.
+    """
+    if args.format == "json":
+        return json.dumps({
+            "tool": TOOL, "version": __version__, "command": "migrate",
+            "file": args.file, "format": result["format"], "ok": ok,
+            "preview": output_written is None,
+            "output": output_written,
+            "chain": chain_report,
+            "changes": changes, "findings": findings,
+            "checksum": result["checksum"],
+            "files": [{"path": args.file, "format": result["format"],
+                       "ok": ok, "checksum": result["checksum"],
+                       "findings": findings}],
+            "summary": summary,
+        }, ensure_ascii=False, indent=2)
+    lines = []
+    mode = "preview (nothing written)" if output_written is None \
+        else "wrote %s" % _text_safe(output_written)
+    lines.append("%s [%s] migrate %s" % (_text_safe(args.file),
+                                         result["format"], mode))
+    if chain_report is not None:
+        if chain_report["steps"]:
+            for step in chain_report["steps"]:
+                lines.append("  step %s -> %s: %d applied, %d skipped"
+                             % (step["from"], step["to"],
+                                step["applied"], step["skipped"]))
+        else:
+            lines.append("  already at version %s; no steps to apply"
+                         % chain_report["from_version"])
+    for change in changes:
+        if change["op"] == "rename":
+            line = "  %s rename %s -> %s" % (
+                change["status"], change.get("from", ""),
+                change.get("to", ""))
+        else:
+            line = "  %s %s %s" % (change["status"], change["op"],
+                                   change.get("path", ""))
+            if "value" in change:
+                line += " = %s" % json.dumps(change["value"],
+                                             ensure_ascii=False)
+            if change["op"] == "coerce" and "to" in change:
+                line += " to %s" % change["to"]
+            if change["op"] == "clamp":
+                bounds = []
+                if "min" in change:
+                    bounds.append("min %s" % change["min"])
+                if "max" in change:
+                    bounds.append("max %s" % change["max"])
+                if bounds:
+                    line += " (%s)" % ", ".join(bounds)
+        if change.get("note"):
+            line += " [%s]" % change["note"]
+        lines.append(_text_safe(line))
+    lines.extend(findings_lines(findings))
+    if not ok:
+        lines.append("migration aborted; no file was written")
+    return "\n".join(lines)
+
+
 def cmd_migrate(args):
     rules = validate_rules_shape(load_json_file(args.rules, "rules"))
     schema = None
@@ -4449,6 +4605,24 @@ def cmd_migrate(args):
                 fatal = True
     else:
         new_data = None
+    # Checksum findings are shown but never block a migration, and no
+    # sidecar is created or updated for the output file.
+    ok = not fatal and not any(
+        f["severity"] == "error"
+        and f["code"] not in ("GSD035", "GSD036", "GSD037")
+        for f in findings)
+    summary = summarize([{"findings": findings}])
+    summary["changes"] = len([c for c in changes
+                              if c["status"] == "applied"])
+    if chain_report is not None:
+        summary["steps"] = len(chain_report["steps"])
+    # Render the whole report before writing anything: if rendering
+    # ever failed, the exit code and the output file must not
+    # disagree about whether the migration happened.
+    planned_output = args.output if args.output and not fatal else None
+    report = render_migrate_report(args, result, ok, planned_output,
+                                   chain_report, changes, findings,
+                                   summary)
     if args.output and not fatal:
         out_abs = os.path.abspath(args.output)
         if out_abs == os.path.abspath(args.file):
@@ -4490,7 +4664,7 @@ def cmd_migrate(args):
                     delete=False) as fh:
                 tmp_path = fh.name
                 fh.write(text)
-            os.replace(tmp_path, out_abs)
+            _replace_with_retry(tmp_path, out_abs)
             tmp_path = None
         except OSError as exc:
             raise UsageError("cannot write output %s: %s"
@@ -4509,70 +4683,7 @@ def cmd_migrate(args):
             raise UsageError(
                 "output path is the original file; the original is "
                 "never modified, choose a different output path")
-    # Checksum findings are shown but never block a migration, and no
-    # sidecar is created or updated for the output file.
-    ok = not fatal and not any(
-        f["severity"] == "error"
-        and f["code"] not in ("GSD035", "GSD036", "GSD037")
-        for f in findings)
-    summary = summarize([{"findings": findings}])
-    summary["changes"] = len([c for c in changes
-                              if c["status"] == "applied"])
-    if chain_report is not None:
-        summary["steps"] = len(chain_report["steps"])
-    if args.format == "json":
-        print(json.dumps({
-            "tool": TOOL, "version": __version__, "command": "migrate",
-            "file": args.file, "format": result["format"], "ok": ok,
-            "preview": output_written is None,
-            "output": output_written,
-            "chain": chain_report,
-            "changes": changes, "findings": findings,
-            "checksum": result["checksum"],
-            "files": [{"path": args.file, "format": result["format"],
-                       "ok": ok, "checksum": result["checksum"],
-                       "findings": findings}],
-            "summary": summary,
-        }, ensure_ascii=False, indent=2))
-    else:
-        mode = "preview (nothing written)" if output_written is None \
-            else "wrote %s" % _text_safe(output_written)
-        print("%s [%s] migrate %s" % (_text_safe(args.file),
-                                      result["format"], mode))
-        if chain_report is not None:
-            if chain_report["steps"]:
-                for step in chain_report["steps"]:
-                    print("  step %s -> %s: %d applied, %d skipped"
-                          % (step["from"], step["to"],
-                             step["applied"], step["skipped"]))
-            else:
-                print("  already at version %s; no steps to apply"
-                      % chain_report["from_version"])
-        for change in changes:
-            if change["op"] == "rename":
-                line = "  %s rename %s -> %s" % (
-                    change["status"], change["from"], change["to"])
-            else:
-                line = "  %s %s %s" % (change["status"], change["op"],
-                                       change.get("path", ""))
-                if "value" in change:
-                    line += " = %s" % json.dumps(change["value"],
-                                                 ensure_ascii=False)
-                if change["op"] == "coerce":
-                    line += " to %s" % change["to"]
-                if change["op"] == "clamp":
-                    bounds = []
-                    if "min" in change:
-                        bounds.append("min %s" % change["min"])
-                    if "max" in change:
-                        bounds.append("max %s" % change["max"])
-                    line += " (%s)" % ", ".join(bounds)
-            if change.get("note"):
-                line += " [%s]" % change["note"]
-            print(_text_safe(line))
-        print_findings(findings)
-        if not ok:
-            print("migration aborted; no file was written")
+    print(report)
     return 0 if ok else 1
 
 
@@ -5332,8 +5443,14 @@ def diff_values(old, new, segments, options, changes, counters):
         if not old and not new:
             counters["unchanged"] += 1
             return
-        keys = sorted(set(old) | set(new),
-                      key=lambda k: (str(k).casefold(), str(k)))
+        if changes is None:
+            # Count-only mode: counters do not depend on visit
+            # order, so skip sorting every dict's keys (the report
+            # pair matrix runs this for every slot pair).
+            keys = set(old) | set(new)
+        else:
+            keys = sorted(set(old) | set(new),
+                          key=lambda k: (str(k).casefold(), str(k)))
         for key in keys:
             child = _diff_child(segments, key)
             if key not in old:
@@ -7250,11 +7367,18 @@ COMPLETION_VALUE_OPTIONS = frozenset((
     "--unknown-keys", "--array-mode", "--to-version",
     "--watch-interval", "--watch-max-runs",
 ))
-COMPLETION_PATH_OPTIONS = frozenset((
+COMPLETION_PATH_OPTIONS = (
     "--schema", "--project-root", "--rules", "--output",
     "--baseline", "--write-baseline", "--config", "--from",
     "--from-diff",
-))
+)
+# Value options whose value is a number, a glob or a dotted path:
+# completion must not offer file names for these.
+COMPLETION_OTHER_VALUE_OPTIONS = (
+    "--max-file-mb", "--exclude", "--max-files", "--max-total-mb",
+    "--top", "--ignore", "--max-changes", "--version-field",
+    "--to-version", "--watch-interval", "--watch-max-runs",
+)
 # --format choices differ per command: only check has github/sarif;
 # migrate has neither github/sarif nor html.
 COMPLETION_FORMATS = {
@@ -7264,55 +7388,173 @@ COMPLETION_FORMATS = {
     "report": "text json html",
     "diff": "text json",
 }
+COMPLETION_CHOICES = {
+    "--fail-on": "error warning never",
+    "--input-format": "auto json config tres",
+    "--input-format-old": "auto json config tres",
+    "--input-format-new": "auto json config tres",
+    "--checksum": "auto off",
+    "--unknown-keys": "warn error ignore",
+    "--array-mode": "index sequence",
+}
 
 
 def render_completion(shell):
     """Return a shell completion script for bash, zsh or fish."""
     commands = " ".join(COMPLETION_COMMANDS)
     shells = " ".join(COMPLETION_SHELLS)
+    path_pattern = "|".join(COMPLETION_PATH_OPTIONS)
+    other_pattern = "|".join(COMPLETION_OTHER_VALUE_OPTIONS)
     if shell == "bash":
         lines = [
             "# bash completion for %s" % TOOL,
             "_godot_save_doctor() {",
-            "    local cur prev cmd opts",
+            "    local cur prev cmd opts opt val i",
             "    COMPREPLY=()",
             "    cur=\"${COMP_WORDS[COMP_CWORD]}\"",
             "    prev=\"${COMP_WORDS[COMP_CWORD-1]}\"",
             "    cmd=\"${COMP_WORDS[1]}\"",
+            "    # COMP_WORDBREAKS splits --format=json at the = sign:",
+            "    # prev is \"=\" and the option is the word before it.",
+            "    if [ \"$prev\" = \"=\" ] && [ \"$COMP_CWORD\" -ge 3 ]; then",
+            "        opt=\"${COMP_WORDS[COMP_CWORD-2]}\"",
+            "        case \"$opt\" in",
+            "            --format)",
+            "                if [ \"$cmd\" = \"check\" ]; then",
+            "                    COMPREPLY=( $(compgen -W "
+            "\"%s\" -- \"$cur\") )" % COMPLETION_FORMATS["check"],
+            "                elif [ \"$cmd\" = \"triage\" ] || "
+            "[ \"$cmd\" = \"report\" ]; then",
+            "                    COMPREPLY=( $(compgen -W "
+            "\"%s\" -- \"$cur\") )" % COMPLETION_FORMATS["triage"],
+            "                else",
+            "                    COMPREPLY=( $(compgen -W "
+            "\"%s\" -- \"$cur\") )" % COMPLETION_FORMATS["migrate"],
+            "                fi",
+            "                return 0 ;;",
+        ]
+        for option, choices in COMPLETION_CHOICES.items():
+            lines += [
+                "            %s)" % option,
+                "                COMPREPLY=( $(compgen -W "
+                "\"%s\" -- \"$cur\") )" % choices,
+                "                return 0 ;;",
+            ]
+        lines += [
+            "            %s)" % path_pattern,
+            "                return 0 ;;",
+            "            %s)" % other_pattern,
+            "                compopt +o default 2>/dev/null",
+            "                return 0 ;;",
+            "        esac",
+            "    fi",
             "    case \"$prev\" in",
             "        --format)",
-            "            if [ \"$cmd\" = \"check\" ]; then",
+            "            if [ \"$cur\" = \"=\" ]; then",
+            "                if [ \"$cmd\" = \"check\" ]; then",
+            "                    COMPREPLY=( $(compgen -W \"%s\" "
+            "-- \"$cur\") )"
+            % " ".join("=" + c
+                       for c in COMPLETION_FORMATS["check"].split()),
+            "                elif [ \"$cmd\" = \"triage\" ] || "
+            "[ \"$cmd\" = \"report\" ]; then",
+            "                    COMPREPLY=( $(compgen -W \"%s\" "
+            "-- \"$cur\") )"
+            % " ".join("=" + c
+                       for c in COMPLETION_FORMATS["triage"].split()),
+            "                else",
+            "                    COMPREPLY=( $(compgen -W \"%s\" "
+            "-- \"$cur\") )"
+            % " ".join("=" + c
+                       for c in COMPLETION_FORMATS["migrate"].split()),
+            "                fi",
+            "            elif [ \"$cmd\" = \"check\" ]; then",
             "                COMPREPLY=( $(compgen -W "
-            "\"text json github sarif html\" -- \"$cur\") )",
+            "\"%s\" -- \"$cur\") )" % COMPLETION_FORMATS["check"],
             "            elif [ \"$cmd\" = \"triage\" ] || "
             "[ \"$cmd\" = \"report\" ]; then",
             "                COMPREPLY=( $(compgen -W "
-            "\"text json html\" -- \"$cur\") )",
+            "\"%s\" -- \"$cur\") )" % COMPLETION_FORMATS["triage"],
             "            else",
             "                COMPREPLY=( $(compgen -W "
-            "\"text json\" -- \"$cur\") )",
+            "\"%s\" -- \"$cur\") )" % COMPLETION_FORMATS["migrate"],
             "            fi",
             "            return 0 ;;",
-            "        --fail-on)",
-            "            COMPREPLY=( $(compgen -W "
-            "\"error warning never\" -- \"$cur\") )",
+        ]
+        for option, choices in COMPLETION_CHOICES.items():
+            lines += [
+                "        %s)" % option,
+                "            if [ \"$cur\" = \"=\" ]; then",
+                "                COMPREPLY=( $(compgen -W \"%s\" "
+                "-- \"$cur\") )"
+                % " ".join("=" + c for c in choices.split()),
+                "            else",
+                "                COMPREPLY=( $(compgen -W "
+                "\"%s\" -- \"$cur\") )" % choices,
+                "            fi",
+                "            return 0 ;;",
+            ]
+        lines += [
+            "        %s)" % path_pattern,
             "            return 0 ;;",
-            "        --input-format|--input-format-old|"
-            "--input-format-new)",
-            "            COMPREPLY=( $(compgen -W "
-            "\"auto json config tres\" -- \"$cur\") )",
+            "        %s)" % other_pattern,
+            "            compopt +o default 2>/dev/null",
             "            return 0 ;;",
-            "        --checksum)",
-            "            COMPREPLY=( $(compgen -W "
-            "\"auto off\" -- \"$cur\") )",
+            "    esac",
+            "    # Equals form in one word (COMP_WORDBREAKS without =).",
+            "    case \"$cur\" in",
+            "        --format=*)",
+            "            if [ \"$cmd\" = \"check\" ]; then",
+            "                COMPREPLY=( $(compgen -W \"%s\" "
+            "-- \"$cur\") )"
+            % " ".join("--format=" + c
+                       for c in COMPLETION_FORMATS["check"].split()),
+            "            elif [ \"$cmd\" = \"triage\" ] || "
+            "[ \"$cmd\" = \"report\" ]; then",
+            "                COMPREPLY=( $(compgen -W \"%s\" "
+            "-- \"$cur\") )"
+            % " ".join("--format=" + c
+                       for c in COMPLETION_FORMATS["triage"].split()),
+            "            else",
+            "                COMPREPLY=( $(compgen -W \"%s\" "
+            "-- \"$cur\") )"
+            % " ".join("--format=" + c
+                       for c in COMPLETION_FORMATS["migrate"].split()),
+            "            fi",
             "            return 0 ;;",
-            "        --unknown-keys)",
-            "            COMPREPLY=( $(compgen -W "
-            "\"warn error ignore\" -- \"$cur\") )",
+        ]
+        for option, choices in COMPLETION_CHOICES.items():
+            lines += [
+                "        %s=*)" % option,
+                "            COMPREPLY=( $(compgen -W \"%s\" "
+                "-- \"$cur\") )"
+                % " ".join(option + "=" + c for c in choices.split()),
+                "            return 0 ;;",
+            ]
+        lines += [
+            "        %s)"
+            % "|".join(o + "=*" for o in COMPLETION_PATH_OPTIONS),
+            "            opt=\"${cur%%=*}\"",
+            "            val=\"${cur#*=}\"",
+            "            local IFS=$'\\n'",
+            "            COMPREPLY=( $(compgen -f -- \"$val\") )",
+            "            for i in \"${!COMPREPLY[@]}\"; do",
+            "                if [ -d \"${COMPREPLY[i]}\" ]; then",
+            "                    COMPREPLY[i]=\"$opt=${COMPREPLY[i]}/\"",
+            "                else",
+            "                    COMPREPLY[i]=\"$opt=${COMPREPLY[i]}\"",
+            "                fi",
+            "            done",
+            "            if [ \"${#COMPREPLY[@]}\" -eq 1 ]; then",
+            "                case \"${COMPREPLY[0]}\" in",
+            "                    */) compopt -o nospace 2>/dev/null ;;",
+            "                esac",
+            "            fi",
             "            return 0 ;;",
-            "        --array-mode)",
-            "            COMPREPLY=( $(compgen -W "
-            "\"index sequence\" -- \"$cur\") )",
+            "        %s)"
+            % "|".join(o + "=*"
+                       for o in COMPLETION_OTHER_VALUE_OPTIONS),
+            "            compopt +o default 2>/dev/null",
             "            return 0 ;;",
             "    esac",
             "    if [ \"$COMP_CWORD\" -eq 1 ]; then",
@@ -7360,24 +7602,63 @@ def render_completion(shell):
             "        compadd -- $commands --help -h --version",
             "        return",
             "    fi",
+            "    case \"${words[CURRENT]}\" in",
+            "        --format=*)",
+            "            if [[ \"${words[2]}\" == \"check\" ]]; then",
+            "                compadd -- %s"
+            % " ".join("--format=" + c
+                       for c in COMPLETION_FORMATS["check"].split()),
+            "            elif [[ \"${words[2]}\" == \"triage\" || "
+            "\"${words[2]}\" == \"report\" ]]; then",
+            "                compadd -- %s"
+            % " ".join("--format=" + c
+                       for c in COMPLETION_FORMATS["triage"].split()),
+            "            else",
+            "                compadd -- %s"
+            % " ".join("--format=" + c
+                       for c in COMPLETION_FORMATS["migrate"].split()),
+            "            fi",
+            "            return ;;",
+        ]
+        for option, choices in COMPLETION_CHOICES.items():
+            lines.append(
+                "        %s=*) compadd -- %s; return ;;"
+                % (option,
+                   " ".join(option + "=" + c
+                            for c in choices.split())))
+        lines += [
+            "        %s)"
+            % "|".join(o + "=*" for o in COMPLETION_PATH_OPTIONS),
+            "            IPREFIX=\"${words[CURRENT]%%=*}=\"",
+            "            PREFIX=\"${words[CURRENT]#*=}\"",
+            "            _files",
+            "            return ;;",
+            "        %s)"
+            % "|".join(o + "=*"
+                       for o in COMPLETION_OTHER_VALUE_OPTIONS),
+            "            return ;;",
+            "    esac",
             "    case \"${words[CURRENT-1]}\" in",
             "        --format)",
             "            if [[ \"${words[2]}\" == \"check\" ]]; then",
-            "                compadd -- text json github sarif html",
+            "                compadd -- %s" % COMPLETION_FORMATS["check"],
             "            elif [[ \"${words[2]}\" == \"triage\" || "
             "\"${words[2]}\" == \"report\" ]]; then",
-            "                compadd -- text json html",
+            "                compadd -- %s" % COMPLETION_FORMATS["triage"],
             "            else",
-            "                compadd -- text json",
+            "                compadd -- %s" % COMPLETION_FORMATS["migrate"],
             "            fi",
             "            return ;;",
-            "        --fail-on) compadd -- error warning never; return ;;",
-            "        --input-format|--input-format-old|"
-            "--input-format-new)",
-            "            compadd -- auto json config tres; return ;;",
-            "        --checksum) compadd -- auto off; return ;;",
-            "        --unknown-keys) compadd -- warn error ignore; return ;;",
-            "        --array-mode) compadd -- index sequence; return ;;",
+        ]
+        for option, choices in COMPLETION_CHOICES.items():
+            lines.append(
+                "        %s) compadd -- %s; return ;;"
+                % (option, choices))
+        lines += [
+            "        %s)" % path_pattern,
+            "            _files; return ;;",
+            "        %s)" % other_pattern,
+            "            return ;;",
             "    esac",
             "    if [[ \"${words[2]}\" == \"completion\" ]]; then",
             "        if (( CURRENT == 3 )); then",
@@ -7401,7 +7682,14 @@ def render_completion(shell):
             "        *) compadd -- --help -h --version ;;",
             "    esac",
             "}",
-            "_godot_save_doctor \"$@\"",
+            "# Autoloaded by compinit (fpath): run the completion.",
+            "# Sourced directly after compinit: register instead of",
+            "# running outside a completion context (which fails).",
+            "if [[ \"$ZSH_EVAL_CONTEXT\" == *:loadautofunc ]]; then",
+            "    _godot_save_doctor \"$@\"",
+            "elif (( $+functions[compdef] )); then",
+            "    compdef _godot_save_doctor %s" % TOOL,
+            "fi",
         ]
         return "\n".join(lines) + "\n"
     if shell == "fish":
@@ -7435,16 +7723,8 @@ def render_completion(shell):
                         line += " -F"
                     if option == "--format":
                         line += " -a '%s'" % COMPLETION_FORMATS[command]
-                    elif option == "--fail-on":
-                        line += " -a 'error warning never'"
-                    elif option.startswith("--input-format"):
-                        line += " -a 'auto json config tres'"
-                    elif option == "--checksum":
-                        line += " -a 'auto off'"
-                    elif option == "--unknown-keys":
-                        line += " -a 'warn error ignore'"
-                    elif option == "--array-mode":
-                        line += " -a 'index sequence'"
+                    elif option in COMPLETION_CHOICES:
+                        line += " -a '%s'" % COMPLETION_CHOICES[option]
                 lines.append(line)
         return "\n".join(lines) + "\n"
     raise ValueError("unknown shell: %r" % (shell,))
@@ -7819,7 +8099,22 @@ def build_parser():
     return parser
 
 
+def _reconfigure_stdio():
+    """Force UTF-8 stdout/stderr so legacy Windows code pages
+    (cp949 etc.) cannot crash report printing with
+    UnicodeEncodeError on paths/keys outside the code page.
+    ``backslashreplace`` keeps lone surrogates printable, and
+    redirected report files get a consistent UTF-8 encoding."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8",
+                               errors="backslashreplace")
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
 def main(argv=None):
+    _reconfigure_stdio()
     parser = build_parser()
     args = parser.parse_args(argv)
     if not getattr(args, "func", None):
