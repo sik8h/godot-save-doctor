@@ -4,7 +4,8 @@
 
 Godot 저장 파일을 오프라인으로 검사하는 CLI입니다. 스키마 기준으로
 저장 파일을 검사하고, 규칙 기반 마이그레이션을 미리 보여 주고, 저장
-파일이나 백업이 여러 개 있을 때 복구 후보 순위를 매깁니다. CI, 고객
+파일이나 백업이 여러 개 있을 때 복구 후보 순위를 매기고, 저장 파일
+두 개를 키 경로로 비교합니다. CI, 고객
 지원, 게임을 실행하지 않고 플레이어 저장 파일을 디버깅하는 용도를
 상정합니다.
 
@@ -16,14 +17,15 @@ Godot 저장 파일을 오프라인으로 검사하는 CLI입니다. 스키마 �
 - **자동 복구·자동 수리를 하지 않습니다.** `triage`는 후보 순위와 그
   근거만 제시합니다. 어떤 파일을 골라 되돌릴지는 여전히 사람의
   결정입니다.
-- **원본 파일을 수정하지 않습니다.** `check`와 `triage`는 읽기
-  전용입니다. `migrate`는 기본으로 미리보기만 출력하고, `--output`으로
+- **원본 파일을 수정하지 않습니다.** `check`, `triage`, `diff`는
+  읽기 전용입니다. `migrate`는 기본으로 미리보기만 출력하고, `--output`으로
   지정한 새 파일에만 씁니다. 원본 경로에 쓰는 것은 `--force`를 줘도
   거부됩니다.
 - **저장 값을 출력하지 않습니다.** 보고서에는 파일 경로, 검사 코드,
   줄 번호, 키 경로만 들어갑니다. 플레이어 데이터가 새지 않게 보고서를
   공유할 수 있습니다. (마이그레이션 미리보기에서는 본인의 규칙 파일에
-  있는 값은 표시될 수 있으나, 저장 파일의 값은 표시되지 않습니다.)
+  있는 값은 표시될 수 있으나, 저장 파일의 값은 표시되지 않습니다.
+  유일한 예외는 설정 파일로 켤 수 없는 `diff --show-values`입니다.)
 - **바이너리 형식은 지원하지 않습니다.** 텍스트 형식인 JSON,
   ConfigFile(`.cfg`), 텍스트 리소스(`.tres`)만 읽습니다. `.res` 같은
   바이너리 파일은 크래시 없이 미지원으로 보고됩니다.
@@ -52,10 +54,13 @@ godot-save-doctor check save.json
 
 ```text
 godot-save-doctor check <path...> [options]
-godot-save-doctor migrate <file> --rules FILE [--output FILE] [--force] [--format text|json]
-godot-save-doctor triage <path...> [--schema FILE] [--format text|json]
-godot-save-doctor init-schema [path]
+godot-save-doctor migrate <file> [--rules FILE] [--output FILE] [--force] [--input-format auto|json|config|tres] [--format text|json] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE]
+godot-save-doctor triage <path...> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N] [--top N]
+godot-save-doctor diff <old> <new> [--format text|json] [--show-values] [--ignore PATH] [--max-changes N] [--stat] [--exit-zero] [--input-format auto|json|config|tres] [--input-format-old auto|json|config|tres] [--input-format-new auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--strict-number-types] [--config FILE]
+godot-save-doctor init-schema [path] [--from FILE ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--unknown-keys warn|error|ignore]
 godot-save-doctor init-rules [path]
+godot-save-doctor init-config [path]
+godot-save-doctor completion bash|zsh|fish
 godot-save-doctor --version
 godot-save-doctor --help
 ```
@@ -69,10 +74,18 @@ godot-save-doctor --help
 | --- | --- |
 | `--schema FILE` | 스키마 JSON 파일 기준으로 검사 (아래 참조) |
 | `--input-format auto\|json\|config\|tres` | 입력 형식. 기본값 `auto`는 백업 접미사(`.bak`, `.old`, `.tmp`, `.corrupt.bak`)를 벗긴 안쪽 확장자로 판정하므로 `save.json.bak`는 JSON으로 읽힘 |
-| `--format text\|json` | 출력 형식 (기본값 `text`) |
+| `--format text\|json\|github\|sarif\|html` | 출력 형식 (기본값 `text`). `github`는 CI용 GitHub Actions 주석(`::error file=...,line=...,title=GSD...::...`)을 finding마다 한 줄씩 출력. `sarif`는 코드 스캐닝 업로드용 순수 SARIF 2.1.0 JSON 보고서(ruleId = GSD 코드, 요약은 `runs[0].properties.summary`)를 출력. `html`은 단일 파일 HTML 보고서(아래 참조)를 출력. 저장 값은 포함되지 않음 |
 | `--fail-on error\|warning\|never` | 종료코드 1이 되는 최소 심각도 (기본값 `error`) |
 | `--max-file-mb N` | `N` MB보다 큰 파일을 표시 (기본값 `16`. 한도 초과는 경고 후 파싱을 계속하고, 64MB 초과는 오류이며 파싱하지 않음) |
 | `--project-root DIR` | `.tres`의 `ext_resource`에 적힌 `res://` 경로가 `DIR` 아래에 실제로 있는지 확인 |
+| `--checksum auto\|off` | 체크섬 사이드카(`<파일>.sha256` / `<파일>.md5`)가 있으면 검증 (기본값 `auto`). `migrate`·`triage`에도 있음 |
+| `--config FILE` | 설정 JSON 파일에서 설정 읽기 (아래 참조, `migrate`·`triage`도 가능) |
+| `--baseline FILE` | 기준선 `FILE`에 기록된 알려진 finding 억제 (`check` 전용, 아래 참조) |
+| `--write-baseline FILE` | 현재 finding을 기준선 `FILE`에 기록 (활성+억제, 종료코드는 활성 finding 기준 유지) |
+| `--exclude GLOB` | 디렉터리 스캔 시 `GLOB`에 맞는 발견 경로 제외 (반복 지정 가능, `triage`에도 있음, 아래 디렉터리 스캔 참조) |
+| `--include-hidden` | 디렉터리 스캔 시 숨김 파일·디렉터리 포함 (`triage`에도 있음) |
+| `--max-files N` | 처리할 저장 파일 최대 개수 (기본값 `check` 10000, `triage` 1000, 초과 시 사용법 오류) |
+| `--max-total-mb N` | 디렉터리에서 발견한 파일 합계 최대 크기 MB (기본값 `512`) |
 
 ### `migrate`
 
@@ -109,22 +122,213 @@ godot-save-doctor --help
 0건·70점 이상, `questionable`은 파싱 성공·40점 이상, 그 외는
 `unusable`입니다.
 
-### `init-schema`와 `init-rules`
+### `diff`
+
+저장 파일 두 개를 키 경로 기준으로 비교합니다. 예를 들어 백업과
+현재 저장을 비교할 수 있습니다.
+
+```bash
+godot-save-doctor diff save.json.bak save.json
+```
+
+비교는 의미 단위입니다. 공백·주석·키 순서·숫자 표기 차이는 차이가
+아닙니다. 변경은 `added`, `removed`, `changed`, `type_changed`
+네 종류로 키 경로(`player.hp`, `inventory[2]`)에 보고되며, 추가·삭제된
+하위 트리는 루트 1건으로 접어서 컨테이너 크기와 함께 표시합니다.
+배열은 인덱스로 비교하므로 중간 삽입 시 뒤 항목이 밀립니다.
+`true`와 `1`은 타입 변경이고, `1`과 `1.0`은
+`--strict-number-types`를 주지 않으면 차이가 아닙니다. ConfigFile
+섹션은 JSON 객체와 정렬되고(`[player] hp=80`은 `player.hp`),
+`.tres` 속성은 `resource.` 접두사를 유지하며, `Vector2(12, 34)` 같은
+Variant 값은 인자별로 비교합니다(`player.position[1]`).
+
+**기본적으로 값을 출력하지 않습니다.** 경로·변경 종류·타입(과
+컨테이너 크기)만 표시하므로 다른 보고서처럼 공유할 수 있습니다.
+`--show-values`를 명시할 때만 이전/새 값이 포함되며(텍스트는 값당
+200자에서 자르고, JSON은 전체 포함. Variant와 비유한 숫자는
+`{"$variant": ...}` / `{"$number": ...}`로 인코딩), 설정 파일로는
+켤 수 없습니다. 키 이름 자체는 다른 보고서와 마찬가지로 출력됩니다.
+
+옵션: `--format text|json`(기본값 `text`), `--ignore PATH`(반복
+가능, 해당 경로와 하위 트리 제외, `*`는 한 구간과 일치 — 타임스탬프·
+플레이 시간용, 제외 개수는 항상 보고), `--max-changes N`(표시 상한,
+기본값 `1000`, `0`은 전체 표시, 요약은 항상 전체 개수),
+`--stat`(요약 줄만), `--exit-zero`(차이가 있어도 종료 0),
+양쪽 공통 `--input-format` 또는 한쪽씩 `--input-format-old` /
+`--input-format-new`, 그리고 공통 `--max-file-mb`, `--project-root`,
+`--checksum`, `--config`. 디렉터리는 받지 않습니다(종료코드 2).
+한쪽이라도 파싱에 실패하면 양쪽 발견 항목을 `comparable: false`로
+보고하고 종료코드 1입니다(`--exit-zero`여도 마찬가지). 경고와 체크섬
+불일치는 표시만 하고 비교를 막지 않습니다. 이름 변경 추론은 하지
+않으므로 이름이 바뀐 키는 삭제 1건과 추가 1건으로 나타납니다.
+
+### 디렉터리 스캔
+
+`check`와 `triage`는 위치 인자로 디렉터리를 주면 재귀 스캔합니다.
+파일과 디렉터리를 섞을 수 있고 `--recursive` 플래그는 없습니다.
+`migrate`는 단일 파일 전용입니다. 발견 대상은 `.json`, `.cfg`,
+`.tres`와 백업 접미사 형태(`save.json.bak`,
+`save.json.corrupt.bak`)이며 대소문자를 구분하지 않습니다. 스캔에서
+발견한 체크섬 사이드카와 미지원 파일은 조용히 제외합니다(명시한
+미지원 파일은 기존처럼 `GSD006` 보고). `--input-format`을 강제하면
+발견 후보도 해당 형식으로 좁혀집니다. 스캔 디렉터리 안의 스키마·
+설정·기준선 파일은 자동 제외됩니다. 숨김 항목, 루트 아래
+`.godot`/`.git`/`.hg`/`.svn`, 루트 아래 심볼릭 링크, 일반 파일이
+아닌 항목은 기본 제외하고, `--include-hidden`이면 숨김 항목을
+포함하며, 숨김·`.godot` 루트를 명시하면 그대로 스캔합니다.
+`--exclude GLOB`(반복 가능)는 발견 경로를 가지치기합니다. 슬래시가
+없는 패턴은 모든 깊이의 파일명과, 슬래시가 있는 패턴은 스캔
+디렉터리 기준 상대 경로와 비교합니다(예: `cache/**`). 부정 패턴은
+지원하지 않습니다. 발견 순서는 결정적이고, 겹치는 입력의 중복은
+제거되며, 상한 초과 시 잘라내지 않고 파싱 전에 중단합니다:
+`--max-files`(기본값 `check` 10000, `triage` 1000),
+`--max-total-mb`(기본값 `512`, 발견 파일만 합산). 후보 없는
+디렉터리, 읽을 수 없는 하위 디렉터리, 64단계 초과 중첩, 디렉터리
+순환은 부분 보고 없이 사용법 오류(종료코드 2)입니다. JSON 요약에는
+`directories_scanned`, `discovered_files`, `skipped_symlinks`가
+추가됩니다.
+
+`triage`의 `--top N`은 표시 후보 수만 제한합니다(디렉터리 스캔 시
+기본값 `50`, 명시 파일만이면 무제한, `--top 0`은 전체 표시). 추천과
+종료코드는 항상 전체 후보로 판정하고, JSON 요약에
+`candidates_total`, `candidates_shown`, `candidates_omitted`를
+보고합니다. 종류가 다른 저장이 한 폴더에 섞이면 함께 순위를
+매기므로 `--schema`와 `--exclude`로 후보를 좁히세요. 최신성도 전체
+후보 기준으로 계산됩니다.
+
+### 체크섬 사이드카
+
+저장 파일 옆에 체크섬 사이드카(파일명 전체에 `.sha256` 또는 `.md5`를
+붙인 형태, 예: `save.json.sha256`)가 있으면 `check`·`migrate`·
+`triage`가 자동으로 검증합니다(`--checksum off`로 끌 수 있음).
+coreutils 형식(`<hex>  save.json`)과 hex만 있는 형식을 모두 받고,
+해시는 디스크의 원본 바이트 그대로 계산합니다. 사이드카가 없어도
+문제 삼지 않으며, 확장자를 바꾼 `save.sha256` 같은 이름은 무시하고,
+백업 파일은 전용 사이드카(`save.json.bak.sha256`)로만 검증합니다.
+불일치는 오류(`GSD035`)입니다. 저장이 손상됐을 수도 있고, 클라우드
+동기화 등으로 사이드카만 낡았을 수도 있습니다. 체크섬은 무결성
+확인일 뿐 진위 증명이 아닙니다. 저장을 고치는 쪽이 사이드카도 같이
+고칠 수 있습니다. 해시값 자체는 출력하지 않습니다. `triage`
+점수표는 그대로지만 불일치하면 `viable` 판정이 막히고, 동점에서는
+일치 > 사이드카 없음 > 형식 오류 > 불일치 순으로 앞섭니다.
+`migrate`는 체크섬 발견을 표시만 하고 출력 파일의 사이드카를 만들거나
+갱신하지 않습니다.
+
+### 기준선 억제
+
+CI 픽스처와 레거시 세이브용으로, `check`는 알려진 finding을 기준선
+파일에 기록하고 이후 정확히 그것만 억제해 신규 finding만 실패하게
+할 수 있습니다.
+
+```bash
+godot-save-doctor check save.json --schema schema.json --write-baseline baseline.json || true
+godot-save-doctor check save.json --schema schema.json --baseline baseline.json
+```
+
+억제 키는 (정규화 경로, 코드, key) 멀티셋입니다. 세이브 내용은 자주
+바뀌므로 줄 번호와 메시지는 제외하고, 항목 1개가 finding 1개만
+억제합니다. 작업 폴더 아래 경로는 상대 경로로 저장됩니다. finding의
+심각도가 기록보다 올라가면(예: 스키마 정책이 경고에서 오류로 강화)
+억제되지 않고 재등장합니다. 아무것도 매칭하지 못한 항목은 `GSD038`
+(info) 1건으로 보고되며, `--baseline baseline.json
+--write-baseline baseline.json`으로 재생성하면 제거됩니다. 억제 개수는
+항상 표시됩니다. text/github 요약, JSON의 `summary.suppressed`와
+파일별 `suppressed` 배열, HTML의 접힌 섹션(인쇄 시 펼침), SARIF
+`suppressions`(`external`/`accepted`)에 나타납니다.
+`--write-baseline`은 원자적으로 쓰고 입력 세이브·스키마 파일 덮어쓰기를
+거부하며, 종료코드는 활성 finding 기준 그대로입니다(CI 생성 시
+`|| true`를 붙이는 이유). 기준선 파일에는 경로·코드·key·심각도만
+들어가고 저장 값·메시지·digest는 들어가지 않습니다.
+
+경고: 기준선은 기록된 finding을 숨깁니다. CI 픽스처와 알려진 레거시
+문제에만 쓰세요. 실제 플레이어 세이브에 기준선을 적용하면 진짜 손상,
+특히 사이드카가 낡은 것만은 아닐 수 있는 체크섬 불일치(`GSD035`)까지
+숨길 수 있습니다. `triage`와 `migrate`에는 기준선이 없어 triage
+판정은 영향을 받지 않습니다.
+
+### HTML 보고서
+
+`check --format html`과 `triage --format html`은 자체 완결형 HTML
+보고서 하나를 표준 출력으로 내보냅니다. 파일로 저장하려면
+리다이렉트하세요.
+
+```bash
+godot-save-doctor check save.json save.json.bak --format html > report.html
+godot-save-doctor triage save.json save.json.bak --format html > report.html
+```
+
+보고서에는 JavaScript와 외부 자원이 없습니다(인라인 CSS만 사용,
+`default-src 'none'` Content-Security-Policy 포함). 시스템
+라이트/다크 설정을 따르고, 좁은 화면에서도 가로 스크롤 없이
+맞으며, 인쇄에도 적합합니다. 저장 값과 체크섬 다이제스트는 절대
+포함되지 않습니다. 파일 경로는 명령줄에 입력한 그대로 표시되므로
+보고서를 공유하기 전에 경로를 확인하세요. `migrate`는 `html`
+형식을 거부합니다(종료코드 2).
+
+### 설정 파일
+
+`check`, `migrate`, `triage`, `diff`는 `--config FILE`로 설정 JSON 객체를
+읽습니다. 명령줄 옵션이 설정값보다 우선합니다. 설정 안의 상대 경로는
+작업 폴더가 아니라 설정 파일 폴더 기준으로 해석합니다. 알 수 없는 키,
+명령에 맞지 않는 키, 타입 오류는 사용법 오류(종료코드 2)입니다. 쓰기
+동작(`--output`, `--force`, `--write-baseline`)과 `diff`의
+`--show-values`는 명령줄 전용이라 설정 파일로 지정할 수 없습니다.
+
+키: 공통 `input_format`, `format`, `checksum`, `max_file_mb`,
+`project_root`. `check`는 `schema`, `fail_on`, `baseline` 추가,
+`triage`는 `schema` 추가, `migrate`는 `rules` 추가(설정에 있으면
+`--rules` 생략 가능), `diff`는 `input_format_old`,
+`input_format_new`, `ignore`(경로 목록), `max_changes`, `stat`,
+`exit_zero`, `strict_number_types` 추가. 값은 대응 옵션과 같은 선택지를 씁니다.
+`init-config`는 공통 키 템플릿을 출력하거나, 기존 파일을 덮어쓰지
+않고 경로에 씁니다.
+
+디렉터리 스캔 키(`check`·`triage`): `exclude`(글로브 문자열 목록,
+CLI `--exclude`가 설정 목록을 대체), `include_hidden`(불리언),
+`max_files`(양의 정수), `max_total_mb`(양수). `triage`는 `top`
+(0 이상 정수)이 추가됩니다.
+
+### `init-schema`와 `init-rules`, `init-config`
 
 스키마 또는 마이그레이션 규칙 템플릿을 표준 출력으로 내보내거나 지정한
 경로에 씁니다. 이미 있는 파일은 덮어쓰지 않습니다.
+
+`--from FILE`을 반복 지정하면 `init-schema`가 한 가지 형식의 정상
+샘플 저장 파일에서 스키마 초안을 추론합니다(최대 100개, 합계 64MB,
+디렉터리 불가). 추론은 구조만 다룹니다: 루트·필드 타입, 모든 샘플에
+있는 필드의 `required`, 최상위 `known_keys`, `unknown_keys`(기본
+`warn`), 그리고 알려진 후보(`version`, `save_version`,
+`meta.version`, `resource.version` 등)가 모든 샘플에 정확히 하나만
+있을 때의 버전 필드입니다. `--version-field`로 직접 지정하거나
+`--no-version`으로 끌 수 있습니다. 범위·길이·패턴·enum은 추론하지
+않으므로 관찰된 저장 값은 복사되지 않습니다(버전 값 자체는 제외).
+동적 키 객체(자식 64개 초과 또는 식별자형 키가 대부분)는 부모
+필드로 축소되고, 점이 든 키는 점 경로로 표현할 수 없어 건너뜁니다.
+Variant 값은 `any`로 추론됩니다. 오류·경고가 있는 샘플(체크섬
+불일치 포함, `--checksum off` 제외)과 형식 혼합은 종료 코드 2로
+거부되며, 추론된 스키마는 쓰기 전에 모든 샘플로 자기 검증을
+거칩니다. 출력 경로는 기존 파일이나 샘플 중 하나일 수 없습니다.
+결과는 초안으로 보고 `required`를 검토한 뒤 게임 규칙에 맞는
+범위와 enum을 직접 추가하세요(샘플이 하나면 전부 required입니다).
+
+
+### `completion`
+
+`bash`, `zsh`, `fish`용 셸 자동완성 스크립트를 출력합니다. 예:
+`godot-save-doctor completion bash`. 출력은 사용하는 셸의 관례대로
+저장하거나 불러오세요.
 
 ### 종료코드
 
 | 코드 | 의미 |
 | --- | --- |
-| 0 | `--fail-on` 심각도 이상의 발견 없음 (`triage`는 `viable` 후보가 하나 이상) |
-| 1 | `--fail-on` 심각도 이상의 발견 있음. `triage`는 `viable` 후보 없음, `migrate`는 버전 불일치 |
+| 0 | `--fail-on` 심각도 이상의 발견 없음 (`triage`는 `viable` 후보가 하나 이상, `diff`는 차이 없음) |
+| 1 | `--fail-on` 심각도 이상의 발견 있음. `triage`는 `viable` 후보 없음, `migrate`는 버전 불일치, `diff`는 차이 있음 또는 파싱 실패 |
 | 2 | 사용법·입출력 오류 (없는 입력 파일 포함) |
 
 ## 검사 항목
 
-발견 항목에는 검사 코드(`GSD001`~`GSD034`, 아래 표. 0.1.0이라 표는
+발견 항목에는 검사 코드(`GSD001`~`GSD038`, 아래 표. 0.2.0이라 표는
 바뀔 수 있음)와 심각도(`error`, `warning`, `info`)가 붙습니다. 범주는
 다음과 같습니다.
 
@@ -179,11 +383,16 @@ ConfigFile 중복 섹션·키, `.tres` 속성 중복).
 | `GSD032` | warning | ext/sub 리소스 id 누락 |
 | `GSD033` | error | 섹션 밖 속성 |
 | `GSD034` | warning | 알 수 없는 ExtResource/SubResource 참조 |
+| `GSD035` | error | 체크섬 사이드카 불일치 (저장 손상 또는 사이드카 낡음 가능) |
+| `GSD036` | warning | 체크섬 사이드카 형식 오류, 검증 불가 |
+| `GSD037` | warning | 체크섬 사이드카 읽기 불가·과대, 검증 불가 |
+| `GSD038` | info | 매칭된 finding이 없는 낡은 기준선 항목, 기준선 재생성 필요 |
 
 `--format json`이면 보고서는 JSON 객체 하나로 나옵니다:
-`{tool, version, command, files: [{path, format, ok, findings: [{code,
-severity, message, line?, key?}]}], summary: {files, errors, warnings,
-infos}}`.
+`{tool, version, command, files: [{path, format, ok,
+checksum: {status, sidecars: [{file, algorithm, status}]},
+findings: [{code, severity, message, line?, key?}], suppressed: [...]}],
+summary: {files, errors, warnings, infos, suppressed}}`.
 
 ## 스키마 형식
 
@@ -210,10 +419,14 @@ infos}}`.
   `.tres` 저장은 `resource.<속성>`입니다.
 - 타입은 `string`, `number`, `integer`, `boolean`, `array`, `object`,
   `null`, `any`입니다. boolean은 number로 인정되지 않습니다.
-- `version`은 저장 형식 버전을 담은 필드와 기대값을 지정합니다.
-  다르면 보고됩니다.
+- `version`은 저장 형식 버전을 담은 필드를 지정합니다. 정확한 값
+  하나는 `expected`, 허용 범위는 `min`/`max`로 지정하며, 벗어나면
+  보고됩니다.
 - `fields`의 각 항목은 기본적으로 필수입니다(`required` 기본값
   `true`). 선택 항목은 `"required": false`로 지정합니다.
+- 필드 제약: 숫자는 `min`/`max`, 문자열은 `min_length`/`max_length`와
+  `pattern`(값이 일치해야 하는 정규식), 배열은 `min_items`/`max_items`를
+  쓸 수 있고, 모든 필드에 `enum`을 쓸 수 있습니다.
 - `unknown_keys`는 `"warn"`(경고), `"error"`, `"ignore"`(생략 시
   기본값) 중 하나입니다. `known_keys`와 함께 쓰면 목록에 없는 최상위
   키가 보고됩니다.

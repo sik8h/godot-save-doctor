@@ -4,8 +4,8 @@
 
 Godot のセーブファイルをオフラインで検査する CLI です。スキーマに
 対するチェック、ルールベースのマイグレーションのプレビュー、複数の
-セーブ／バックアップファイルがある場合の復旧候補の順位付けを行い
-ます。CI、カスタマーサポート、ゲームを実行せずにプレイヤーのセーブ
+セーブ／バックアップファイルがある場合の復旧候補の順位付けと、
+2 つのセーブファイルのキーパス比較を行います。CI、カスタマーサポート、ゲームを実行せずにプレイヤーのセーブ
 ファイルを調べる用途を想定しています。
 
 本ツールは非公式であり、Godot プロジェクトとの提携や承認はありません。
@@ -14,15 +14,16 @@ Godot のセーブファイルをオフラインで検査する CLI です。ス
 
 - **自動復旧・自動修復はしません。** `triage` は候補の順位とその
   根拠を示すだけです。どのファイルを復元するかは人間の判断です。
-- **元のファイルを変更しません。** `check` と `triage` は読み取り
-  専用です。`migrate` はデフォルトでプレビューのみを表示し、
+- **元のファイルを変更しません。** `check`、`triage`、`diff` は
+  読み取り専用です。`migrate` はデフォルトでプレビューのみを表示し、
   `--output` で指定した新しいファイルにだけ書き込みます。元のパスへの
   書き込みは `--force` を付けても拒否されます。
 - **セーブの値を表示しません。** レポートにはファイルパス、チェック
   コード、行番号、キーパスのみが含まれます。プレイヤーデータを漏らさず
   レポートを共有できます。（マイグレーションのプレビューでは、自分の
   ルールファイルにある値は表示される場合がありますが、セーブファイル
-  の値は表示されません。）
+  の値は表示されません。唯一の例外は、設定ファイルでは有効化
+  できない `diff --show-values` です。）
 - **バイナリ形式は未対応です。** テキスト形式の JSON、ConfigFile
   （`.cfg`）、テキストリソース（`.tres`）のみを読みます。`.res` の
   ようなバイナリファイルはクラッシュせず未対応として報告されます。
@@ -51,10 +52,13 @@ godot-save-doctor check save.json
 
 ```text
 godot-save-doctor check <path...> [options]
-godot-save-doctor migrate <file> --rules FILE [--output FILE] [--force] [--format text|json]
-godot-save-doctor triage <path...> [--schema FILE] [--format text|json]
-godot-save-doctor init-schema [path]
+godot-save-doctor migrate <file> [--rules FILE] [--output FILE] [--force] [--input-format auto|json|config|tres] [--format text|json] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE]
+godot-save-doctor triage <path...> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N] [--top N]
+godot-save-doctor diff <old> <new> [--format text|json] [--show-values] [--ignore PATH] [--max-changes N] [--stat] [--exit-zero] [--input-format auto|json|config|tres] [--input-format-old auto|json|config|tres] [--input-format-new auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--strict-number-types] [--config FILE]
+godot-save-doctor init-schema [path] [--from FILE ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--unknown-keys warn|error|ignore]
 godot-save-doctor init-rules [path]
+godot-save-doctor init-config [path]
+godot-save-doctor completion bash|zsh|fish
 godot-save-doctor --version
 godot-save-doctor --help
 ```
@@ -68,10 +72,18 @@ godot-save-doctor --help
 | --- | --- |
 | `--schema FILE` | スキーマ JSON ファイルに対して検証（後述） |
 | `--input-format auto\|json\|config\|tres` | 入力形式。デフォルトの `auto` はバックアップ接尾辞（`.bak`、`.old`、`.tmp`、`.corrupt.bak`）を取り除いた内側の拡張子で判定するため、`save.json.bak` は JSON として読まれる |
-| `--format text\|json` | 出力形式（デフォルト `text`） |
+| `--format text\|json\|github\|sarif\|html` | 出力形式（デフォルト `text`）。`github` は CI 向けに GitHub Actions の注釈（`::error file=...,line=...,title=GSD...::...`）を finding ごとに 1 行出力。`sarif` はコードスキャン用に純粋な SARIF 2.1.0 JSON レポート（ruleId = GSD コード、要約は `runs[0].properties.summary`）を出力。`html` は単一ファイルの HTML レポート（下記参照）を出力。セーブ値は含まれない |
 | `--fail-on error\|warning\|never` | 終了コード 1 になる最低の重大度（デフォルト `error`） |
 | `--max-file-mb N` | `N` MB より大きいファイルを報告（デフォルト `16`。上限超過は警告してパースを続け、64MB 超過はエラーでパースしない） |
 | `--project-root DIR` | `.tres` の `ext_resource` に書かれた `res://` パスが `DIR` 配下に存在するか確認 |
+| `--checksum auto\|off` | チェックサムサイドカー（`<file>.sha256` / `<file>.md5`）があれば検証（デフォルト `auto`）。`migrate`・`triage` にもあります |
+| `--config FILE` | 設定 JSON ファイルから設定を読む（下記参照。`migrate`・`triage` でも可） |
+| `--baseline FILE` | ベースライン `FILE` に記録された既知の指摘を抑制（`check` 専用、下記参照） |
+| `--write-baseline FILE` | 現在の指摘をベースライン `FILE` に記録（有効＋抑制済み、終了コードは有効な指摘基準のまま） |
+| `--exclude GLOB` | ディレクトリスキャン時に `GLOB` に一致する発見パスを除外（繰り返し可、`triage` にもあります。下記ディレクトリスキャン参照） |
+| `--include-hidden` | ディレクトリスキャン時に隠しファイル／ディレクトリを含める（`triage` にもあります） |
+| `--max-files N` | 処理するセーブファイルの最大数（デフォルト `check` 10000、`triage` 1000。超過は使用法エラー） |
+| `--max-total-mb N` | ディレクトリで発見したファイル合計の最大サイズ MB（デフォルト `512`） |
 
 ### `migrate`
 
@@ -109,22 +121,226 @@ godot-save-doctor --help
 成功・エラー 0 件・70 点以上、`questionable` はパース成功・40 点
 以上、それ以外は `unusable` です。
 
-### `init-schema` と `init-rules`
+### `diff`
+
+2 つのセーブファイルをキーパスで比較します。たとえばバックアップと
+現在のセーブを比較できます。
+
+```bash
+godot-save-doctor diff save.json.bak save.json
+```
+
+比較は意味単位です。空白、コメント、キーの順序、数値の表記は差分に
+なりません。変更は `added`、`removed`、`changed`、`type_changed`
+の 4 種類で、キーパス（`player.hp`、`inventory[2]`）に報告されます。
+追加・削除されたサブツリーはルート 1 件に折りたたまれ、コンテナの
+サイズも表示されます。配列はインデックスで比較するため、途中への
+挿入では後続の項目がずれます。`true` と `1` は型変更で、`1` と
+`1.0` は `--strict-number-types` を付けない限り差分ではありません。
+ConfigFile のセクションは JSON オブジェクトと対応し
+（`[player] hp=80` は `player.hp`）、`.tres` のプロパティは
+`resource.` 接頭辞を保ち、`Vector2(12, 34)` のような Variant 値は
+引数ごとに比較されます（`player.position[1]`）。
+
+**デフォルトでは値を表示しません。** パス、変更の種類、型（と
+コンテナサイズ）だけを表示するので、他のレポートと同様に共有
+できます。`--show-values` を明示した場合のみ旧値／新値が含まれ
+（テキストでは値ごとに 200 文字で切り詰め、JSON では全体を含み、
+Variant と非有限数は `{"$variant": ...}` / `{"$number": ...}` に
+エンコード）、設定ファイルでは有効化できません。キー名自体は他の
+レポートと同様に表示されます。
+
+オプション: `--format text|json`（デフォルト `text`）、
+`--ignore PATH`（繰り返し可能。そのパスとサブツリーを除外、`*` は
+1 区間に一致 — タイムスタンプやプレイ時間用。除外数は常に報告）、
+`--max-changes N`（表示上限、デフォルト `1000`、`0` で全表示。
+要約は常に全体の件数）、`--stat`（要約行のみ）、`--exit-zero`
+（差分があっても終了コード 0）、両方共通の `--input-format` または
+片側ごとの `--input-format-old` / `--input-format-new`、そして共通の
+`--max-file-mb`、`--project-root`、`--checksum`、`--config`。
+ディレクトリは受け付けません（終了コード 2）。どちらかがパースに
+失敗すると、両方の指摘を `comparable: false` で報告し終了コードは
+1 です（`--exit-zero` でも同様）。警告とチェックサム不一致は表示
+のみで比較を止めません。名前変更の推論は行わないため、名前が
+変わったキーは削除 1 件と追加 1 件として現れます。
+
+### ディレクトリスキャン
+
+`check` と `triage` は位置引数にディレクトリを指定すると再帰的に
+スキャンします。ファイルとディレクトリを混在でき、`--recursive`
+フラグはありません。`migrate` は単一ファイル専用のままです。
+発見対象は `.json`、`.cfg`、`.tres` とバックアップ接尾辞形式
+（`save.json.bak`、`save.json.corrupt.bak`）で、大文字小文字は
+区別しません。スキャンで見つかったチェックサムサイドカーと未対応
+ファイルは静かに除外されます（明示した未対応ファイルは従来どおり
+`GSD006` を報告）。`--input-format` を強制すると発見候補もその
+形式に絞られます。スキャン対象ディレクトリ内のスキーマ・設定・
+ベースラインファイルは自動除外されます。隠し項目、ルート配下の
+`.godot`/`.git`/`.hg`/`.svn`、ルート配下のシンボリックリンク、
+通常ファイルでない項目はデフォルトで除外され、`--include-hidden`
+で隠し項目を含め、隠し／`.godot` ルートを明示すればそのまま
+スキャンします。`--exclude GLOB`（繰り返し可）は発見パスを
+剪定します。スラッシュのないパターンは全階層のベース名と、
+スラッシュのあるパターンはスキャン対象ディレクトリからの相対
+パスと比較します（例: `cache/**`）。否定パターンは未対応です。
+発見順序は決定的で、重なる入力の重複は除去され、上限超過時は
+切り捨てずパース前に中止します: `--max-files`（デフォルト
+`check` 10000、`triage` 1000）、`--max-total-mb`（デフォルト
+`512`、発見ファイルのみ合算）。候補のないディレクトリ、読めない
+サブディレクトリ、64 階層を超えるネスト、ディレクトリ循環は
+部分報告なしの使用法エラー（終了コード 2）です。JSON 要約には
+`directories_scanned`、`discovered_files`、`skipped_symlinks`
+が追加されます。
+
+`triage` の `--top N` は表示候補数だけを制限します（ディレクトリ
+スキャン時のデフォルト `50`、明示ファイルのみなら無制限、
+`--top 0` で全表示）。推奨と終了コードは常に全候補で判定し、
+JSON 要約に `candidates_total`、`candidates_shown`、
+`candidates_omitted` を報告します。種類の異なるセーブが同じ
+フォルダにあると一緒に順位付けされるため、`--schema` と
+`--exclude` で候補を絞ってください。新しさも全候補基準で
+計算されます。
+
+### チェックサムサイドカー
+
+セーブの横にチェックサムサイドカー（ファイル名全体に `.sha256` か
+`.md5` を付けたもの。例: `save.json.sha256`）があれば、`check`・
+`migrate`・`triage` が自動で検証します（`--checksum off` で無効化）。
+coreutils 形式（`<hex>  save.json`）と hex のみの形式の両方を受け付け、
+ハッシュはディスク上のバイト列そのままで計算します。サイドカーが
+なくても指摘にはならず、拡張子を置き換えた `save.sha256` のような
+名前は無視され、バックアップは専用サイドカー
+（`save.json.bak.sha256`）でのみ検証されます。不一致はエラー
+（`GSD035`）です。セーブが壊れている場合も、クラウド同期などで
+サイドカーだけが古い場合もあります。チェックサムは完全性の確認で
+あって真正性の証明ではありません。セーブを書き換える側は
+サイドカーも書き換えられます。ダイジェスト値は表示しません。
+`triage` のスコア表は変わりませんが、不一致だと `viable` 判定が
+止まり、同点では一致 > サイドカーなし > 形式エラー > 不一致の順に
+優先されます。`migrate` はチェックサムの指摘を表示するだけで、
+出力ファイルのサイドカーを作成・更新しません。
+
+### ベースライン抑制
+
+CI フィクスチャとレガシーセーブ向けに、`check` は既知の指摘を
+ベースラインファイルに記録し、以降はそれだけを抑制して新規の指摘
+だけを失敗にできます。
+
+```bash
+godot-save-doctor check save.json --schema schema.json --write-baseline baseline.json || true
+godot-save-doctor check save.json --schema schema.json --baseline baseline.json
+```
+
+抑制キーは（正規化パス、コード、key）のマルチセットです。セーブ
+内容は頻繁に変わるため行番号とメッセージは除き、項目1つが指摘1つ
+だけを抑制します。作業フォルダ配下のパスは相対パスで保存されます。
+指摘の深刻度が記録より上がると（例：スキーマ方針が警告からエラーへ
+強化）抑制されず再登場します。何にも一致しない項目は `GSD038`
+（info）1件で報告され、`--baseline baseline.json
+--write-baseline baseline.json` で再生成すると除去されます。抑制数は
+常に表示されます。text/github の要約、JSON の `summary.suppressed`
+とファイル別 `suppressed` 配列、HTML の折りたたみセクション
+（印刷時は展開）、SARIF の `suppressions`（`external`/`accepted`）に
+現れます。`--write-baseline` は原子的書き込みで、入力セーブや
+スキーマファイルの上書きを拒否し、終了コードは有効な指摘基準の
+ままです（CI 生成時に `|| true` を付ける理由）。ベースラインには
+パス・コード・key・深刻度だけが入り、セーブ値・メッセージ・digest は
+入りません。
+
+警告：ベースラインは記録した指摘を隠します。CI フィクスチャと既知の
+レガシー問題にだけ使ってください。実際のプレイヤーセーブに適用すると
+本物の破損、特にサイドカーが古いだけとは限らないチェックサム不一致
+（`GSD035`）まで隠す恐れがあります。`triage` と `migrate` に
+ベースラインはないため、triage の判定は影響を受けません。
+
+### HTML レポート
+
+`check --format html` と `triage --format html` は、自己完結した
+HTML レポートを 1 つ標準出力へ出力します。保存する場合は
+リダイレクトしてください。
+
+```bash
+godot-save-doctor check save.json save.json.bak --format html > report.html
+godot-save-doctor triage save.json save.json.bak --format html > report.html
+```
+
+レポートには JavaScript も外部リソースもありません（インライン
+CSS のみ、`default-src 'none'` の Content-Security-Policy 付き）。
+システムのライト/ダーク設定に従い、狭い画面でも横スクロール
+なしで収まり、印刷にも適しています。セーブ値とチェックサムの
+ダイジェストは決して含まれません。ファイルパスはコマンドラインで
+指定したとおりに表示されるため、共有する前に確認してください。
+`migrate` は `html` 形式を拒否します（終了コード 2）。
+
+### 設定ファイル
+
+`check`、`migrate`、`triage`、`diff` は `--config FILE` で設定 JSON
+オブジェクトを読みます。コマンドラインオプションが設定値より優先
+されます。設定内の相対パスは作業フォルダではなく設定ファイルの
+フォルダ基準で解決します。未知のキー、コマンドに合わないキー、
+型エラーは使用法エラー（終了コード 2）です。書き込み動作
+（`--output`、`--force`、`--write-baseline`）と `diff` の
+`--show-values` はコマンドライン専用で、設定ファイルでは指定
+できません。
+
+キー: 共通 `input_format`、`format`、`checksum`、`max_file_mb`、
+`project_root`。`check` は `schema`、`fail_on`、`baseline` を追加、
+`triage` は `schema` を追加、`migrate` は `rules` を追加（設定に
+あれば `--rules` は省略可）、`diff` は `input_format_old`、
+`input_format_new`、`ignore`（パスのリスト）、`max_changes`、
+`stat`、`exit_zero`、`strict_number_types` を追加します。値は対応オプションと同じ選択肢です。
+`init-config` は共通キーのテンプレートを出力するか、既存ファイル
+を上書きせずにパスへ書きます。
+
+ディレクトリスキャンキー（`check`・`triage`）: `exclude`
+（グロブ文字列のリスト。CLI の `--exclude` が設定リストを置換）、
+`include_hidden`（真偽値）、`max_files`（正の整数）、
+`max_total_mb`（正の数）。`triage` には `top`（0 以上の整数）が
+追加されます。
+
+### `init-schema` と `init-rules`, `init-config`
 
 スキーマまたはマイグレーションルールのテンプレートを標準出力に表示
 するか、指定したパスに書き込みます。既存ファイルは上書きしません。
+
+`--from FILE` を繰り返し指定すると、`init-schema` は 1 形式の正常な
+サンプルセーブからスキーマの草案を推論します（最大 100 件、合計
+64 MB、ディレクトリ不可）。推論は構造のみです：ルートとフィールドの
+型、すべてのサンプルにあるフィールドの `required`、トップレベルの
+`known_keys`、`unknown_keys`（既定 `warn`）、そして既知の候補
+（`version`、`save_version`、`meta.version`、`resource.version`
+など）がすべてのサンプルにちょうど 1 つある場合のバージョンフィールド
+です。`--version-field` で明示するか `--no-version` で無効化できます。
+範囲・長さ・パターン・enum は推論しないため、観測したセーブ値は
+コピーされません（バージョン値自体を除く）。動的キーオブジェクト
+（子が 64 個超、または識別子らしいキーが大半）は親フィールドに
+畳まれ、ドットを含むキーはドットパスで表せないためスキップされます。
+Variant 値は `any` と推論されます。エラーや警告のあるサンプル
+（チェックサム不一致を含む、`--checksum off` を除く）と形式の混在は
+終了コード 2 で拒否され、推論スキーマは書き込み前にすべての
+サンプルで自己検証されます。出力先は既存ファイルやサンプルの
+いずれでもあってはなりません。結果は草案として扱い、`required` を
+見直してゲームルールに基づく範囲と enum を追加してください
+（サンプルが 1 件だとすべて required になります）。
+
+
+### `completion`
+
+`bash`、`zsh`、`fish` 向けのシェル補完スクリプトを表示します。例:
+`godot-save-doctor completion bash`。出力はシェルの慣例に従って保存
+または読み込んでください。
 
 ### 終了コード
 
 | コード | 意味 |
 | --- | --- |
-| 0 | `--fail-on` の重大度以上の指摘なし（`triage` では `viable` な候補が 1 つ以上） |
-| 1 | `--fail-on` の重大度以上の指摘あり。`triage` では `viable` な候補なし、`migrate` ではバージョン不一致 |
+| 0 | `--fail-on` の重大度以上の指摘なし（`triage` では `viable` な候補が 1 つ以上、`diff` では差分なし） |
+| 1 | `--fail-on` の重大度以上の指摘あり。`triage` では `viable` な候補なし、`migrate` ではバージョン不一致、`diff` では差分あり、またはパース失敗 |
 | 2 | 使用法または入出力エラー（入力ファイルが存在しない場合を含む） |
 
 ## チェック内容
 
-指摘にはチェックコード（`GSD001`〜`GSD034`、下表。0.1.0 のため表は
+指摘にはチェックコード（`GSD001`〜`GSD038`、下表。0.2.0 のため表は
 変わる場合がある）と重大度（`error`、`warning`、`info`）が付きます。
 カテゴリは次のとおりです。
 
@@ -182,11 +398,16 @@ godot-save-doctor --help
 | `GSD032` | warning | ext/sub リソースの id 欠落 |
 | `GSD033` | error | セクション外のプロパティ |
 | `GSD034` | warning | 未知の ExtResource/SubResource 参照 |
+| `GSD035` | error | チェックサムサイドカー不一致（セーブ破損かサイドカーが古い可能性） |
+| `GSD036` | warning | チェックサムサイドカー形式エラー、検証不可 |
+| `GSD037` | warning | チェックサムサイドカー読取不可・過大、検証不可 |
+| `GSD038` | info | 一致する指摘がない古いベースライン項目、再生成が必要 |
 
 `--format json` の場合、レポートは 1 つの JSON オブジェクトです：
-`{tool, version, command, files: [{path, format, ok, findings: [{code,
-severity, message, line?, key?}]}], summary: {files, errors, warnings,
-infos}}`。
+`{tool, version, command, files: [{path, format, ok,
+checksum: {status, sidecars: [{file, algorithm, status}]},
+findings: [{code, severity, message, line?, key?}], suppressed: [...]}],
+summary: {files, errors, warnings, infos, suppressed}}`。
 
 ## スキーマ形式
 
@@ -213,10 +434,15 @@ infos}}`。
   `section.key`、`.tres` セーブでは `resource.<プロパティ>` です。
 - 型は `string`、`number`、`integer`、`boolean`、`array`、`object`、
   `null`、`any` です。boolean は number として扱われません。
-- `version` はセーブ形式バージョンを保持するフィールドと期待値を
-  指定します。不一致は報告されます。
+- `version` はセーブ形式バージョンを保持するフィールドを指定します。
+  正確な値は `expected`、許容範囲は `min`/`max` で指定し、外れた値は
+  報告されます。
 - `fields` の各項目はデフォルトで必須です（`required` のデフォルトは
   `true`）。任意項目には `"required": false` を指定します。
+- フィールド制約：数値は `min`/`max`、文字列は
+  `min_length`/`max_length` と `pattern`（値が一致すべき正規表現）、
+  配列は `min_items`/`max_items` を使え、どのフィールドにも `enum` を
+  使えます。
 - `unknown_keys` は `"warn"`（警告）、`"error"`、`"ignore"`（省略時の
   デフォルト）のいずれかです。`known_keys` と併用すると、リストにない
   トップレベルキーが報告されます。

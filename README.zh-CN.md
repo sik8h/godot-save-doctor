@@ -3,7 +3,8 @@
 [English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md)
 
 一个离线检查 Godot 存档文件的 CLI：按架构（schema）检查存档、
-预览基于规则的迁移，并在存在多个存档或备份文件时对恢复候选排序。
+预览基于规则的迁移，在存在多个存档或备份文件时对恢复候选排序，
+并按key路径比较两个存档。
 适用于 CI、客户支持，以及不运行游戏就排查玩家存档。
 
 本工具为非官方工具，与 Godot 项目无隶属关系，也未获其背书。
@@ -12,12 +13,13 @@
 
 - **不自动恢复、不自动修复。** `triage` 只给出候选排名及其依据；
   选哪个文件、是否还原，仍由人决定。
-- **从不修改原文件。** `check` 和 `triage` 为只读。`migrate` 默认只
+- **从不修改原文件。** `check`、`triage`、`diff` 为只读。`migrate` 默认只
   打印预览，只写入 `--output` 指定的新文件；即使加 `--force`，
   写入原文件路径也会被拒绝。
 - **从不打印存档的值。** 报告只包含文件路径、检查代码、行号和键
   路径，可以在不泄露玩家数据的前提下分享报告。（迁移预览中可能
-  显示你自己的规则文件里的值，但不会显示存档文件里的值。）
+  显示你自己的规则文件里的值，但不会显示存档文件里的值。唯一
+  例外是配置文件无法启用的 `diff --show-values`。）
 - **不支持二进制格式。** 只读取文本格式：JSON、ConfigFile
   （`.cfg`）和文本资源（`.tres`）。`.res` 等二进制文件会被报告为
   不支持，而不是导致崩溃。
@@ -46,10 +48,13 @@ godot-save-doctor check save.json
 
 ```text
 godot-save-doctor check <path...> [options]
-godot-save-doctor migrate <file> --rules FILE [--output FILE] [--force] [--format text|json]
-godot-save-doctor triage <path...> [--schema FILE] [--format text|json]
-godot-save-doctor init-schema [path]
+godot-save-doctor migrate <file> [--rules FILE] [--output FILE] [--force] [--input-format auto|json|config|tres] [--format text|json] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE]
+godot-save-doctor triage <path...> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N] [--top N]
+godot-save-doctor diff <old> <new> [--format text|json] [--show-values] [--ignore PATH] [--max-changes N] [--stat] [--exit-zero] [--input-format auto|json|config|tres] [--input-format-old auto|json|config|tres] [--input-format-new auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--strict-number-types] [--config FILE]
+godot-save-doctor init-schema [path] [--from FILE ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--unknown-keys warn|error|ignore]
 godot-save-doctor init-rules [path]
+godot-save-doctor init-config [path]
+godot-save-doctor completion bash|zsh|fish
 godot-save-doctor --version
 godot-save-doctor --help
 ```
@@ -63,10 +68,18 @@ godot-save-doctor --help
 | --- | --- |
 | `--schema FILE` | 按架构 JSON 文件校验（见下文） |
 | `--input-format auto\|json\|config\|tres` | 输入格式；默认 `auto` 先去掉备份后缀（`.bak`、`.old`、`.tmp`、`.corrupt.bak`），再按内层扩展名判断，因此 `save.json.bak` 按 JSON 读取 |
-| `--format text\|json` | 输出格式（默认 `text`） |
+| `--format text\|json\|github\|sarif\|html` | 输出格式（默认 `text`）；`github` 为 CI 输出 GitHub Actions 注释（`::error file=...,line=...,title=GSD...::...`），每条 finding 一行；`sarif` 输出纯 SARIF 2.1.0 JSON 报告（ruleId = GSD 代码，摘要在 `runs[0].properties.summary`），供代码扫描上传；`html` 输出单文件 HTML 报告（见下文）。永不包含存档值 |
 | `--fail-on error\|warning\|never` | 使退出码为 1 的最低严重程度（默认 `error`） |
 | `--max-file-mb N` | 标记大于 `N` MB 的文件（默认 `16`；超过上限时警告并继续解析，超过 64MB 时为错误且不解析） |
 | `--project-root DIR` | 对 `.tres` 文件，验证 `ext_resource` 中的 `res://` 路径在 `DIR` 下是否存在 |
+| `--checksum auto\|off` | 存在校验和附属文件（`<file>.sha256` / `<file>.md5`）时进行验证（默认 `auto`）；`migrate` 与 `triage` 也有此选项 |
+| `--config FILE` | 从配置 JSON 文件读取设置（见下；`migrate`、`triage` 也可用） |
+| `--baseline FILE` | 抑制基线 `FILE` 中记录的已知 finding（仅 `check`，见下） |
+| `--write-baseline FILE` | 将当前 finding 记录到基线 `FILE`（活跃+已抑制；退出码仍按活跃 finding） |
+| `--exclude GLOB` | 扫描目录时排除与 `GLOB` 匹配的发现路径（可重复，`triage` 也有；见下文目录扫描） |
+| `--include-hidden` | 扫描目录时包含隐藏文件/目录（`triage` 也有） |
+| `--max-files N` | 处理的存档文件最大数量（默认 `check` 10000、`triage` 1000；超过为用法错误） |
+| `--max-total-mb N` | 目录中发现文件合计的最大大小 MB（默认 `512`） |
 
 ### `migrate`
 
@@ -101,22 +114,193 @@ godot-save-doctor --help
 至少 70；`questionable` 表示解析成功且得分至少 40；其余为
 `unusable`。
 
-### `init-schema` 与 `init-rules`
+### `diff`
+
+按key路径比较两个存档文件，例如将备份与当前存档比较：
+
+```bash
+godot-save-doctor diff save.json.bak save.json
+```
+
+比较是语义层面的：空白、注释、key顺序和数字写法不算差异。每处
+变化为 `added`、`removed`、`changed` 或 `type_changed`，按key路径
+（`player.hp`、`inventory[2]`）报告；新增或删除的子树折叠为根部
+一条，并显示容器大小。数组按索引比较，因此在中间插入会使后续
+条目移位。`true` 与 `1` 是类型变化；`1` 与 `1.0` 除非加
+`--strict-number-types` 否则不算差异。ConfigFile 的段与 JSON 对象
+对齐（`[player] hp=80` 即 `player.hp`），`.tres` 属性保留
+`resource.` 前缀，`Vector2(12, 34)` 等 Variant 值逐参数比较
+（`player.position[1]`）。
+
+**默认不打印值**——只显示路径、变化种类和类型（及容器大小），
+因此 diff 报告可以像其他报告一样分享。只有显式加 `--show-values`
+时才包含旧值/新值（文本输出每个值截断为 200 字符；JSON 包含完整
+值，Variant 和非有限数编码为 `{"$variant": ...}` /
+`{"$number": ...}`），且配置文件无法启用它。key名本身会像其他
+报告一样打印。
+
+选项：`--format text|json`（默认 `text`）、`--ignore PATH`（可
+重复；忽略该路径及其子树，`*` 匹配一段——用于时间戳和游戏时长；
+忽略数量始终报告）、`--max-changes N`（显示上限，默认 `1000`，
+`0` 显示全部；摘要始终统计全部变化）、`--stat`（只打印摘要行）、
+`--exit-zero`（有差异也以 0 退出）、两边共用的 `--input-format`
+或单侧的 `--input-format-old` / `--input-format-new`，以及通用的
+`--max-file-mb`、`--project-root`、`--checksum`、`--config`。
+不接受目录（退出码 2）。任一文件解析失败时，报告两边发现并带
+`comparable: false`，退出码为 1（加 `--exit-zero` 也一样）；警告
+和校验和不匹配只显示，不阻止比较。不做重命名推断：改名的key
+表现为一条删除加一条新增。
+
+### 目录扫描
+
+`check` 与 `triage` 的位置参数给出目录时递归扫描；文件与目录
+可以混用，无需 `--recursive` 标志。`migrate` 仍只处理单个文件。
+发现对象是 `.json`、`.cfg`、`.tres` 及其备份后缀形式
+（`save.json.bak`、`save.json.corrupt.bak`），不区分大小写。
+扫描中发现的校验和附属文件与不支持的文件会静默跳过（显式指定
+的不支持文件仍报告 `GSD006`）。强制 `--input-format` 时发现
+候选也缩小为该格式。扫描目录内的架构、配置、基线文件会自动
+排除。隐藏项、根目录下的 `.godot`/`.git`/`.hg`/`.svn`、根目录
+下的符号链接、非普通文件默认跳过；`--include-hidden` 包含
+隐藏项；显式给出隐藏或 `.godot` 根目录时按原样扫描。
+`--exclude GLOB`（可重复）剪除匹配的发现路径：无斜杠的模式
+匹配任意深度的文件名，有斜杠的模式匹配相对于扫描目录的路径
+（例如 `cache/**`）；不支持否定模式。发现顺序确定，重叠输入
+的重复项会被去除，超过上限时在解析前中止而不是截断：
+`--max-files`（默认 `check` 10000、`triage` 1000）、
+`--max-total-mb`（默认 `512`，仅合计发现文件）。无候选的目录、
+不可读的子目录、超过 64 层嵌套、目录循环均为用法错误
+（退出码 2），不产生部分报告。JSON 摘要会增加
+`directories_scanned`、`discovered_files`、`skipped_symlinks`。
+
+`triage` 的 `--top N` 只限制显示的候选数量（扫描目录时默认
+`50`，仅显式文件时无限制，`--top 0` 显示全部）。推荐与退出码
+始终按全部候选判定，JSON 摘要报告 `candidates_total`、
+`candidates_shown`、`candidates_omitted`。不同种类的存档混在
+同一文件夹时会一起排名，请用 `--schema` 与 `--exclude` 缩小
+候选范围。新近程度也按全部候选计算。
+
+### 校验和附属文件
+
+如果存档旁有校验和附属文件（完整文件名加 `.sha256` 或 `.md5`，
+例如 `save.json.sha256`），`check`、`migrate` 与 `triage` 会自动
+验证（可用 `--checksum off` 关闭）。coreutils 格式
+（`<hex>  save.json`）和纯 hex 格式都可接受，哈希按磁盘上的原始
+字节计算。没有附属文件不会报告问题；替换扩展名的 `save.sha256`
+会被忽略；备份文件只用自己的附属文件（`save.json.bak.sha256`）
+验证。不匹配是错误（`GSD035`）：存档可能已损坏，也可能只是附属
+文件过期（例如云同步之后）。校验和只能证明完整性，不能证明
+真实性——改存档的人也能改附属文件。摘要值永不输出。`triage`
+的评分表不变，但不匹配会阻止 `viable` 判定，并在同分时按
+匹配 > 无附属文件 > 格式错误 > 不匹配排序。`migrate` 只显示
+校验和发现，不为输出文件创建或更新附属文件。
+
+### 基线抑制
+
+面向 CI 夹具和旧存档，`check` 可以把已知 finding 记录到基线文件，
+之后只抑制这些 finding，让只有新的 finding 导致失败：
+
+```bash
+godot-save-doctor check save.json --schema schema.json --write-baseline baseline.json || true
+godot-save-doctor check save.json --schema schema.json --baseline baseline.json
+```
+
+抑制键是（规范化路径、代码、key）的多重集。存档内容经常变化，因此
+不含行号和消息，每条记录只抑制一条 finding。工作目录下的路径以
+相对路径保存。若 finding 的严重程度高于记录值（例如模式策略从
+警告加强为错误），则不会被抑制，会重新出现。没有匹配到任何
+finding 的记录以一条 `GSD038`（info）报告；用 `--baseline
+baseline.json --write-baseline baseline.json` 重新生成即可移除。
+抑制数量始终显示：text/github 摘要、JSON 的 `summary.suppressed`
+与每文件 `suppressed` 数组、HTML 的折叠部分（打印时展开）、SARIF
+的 `suppressions`（`external`/`accepted`）。`--write-baseline`
+原子写入，拒绝覆盖输入存档或模式文件，退出码仍按活跃 finding
+（这就是 CI 生成时加 `|| true` 的原因）。基线文件只含路径、代码、
+key 和严重程度，永不包含存档值、消息或 digest。
+
+警告：基线会隐藏它记录的 finding。只用于 CI 夹具和已知的旧问题；
+对真实玩家存档使用基线可能隐藏真正的损坏，包括附属文件未必只是
+过期的校验和不一致（`GSD035`）。`triage` 和 `migrate` 没有基线，
+因此 triage 判定不受影响。
+
+### HTML 报告
+
+`check --format html` 和 `triage --format html` 会把一份自包含的
+HTML 报告输出到标准输出；重定向到文件即可保存或分享：
+
+```bash
+godot-save-doctor check save.json save.json.bak --format html > report.html
+godot-save-doctor triage save.json save.json.bak --format html > report.html
+```
+
+报告不含 JavaScript，也不含外部资源（仅内联 CSS，并带有
+`default-src 'none'` 的 Content-Security-Policy），会跟随系统的
+浅色/深色偏好，在窄屏幕上无需横向滚动即可显示，也适合打印。
+存档值和校验和摘要永不包含在内。文件路径按命令行给定的样子
+显示，分享报告前请先检查。`migrate` 会拒绝 `html` 格式
+（退出码 2）。
+
+### 配置文件
+
+`check`、`migrate`、`triage`、`diff` 可用 `--config FILE` 读取配置 JSON
+对象。命令行选项优先于配置值。配置中的相对路径以配置文件所在
+文件夹为基准，而不是工作目录。未知键、不属于该命令的键、类型错误
+都是用法错误（退出码 2）。写入动作（`--output`、`--force`、
+`--write-baseline`）和 `diff` 的 `--show-values` 只能在命令行
+指定，不能写进配置文件。
+
+键：通用 `input_format`、`format`、`checksum`、`max_file_mb`、
+`project_root`；`check` 另有 `schema`、`fail_on`、`baseline`；
+`triage` 另有 `schema`；`migrate` 另有 `rules`（配置中提供时可
+省略 `--rules`）；`diff` 另有 `input_format_old`、
+`input_format_new`、`ignore`（路径列表）、`max_changes`、`stat`、
+`exit_zero`、`strict_number_types`。值与对应选项的选项相同。`init-config` 打印
+通用键模板，或写入路径且不覆盖已有文件。
+
+目录扫描键（`check`、`triage`）：`exclude`（glob 字符串列表；
+CLI 的 `--exclude` 替换配置列表）、`include_hidden`（布尔值）、
+`max_files`（正整数）、`max_total_mb`（正数）；`triage` 另有
+`top`（0 或更大的整数）。
+
+### `init-schema` 与 `init-rules`, `init-config`
 
 把架构或迁移规则模板打印到标准输出，或写入指定路径。拒绝覆盖
 已存在的文件。
+
+重复指定 `--from FILE` 时，`init-schema` 会从同一格式的正常样本
+存档推断架构草案（最多 100 个、合计 64 MB，不接受目录）。推断只
+涉及结构：根与字段类型、每个样本都存在的字段的 `required`、顶层
+`known_keys`、`unknown_keys`（默认 `warn`），以及当已知候选
+（`version`、`save_version`、`meta.version`、`resource.version`
+等）在每个样本中恰好出现一个时的版本字段。可用 `--version-field`
+显式指定，或用 `--no-version` 禁用。不会推断范围、长度、模式或
+enum，因此不会复制观察到的存档值（版本值本身除外）。动态键对象
+（子键超过 64 个，或大多为标识符式键）会折叠到父字段；含点号的键
+无法用点路径表示，会被跳过。Variant 值推断为 `any`。带错误或警告
+的样本（包括校验和不匹配，`--checksum off` 除外）和混合格式会以
+退出码 2 拒绝；推断出的架构在写入前会用每个样本自检。输出路径
+不能是已存在的文件，也不能是任一样本。结果应视为草案：请复查
+`required`（单个样本会把一切标为 required），并按游戏规则添加
+范围和 enum。
+
+
+### `completion`
+
+打印 `bash`、`zsh` 或 `fish` 的 shell 补全脚本，例如
+`godot-save-doctor completion bash`。请按所用 shell 的惯例保存或加载
+输出。
 
 ### 退出码
 
 | 代码 | 含义 |
 | --- | --- |
-| 0 | 没有达到 `--fail-on` 严重程度的发现（`triage` 时：至少一个 `viable` 候选） |
-| 1 | 有达到 `--fail-on` 严重程度的发现；`triage` 时无 `viable` 候选；`migrate` 时版本不符 |
+| 0 | 没有达到 `--fail-on` 严重程度的发现（`triage` 时：至少一个 `viable` 候选；`diff` 时：无差异） |
+| 1 | 有达到 `--fail-on` 严重程度的发现；`triage` 时无 `viable` 候选；`migrate` 时版本不符；`diff` 时有差异或文件解析失败 |
 | 2 | 用法或 I/O 错误（包括输入文件不存在） |
 
 ## 检查内容
 
-每条发现都带有检查代码（`GSD001`–`GSD034`，见下表；0.1.0 阶段
+每条发现都带有检查代码（`GSD001`–`GSD038`，见下表；0.2.0 阶段
 代码表仍可能变化）和严重程度（`error`、`warning` 或 `info`）。
 类别包括：
 
@@ -172,11 +356,16 @@ godot-save-doctor --help
 | `GSD032` | warning | ext/sub 资源缺少 id |
 | `GSD033` | error | 段外属性 |
 | `GSD034` | warning | 未知的 ExtResource/SubResource 引用 |
+| `GSD035` | error | 校验和附属文件不匹配（存档可能损坏，或附属文件已过期） |
+| `GSD036` | warning | 校验和附属文件格式错误，无法验证 |
+| `GSD037` | warning | 校验和附属文件不可读或过大，无法验证 |
+| `GSD038` | info | 未匹配任何 finding 的过期基线记录；请重新生成基线 |
 
 使用 `--format json` 时，报告是一个 JSON 对象：
-`{tool, version, command, files: [{path, format, ok, findings: [{code,
-severity, message, line?, key?}]}], summary: {files, errors, warnings,
-infos}}`。
+`{tool, version, command, files: [{path, format, ok,
+checksum: {status, sidecars: [{file, algorithm, status}]},
+findings: [{code, severity, message, line?, key?}], suppressed: [...]}],
+summary: {files, errors, warnings, infos, suppressed}}`。
 
 ## 架构格式
 
@@ -203,9 +392,13 @@ infos}}`。
   存档为 `resource.<属性>`。
 - 类型有 `string`、`number`、`integer`、`boolean`、`array`、
   `object`、`null` 和 `any`。boolean 不被当作 number。
-- `version` 指定保存存档格式版本的字段及期望值；不符会被报告。
+- `version` 指定保存存档格式版本的字段。`expected` 指定一个确切值，
+  `min`/`max` 指定可接受的版本范围；超出范围会被报告。
 - `fields` 中的每一项默认必填（`required` 默认为 `true`）；可选字段
   设置 `"required": false`。
+- 字段约束：数字可用 `min`/`max`；字符串可用
+  `min_length`/`max_length` 和 `pattern`（值必须匹配的正则表达式）；
+  数组可用 `min_items`/`max_items`；任何字段都可用 `enum`。
 - `unknown_keys` 可取 `"warn"`（警告）、`"error"` 或 `"ignore"`
   （省略时的默认值）。与 `known_keys` 一起使用时，报告不在已知列表
   中的顶层键。

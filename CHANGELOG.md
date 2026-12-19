@@ -5,11 +5,136 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.0] - Unreleased
+## [0.2.0] - 2026-12-19
 
 ### Added
 
-- First version (0.1.0, not yet published): an offline CLI for Godot
+- `init-schema --from FILE` schema inference: repeat `--from` with
+  known-good sample saves of one format (at most 100 samples, 64 MB
+  total, no directories) to infer a draft schema. Inference is
+  structure only — root/field types, `required` for fields present
+  in every sample, top-level `known_keys`, `unknown_keys` (default
+  `warn`, `--unknown-keys` to change), and a version field when
+  exactly one known candidate is present in every sample
+  (`--version-field` / `--no-version` to override). Ranges, lengths,
+  patterns, and enums are never inferred, so observed save values
+  are not copied (the version value itself is); dynamic-key objects
+  collapse to their parent field, dotted keys are skipped, and
+  Variant values infer as `any`. Samples with errors or warnings
+  (including checksum mismatches) and mixed formats are rejected
+  with exit code 2, the inferred schema is self-validated against
+  every sample before writing, and the output must not be an
+  existing file or one of the samples. Shell completion covers the
+  new options.
+- `diff OLD NEW` command: semantic comparison of two save files by
+  key path (`added` / `removed` / `changed` / `type_changed`, added
+  or removed subtrees folded into one entry with container size;
+  arrays by index, ConfigFile sections aligned with JSON objects,
+  `.tres` properties under `resource.`, Variant values compared
+  argument by argument). Save values are never printed by default —
+  only paths, kinds, and types; `--show-values` is the explicit
+  CLI-only opt-in (a config file cannot enable it) with text
+  truncation at 200 characters and `$variant` / `$number` JSON
+  encoding. `--ignore PATH` (repeatable, `*` for one segment),
+  `--max-changes` (default 1000), `--stat`, `--exit-zero`,
+  `--input-format` / `--input-format-old` / `--input-format-new`,
+  and `--strict-number-types` are supported, with config keys to
+  match (except `--show-values`). Exit code 1 when differences are
+  found or a file does not parse (`comparable: false`), 0 when
+  identical, 2 for usage or I/O errors; directories are rejected.
+  Shell completion covers the new command.
+- Directory scanning for `check` and `triage`: a positional
+  directory is scanned recursively (no `--recursive` flag; files
+  and directories may be mixed, `migrate` still takes one file).
+  Discovered candidates are `.json`/`.cfg`/`.tres` plus
+  backup-suffix forms, case-insensitively; checksum sidecars and
+  unsupported files found in a scan are skipped silently, and
+  schema/config/baseline files inside a scanned directory are
+  auto-excluded. Hidden entries, `.godot`/`.git`/`.hg`/`.svn`
+  below the root, symlinks below the root, and non-regular files
+  are skipped (`--include-hidden` includes hidden entries).
+  `--exclude GLOB` (repeatable) prunes by basename or
+  root-relative path. Discovery order is deterministic, overlapping
+  inputs are de-duplicated, and `--max-files` (default 10000 for
+  `check`, 1000 for `triage`) / `--max-total-mb` (default 512,
+  discovered files only) abort before parsing instead of
+  truncating. An empty scan, unreadable sub-directory, nesting
+  over 64 levels, or a directory cycle exits 2 with no partial
+  report. JSON summaries add `directories_scanned`,
+  `discovered_files`, and `skipped_symlinks`. `triage --top N`
+  limits display only (default 50 when scanning a directory,
+  `--top 0` shows all); the recommendation and exit code always
+  use every candidate, and the JSON summary reports
+  `candidates_total`/`candidates_shown`/`candidates_omitted`.
+  Config keys `exclude`, `include_hidden`, `max_files`,
+  `max_total_mb` (and `top` for `triage`) are supported; a CLI
+  `--exclude` replaces the config list.
+
+### Changed
+
+- Faster JSON nesting-depth scan: strings are stripped and bracket
+  depth is computed with C-level operations instead of a
+  character-by-character Python loop. Depth judgement is unchanged,
+  including brackets inside strings, escaped quotes, unterminated
+  strings, and the 100-level boundary.
+
+### Added
+
+- `completion` command printing bash, zsh, or fish completion scripts,
+  and a `check --format github` output that emits GitHub Actions
+  annotations (one per finding) for CI.
+- `check --format sarif`: a pure SARIF 2.1.0 JSON report for
+  code-scanning upload (ruleId is the GSD code, rules list only codes
+  that occurred, summary under `runs[0].properties.summary`,
+  percent-encoded relative URIs, `partialFingerprints` without save
+  values). `migrate` and `triage` reject the `sarif` format.
+- Checksum sidecar verification (`--checksum auto|off`, default
+  `auto`) on `check`, `migrate`, and `triage`: a `<file>.sha256` or
+  `<file>.md5` sidecar, when present, is verified against the file
+  bytes as on disk. Absence is not a finding; a mismatch is `GSD035`
+  (error; the save may be corrupted or the sidecar stale), a malformed
+  sidecar `GSD036` and an unreadable/oversized one `GSD037` (warnings).
+  Digest values are never printed. `triage` scores are unchanged, but
+  a mismatch blocks `viable` and breaks ties; `migrate` only displays
+  checksum findings and never creates or updates a sidecar.
+- `check --format html` and `triage --format html`: a single
+  self-contained HTML report on stdout (redirect to a file to keep
+  it). No JavaScript and no external resources (inline CSS only, with
+  a `default-src 'none'` Content-Security-Policy), light/dark via
+  `prefers-color-scheme`, narrow-screen layout without horizontal
+  scrolling, and print-friendly styles. Output is deterministic (no
+  generation timestamp); save values and checksum digests are never
+  included, and file paths are shown as given. `migrate` rejects the
+  `html` format.
+- Baseline suppression (`check --baseline FILE` /
+  `--write-baseline FILE`): record known findings (normalized path,
+  code, key, severity; line/message excluded, multiset matching) so CI
+  fails only on new ones. A severity rise above the recorded entry is
+  not suppressed, unmatched entries are reported once as `GSD038`
+  (info), and the suppressed count is shown in every format (text and
+  github summary, JSON `summary.suppressed` plus per-file `suppressed`
+  arrays, collapsed HTML section expanded when printing, SARIF
+  `suppressions` external/accepted with baseline-independent
+  fingerprints). Writing is atomic, refuses to overwrite an input save
+  or schema file, and the exit code still reflects active findings.
+  Baseline files never contain save values, messages, or digests.
+  `triage` and `migrate` have no baseline.
+- Config file (`--config FILE` on `check`, `migrate`, and `triage`):
+  a JSON object with per-command keys (common `input_format`,
+  `format`, `checksum`, `max_file_mb`, `project_root`; `check` adds
+  `schema`, `fail_on`, `baseline`; `triage` adds `schema`; `migrate`
+  adds `rules`). CLI options win, relative paths resolve against the
+  config folder, and unknown keys, wrong-command keys, and type
+  errors exit 2. Write actions (`--output`, `--force`,
+  `--write-baseline`) are CLI-only. `init-config` prints or writes a
+  template without overwriting. `migrate` and `triage` also gained
+  `--max-file-mb` and `--project-root`.
+
+## [0.1.0] - 2026-12-19
+
+### Added
+
+- First published version: an offline CLI for Godot
   save files in text formats (JSON, ConfigFile `.cfg`, and text resources `.tres`). Binary formats
   such as `.res` are reported as unsupported instead of crashing.
 - `check` command: corruption checks (empty files, binary/NUL content,

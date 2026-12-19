@@ -4,8 +4,9 @@
 
 Una CLI sin conexión que inspecciona archivos de guardado de Godot: los
 comprueba contra un esquema, previsualiza migraciones basadas en reglas
-y ordena candidatos de recuperación cuando existen varios archivos de
-guardado o copias de seguridad. Está pensada para CI, soporte al cliente
+ordena candidatos de recuperación cuando existen varios archivos de
+guardado o copias de seguridad, y compara dos guardados por ruta de
+clave. Está pensada para CI, soporte al cliente
 y depurar el guardado de un jugador sin ejecutar el juego.
 
 Es una herramienta no oficial. No está afiliada al proyecto Godot ni
@@ -16,15 +17,17 @@ cuenta con su respaldo.
 - **No recupera ni repara guardados automáticamente.** `triage` solo
   ordena los archivos candidatos y explica por qué; elegir y restaurar
   un archivo sigue siendo tu decisión.
-- **Nunca modifica el archivo original.** `check` y `triage` son de
-  solo lectura. `migrate` muestra una vista previa por defecto y solo
+- **Nunca modifica el archivo original.** `check`, `triage` y
+  `diff` son de solo lectura. `migrate` muestra una vista previa por defecto y solo
   escribe en un archivo nuevo que indiques con `--output`; escribir
   sobre el original se rechaza incluso con `--force`.
 - **Nunca imprime los valores del guardado.** Los informes contienen
   solo rutas de archivo, códigos de comprobación, números de línea y
   rutas de clave, así que un informe puede compartirse sin filtrar datos
   del jugador. (En una vista previa de migración pueden mostrarse los
-  valores de tu propio archivo de reglas; los del guardado, no.)
+  valores de tu propio archivo de reglas; los del guardado, no. La
+  única excepción es `diff --show-values`, que no puede activarse
+  desde la configuración.)
 - **Los formatos binarios no están soportados.** Solo se leen formatos
   de texto: JSON, ConfigFile (`.cfg`) y recursos de texto (`.tres`).
   Los archivos binarios como `.res` se reportan como no soportados en
@@ -54,10 +57,13 @@ godot-save-doctor check save.json
 
 ```text
 godot-save-doctor check <path...> [options]
-godot-save-doctor migrate <file> --rules FILE [--output FILE] [--force] [--format text|json]
-godot-save-doctor triage <path...> [--schema FILE] [--format text|json]
-godot-save-doctor init-schema [path]
+godot-save-doctor migrate <file> [--rules FILE] [--output FILE] [--force] [--input-format auto|json|config|tres] [--format text|json] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE]
+godot-save-doctor triage <path...> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N] [--top N]
+godot-save-doctor diff <old> <new> [--format text|json] [--show-values] [--ignore PATH] [--max-changes N] [--stat] [--exit-zero] [--input-format auto|json|config|tres] [--input-format-old auto|json|config|tres] [--input-format-new auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--strict-number-types] [--config FILE]
+godot-save-doctor init-schema [path] [--from FILE ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--unknown-keys warn|error|ignore]
 godot-save-doctor init-rules [path]
+godot-save-doctor init-config [path]
+godot-save-doctor completion bash|zsh|fish
 godot-save-doctor --version
 godot-save-doctor --help
 ```
@@ -71,10 +77,18 @@ Comprueba uno o más archivos de guardado en busca de corrupción y, con
 | --- | --- |
 | `--schema FILE` | Validar contra un archivo JSON de esquema (ver abajo) |
 | `--input-format auto\|json\|config\|tres` | Formato de entrada; `auto` (por defecto) decide por la extensión interior tras quitar un sufijo de copia (`.bak`, `.old`, `.tmp`, `.corrupt.bak`), así que `save.json.bak` se lee como JSON |
-| `--format text\|json` | Formato de salida (por defecto `text`) |
+| `--format text\|json\|github\|sarif\|html` | Formato de salida (por defecto `text`); `github` imprime anotaciones de GitHub Actions (`::error file=...,line=...,title=GSD...::...`), una por hallazgo, para CI; `sarif` imprime un informe JSON SARIF 2.1.0 puro (ruleId = código GSD, resumen en `runs[0].properties.summary`) para subir a code scanning; `html` imprime un informe HTML de un solo archivo (ver abajo). Nunca incluye valores del guardado |
 | `--fail-on error\|warning\|never` | Severidad mínima que hace que el código de salida sea 1 (por defecto `error`) |
 | `--max-file-mb N` | Señalar archivos de más de `N` MB (por defecto `16`; superar el límite es una advertencia y el análisis continúa, pero los archivos de más de 64 MB son un error y no se analizan) |
 | `--project-root DIR` | Para archivos `.tres`, verificar que las rutas `res://` de `ext_resource` existan bajo `DIR` |
+| `--checksum auto\|off` | Verificar los archivos de suma de comprobación (`<file>.sha256` / `<file>.md5`) si existen (por defecto `auto`); también en `migrate` y `triage` |
+| `--config FILE` | Leer ajustes de un archivo JSON de configuración (ver abajo; también en `migrate` y `triage`) |
+| `--baseline FILE` | Suprimir los hallazgos conocidos registrados en la línea base `FILE` (solo `check`; ver abajo) |
+| `--write-baseline FILE` | Registrar los hallazgos actuales en la línea base `FILE` (activos + suprimidos; el código de salida sigue reflejando los activos) |
+| `--exclude GLOB` | Excluir rutas descubiertas que coincidan con `GLOB` al escanear directorios (repetible; también en `triage`; ver Escaneo de directorios) |
+| `--include-hidden` | Incluir archivos/directorios ocultos al escanear directorios (también en `triage`) |
+| `--max-files N` | Número máximo de archivos de guardado a procesar (por defecto `10000` en `check`, `1000` en `triage`; superarlo es un error de uso) |
+| `--max-total-mb N` | Tamaño total máximo en MB de los archivos descubiertos en directorios (por defecto `512`) |
 
 ### `migrate`
 
@@ -115,24 +129,255 @@ Los empates se resuelven a favor del archivo más nuevo. Veredictos:
 al menos 70 puntos; `questionable`, que se analiza y obtiene al menos
 40; cualquier otro caso es `unusable`.
 
-### `init-schema` e `init-rules`
+### `diff`
+
+Compara dos archivos de guardado por ruta de clave, por ejemplo una
+copia de seguridad contra el guardado actual:
+
+```bash
+godot-save-doctor diff save.json.bak save.json
+```
+
+La comparación es semántica: los espacios, comentarios, el orden de
+las claves y la escritura de los números no son diferencias. Cada
+cambio es `added`, `removed`, `changed` o `type_changed`, informado
+en su ruta de clave (`player.hp`, `inventory[2]`); un subárbol
+añadido o eliminado se pliega en una sola entrada en su raíz, con el
+tamaño del contenedor. Los arrays se comparan por índice, así que
+insertar en el medio desplaza las entradas siguientes. `true` frente
+a `1` es un cambio de tipo; `1` frente a `1.0` no es diferencia
+salvo con `--strict-number-types`. Las secciones de ConfigFile se
+alinean con los objetos JSON (`[player] hp=80` es `player.hp`), las
+propiedades `.tres` conservan su prefijo `resource.` y los valores
+Variant como `Vector2(12, 34)` se comparan argumento a argumento
+(`player.position[1]`).
+
+**Los valores no se imprimen por defecto**: solo rutas, tipos de
+cambio y tipos (más tamaños de contenedor), así que un informe diff
+puede compartirse como cualquier otro. `--show-values` es la opción
+explícita que incluye los valores antiguos/nuevos (el texto trunca
+cada valor a 200 caracteres; JSON los incluye completos, con Variant
+y números no finitos codificados como `{"$variant": ...}` /
+`{"$number": ...}`), y no puede activarse desde un archivo de
+configuración. Los nombres de clave sí se imprimen, como en todos
+los informes.
+
+Opciones: `--format text|json` (por defecto `text`),
+`--ignore PATH` (repetible; ignora esa ruta y su subárbol, `*`
+coincide con un segmento — para marcas de tiempo y tiempo de juego;
+el número ignorado siempre se informa), `--max-changes N` (límite
+de visualización, por defecto `1000`, `0` muestra todo; el resumen
+siempre cuenta todos los cambios), `--stat` (solo la línea de
+resumen), `--exit-zero` (salir con 0 aunque haya diferencias),
+`--input-format` para ambos archivos o `--input-format-old` /
+`--input-format-new` por lado, y los comunes `--max-file-mb`,
+`--project-root`, `--checksum` y `--config`. No se aceptan
+directorios (código de salida 2). Si un archivo no se puede analizar,
+se informan los hallazgos de ambos con `comparable: false` y código
+de salida 1 (incluso con `--exit-zero`); las advertencias y las
+sumas de comprobación no coincidentes se muestran pero no bloquean
+la comparación. No se intenta detectar renombres: una clave
+renombrada aparece como una eliminación más una adición.
+
+### Escaneo de directorios
+
+`check` y `triage` aceptan directorios como rutas posicionales y
+los escanean recursivamente; se pueden mezclar archivos y
+directorios, sin necesidad de una opción `--recursive`. `migrate`
+sigue tomando un solo archivo. Los candidatos descubiertos son
+archivos `.json`, `.cfg` y `.tres` y sus formas con sufijo de
+copia (`save.json.bak`, `save.json.corrupt.bak`), sin distinguir
+mayúsculas. Los archivos de suma de comprobación y los no
+compatibles encontrados en un escaneo se omiten en silencio (un
+archivo no compatible nombrado explícitamente sigue reportando
+`GSD006`). Forzar `--input-format` reduce el descubrimiento a ese
+formato. Los archivos de esquema, configuración y línea base
+dentro de un directorio escaneado se excluyen automáticamente.
+Las entradas ocultas, `.godot`/`.git`/`.hg`/`.svn` bajo la raíz,
+los enlaces simbólicos bajo la raíz y los archivos no regulares se
+omiten; `--include-hidden` incluye las entradas ocultas, y una
+raíz oculta o `.godot` nombrada explícitamente se escanea tal
+cual. `--exclude GLOB` (repetible) poda las coincidencias: un
+patrón sin `/` coincide con nombres base a cualquier profundidad;
+en caso contrario coincide con la ruta relativa al directorio
+escaneado (por ejemplo `cache/**`); no se admiten patrones de
+negación. El orden de descubrimiento es determinista, los
+duplicados entre entradas solapadas se eliminan y los límites
+abortan antes de analizar en vez de truncar: `--max-files` (por
+defecto `10000` en `check`, `1000` en `triage`) y
+`--max-total-mb` (por defecto `512`, solo archivos descubiertos).
+Un directorio sin candidatos, un subdirectorio ilegible, más de
+64 niveles de anidación o un ciclo de directorios es un error de
+uso (código de salida 2) sin informe parcial. Los resúmenes JSON
+añaden `directories_scanned`, `discovered_files` y
+`skipped_symlinks`.
+
+En `triage`, `--top N` limita cuántos candidatos se muestran
+(por defecto `50` al escanear un directorio, ilimitado para
+archivos nombrados; `--top 0` muestra todos). La recomendación y
+el código de salida siempre usan todos los candidatos, y el
+resumen JSON reporta `candidates_total`, `candidates_shown` y
+`candidates_omitted`. Si guardados de distinto tipo comparten
+carpeta se clasifican juntos; reduzca los candidatos con
+`--schema` y `--exclude`. La recencia se puntúa respecto a todos
+los candidatos.
+
+### Archivos de suma de comprobación
+
+Si una partida tiene un archivo de suma de comprobación junto a ella
+(el nombre completo más `.sha256` o `.md5`, como `save.json.sha256`),
+`check`, `migrate` y `triage` lo verifican automáticamente
+(`--checksum off` lo desactiva). Se aceptan líneas coreutils
+(`<hex>  save.json`) y un resumen hex suelto, y el hash cubre los
+bytes exactos en disco. Que no haya archivo no es un hallazgo, un
+nombre con la extensión reemplazada como `save.sha256` se ignora, y
+una copia de seguridad solo se verifica contra su propio archivo
+(`save.json.bak.sha256`). Una discrepancia es un error (`GSD035`):
+la partida puede estar corrupta o el archivo puede estar obsoleto
+(por ejemplo tras una sincronización en la nube). Una suma de
+comprobación prueba integridad, no autenticidad: quien edita la
+partida también puede editar el archivo. Los resúmenes nunca se
+imprimen. En `triage` la tabla de puntos no cambia, pero una
+discrepancia bloquea el veredicto `viable` y desempata (coincide,
+sin archivo, formato incorrecto, discrepancia). `migrate` solo
+muestra los hallazgos de suma; nunca crea ni actualiza el archivo
+del resultado.
+
+### Supresión por línea base
+
+Para fixtures de CI y partidas heredadas, `check` puede registrar los
+hallazgos conocidos en un archivo de línea base y suprimir después
+exactamente esos, de modo que solo fallen los hallazgos nuevos:
+
+```bash
+godot-save-doctor check save.json --schema schema.json --write-baseline baseline.json || true
+godot-save-doctor check save.json --schema schema.json --baseline baseline.json
+```
+
+La clave de supresión es (ruta normalizada, código, key) como
+multiconjunto: la línea y el mensaje se excluyen porque el contenido
+de la partida cambia a menudo, y cada entrada suprime un hallazgo.
+Las rutas bajo el directorio de trabajo se guardan relativas. Si la
+gravedad de un hallazgo supera la registrada (por ejemplo, una
+política de esquema pasa de advertencia a error), no se suprime y
+reaparece. Las entradas que no coinciden con nada se informan una vez
+como `GSD038` (info); regenere con `--baseline baseline.json
+--write-baseline baseline.json` para eliminarlas. El recuento de
+suprimidos siempre se muestra: en el resumen text/github, como
+`summary.suppressed` más un arreglo `suppressed` por archivo en JSON,
+como sección plegada en HTML (expandida al imprimir) y como
+`suppressions` de SARIF (`external`/`accepted`).
+`--write-baseline` escribe atómicamente, se niega a sobrescribir una
+partida o esquema de entrada, y su código de salida sigue reflejando
+los hallazgos activos (por eso `|| true` al generarla en CI). La línea
+base solo contiene ruta, código, key y gravedad: nunca valores de la
+partida, mensajes ni digests.
+
+Advertencia: una línea base oculta los hallazgos que registra. Úsela
+solo para fixtures de CI y problemas heredados conocidos; aplicar una
+línea base a la partida real de un jugador puede ocultar corrupción
+genuina, incluida una suma de comprobación no coincidente (`GSD035`)
+cuyo archivo adjunto quizá no esté simplemente desactualizado.
+`triage` y `migrate` no tienen línea base, así que los veredictos de
+triage no se ven afectados.
+
+### Informes HTML
+
+`check --format html` y `triage --format html` imprimen un único
+informe HTML autocontenido en la salida estándar; redirígelo a un
+archivo para guardarlo o compartirlo:
+
+```bash
+godot-save-doctor check save.json save.json.bak --format html > report.html
+godot-save-doctor triage save.json save.json.bak --format html > report.html
+```
+
+El informe no tiene JavaScript ni recursos externos (solo CSS en
+línea, con una Content-Security-Policy `default-src 'none'`), sigue
+la preferencia de tema claro/oscuro del sistema, cabe en pantallas
+estrechas sin desplazamiento horizontal y es apto para imprimir.
+Nunca incluye valores del guardado ni resúmenes de suma de
+comprobación. Las rutas se muestran tal como se dieron en la línea
+de comandos, así que revísalas antes de compartir un informe.
+`migrate` rechaza el formato `html` (código de salida 2).
+
+### Archivo de configuración
+
+`check`, `migrate`, `triage` y `diff` aceptan `--config FILE`, un objeto
+JSON con ajustes. Las opciones de la línea de comandos ganan sobre
+los valores de configuración. Las rutas relativas de la configuración
+se resuelven contra la carpeta del archivo de configuración, no contra
+la carpeta de trabajo. Las claves desconocidas, las que no pertenecen
+al comando y los tipos incorrectos son errores de uso (código 2). Las
+acciones de escritura (`--output`, `--force`, `--write-baseline`) y
+`--show-values` de `diff` son solo de línea de comandos y no pueden
+fijarse en la configuración.
+
+Claves: comunes `input_format`, `format`, `checksum`, `max_file_mb`,
+`project_root`; `check` añade `schema`, `fail_on`, `baseline`;
+`triage` añade `schema`; `migrate` añade `rules` (así `--rules`
+puede omitirse si la configuración lo aporta); `diff` añade
+`input_format_old`, `input_format_new`, `ignore` (lista de rutas),
+`max_changes`, `stat`, `exit_zero` y `strict_number_types`. Los valores usan las
+mismas opciones que la opción correspondiente. `init-config` imprime
+una plantilla con las claves comunes o la escribe en una ruta sin
+sobrescribir un archivo existente.
+
+Claves de escaneo de directorios para `check` y `triage`:
+`exclude` (lista de cadenas glob; un `--exclude` de CLI reemplaza
+la lista de configuración), `include_hidden` (booleano),
+`max_files` (entero positivo) y `max_total_mb` (número positivo);
+`triage` añade `top` (entero, 0 o más).
+
+### `init-schema` e `init-rules`, `init-config`
 
 Imprimen una plantilla de esquema o de reglas de migración en la salida
 estándar, o la escriben en la ruta indicada. La escritura se niega a
 sobrescribir un archivo existente.
 
+Con `--from FILE` (repetible), `init-schema` infiere en cambio un
+borrador de esquema desde partidas de ejemplo correctas de un solo
+formato (máximo 100 muestras, 64 MB en total; no se aceptan
+directorios). La inferencia es solo estructural: tipos de raíz y de
+campo, `required` para los campos presentes en todas las muestras,
+`known_keys` de nivel superior, `unknown_keys` (`warn` por defecto)
+y un campo de versión cuando exactamente un candidato conocido
+(`version`, `save_version`, `meta.version`, `resource.version`, etc.)
+está presente en todas las muestras; `--version-field` lo indica
+explícitamente y `--no-version` desactiva la detección. Nunca se
+infieren rangos, longitudes, patrones ni enums, así que los valores
+observados no se copian (salvo el propio valor de versión). Los
+objetos con claves dinámicas (más de 64 hijos, o mayoría de claves
+tipo identificador) se pliegan a su campo padre, y las claves con
+punto se omiten porque no caben en una ruta con puntos. Los valores
+Variant se infieren como `any`. Las muestras con errores o avisos
+(incluida una suma de verificación que no coincide, salvo con
+`--checksum off`) y los formatos mezclados se rechazan con código 2;
+el esquema inferido se autovalida contra cada muestra antes de
+escribir nada, y la salida no puede ser un archivo existente ni una
+de las muestras. Trata el resultado como un borrador: revisa los
+`required` (una sola muestra marca todo como required) y añade
+rangos y enums según las reglas de tu juego.
+
+
+### `completion`
+
+Imprime un script de completado de shell para `bash`, `zsh` o `fish`,
+por ejemplo `godot-save-doctor completion bash`. Guarda o carga la
+salida según las convenciones de tu shell.
+
 ### Códigos de salida
 
 | Código | Significado |
 | --- | --- |
-| 0 | Sin hallazgos en o por encima de la severidad `--fail-on` (en `triage`: al menos un candidato `viable`) |
-| 1 | Hallazgos en o por encima de la severidad `--fail-on`; en `triage`, ningún candidato `viable`; en `migrate`, versión no coincidente |
+| 0 | Sin hallazgos en o por encima de la severidad `--fail-on` (en `triage`: al menos un candidato `viable`; en `diff`: sin diferencias) |
+| 1 | Hallazgos en o por encima de la severidad `--fail-on`; en `triage`, ningún candidato `viable`; en `migrate`, versión no coincidente; en `diff`, diferencias o un archivo que no se pudo analizar |
 | 2 | Error de uso o de E/S, incluido un archivo de entrada inexistente |
 
 ## Qué comprueba
 
-Los hallazgos llevan un código de comprobación (`GSD001`–`GSD034`,
-tabla siguiente; en 0.1.0 la tabla aún puede cambiar) y una severidad
+Los hallazgos llevan un código de comprobación (`GSD001`–`GSD038`,
+tabla siguiente; en 0.2.0 la tabla aún puede cambiar) y una severidad
 `error`, `warning` o `info`. Las categorías incluyen:
 
 - Archivos vacíos, contenido binario / bytes NUL, UTF-8 no válido, un
@@ -193,11 +438,16 @@ duplicadas y propiedades `.tres` duplicadas).
 | `GSD032` | warning | recurso ext/sub sin id |
 | `GSD033` | error | propiedad fuera de toda sección |
 | `GSD034` | warning | referencia ExtResource/SubResource desconocida |
+| `GSD035` | error | discrepancia con el archivo de suma (partida corrupta o archivo obsoleto) |
+| `GSD036` | warning | archivo de suma con formato incorrecto; no verificado |
+| `GSD037` | warning | archivo de suma ilegible o demasiado grande; no verificado |
+| `GSD038` | info | entradas de línea base obsoletas sin hallazgo coincidente; regenere la línea base |
 
 Con `--format json`, el informe es un único objeto JSON:
-`{tool, version, command, files: [{path, format, ok, findings: [{code,
-severity, message, line?, key?}]}], summary: {files, errors, warnings,
-infos}}`.
+`{tool, version, command, files: [{path, format, ok,
+checksum: {status, sidecars: [{file, algorithm, status}]},
+findings: [{code, severity, message, line?, key?}], suppressed: [...]}],
+summary: {files, errors, warnings, infos, suppressed}}`.
 
 ## Formato del esquema
 
@@ -228,9 +478,14 @@ esperas:
 - Los tipos son `string`, `number`, `integer`, `boolean`, `array`,
   `object`, `null` y `any`. Un booleano no se acepta como número.
 - `version` nombra el campo que contiene la versión del formato de
-  guardado y el valor esperado; una discrepancia se reporta.
+  guardado. Usa `expected` para un valor exacto o `min`/`max` para
+  aceptar un rango de versiones; un valor fuera se reporta.
 - Cada entrada de `fields` es obligatoria por defecto (`required` vale
   `true` por defecto); usa `"required": false` para campos opcionales.
+- Restricciones de campo: los números aceptan `min`/`max`; las cadenas,
+  `min_length`/`max_length` y `pattern` (una expresión regular que el
+  valor debe cumplir); las listas, `min_items`/`max_items`; cualquier
+  campo puede usar `enum`.
 - `unknown_keys` acepta `"warn"` (advertencia), `"error"` o `"ignore"`
   (el valor por defecto si se omite). Junto con `known_keys` reporta las
   claves de nivel superior que no están en la lista conocida.

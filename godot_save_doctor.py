@@ -2,10 +2,12 @@
 """godot-save-doctor: offline checks for Godot save files.
 
 Checks JSON, ConfigFile (.cfg) and text resource (.tres) save files,
-previews rule-based migrations, and ranks recovery candidates (triage).
-No command ever modifies the original file, and save values are never
-printed in reports (only key paths). Binary formats (.res etc.) are
-reported as unsupported instead of being parsed.
+previews rule-based migrations, ranks recovery candidates (triage),
+and diffs two saves by key path.  No command ever modifies the
+original file, and save values are never printed in reports (only key
+paths; ``diff --show-values`` is the one explicit opt-in).  Binary
+formats (.res etc.) are reported as unsupported instead of being
+parsed.
 
 Finding codes:
   GSD001 empty file            GSD018 res:// path missing (project root)
@@ -25,19 +27,31 @@ Finding codes:
   GSD015 .tres header missing  GSD032 ext/sub resource missing id
   GSD016 .tres format value    GSD033 property outside any section
   GSD017 duplicate resource id GSD034 unknown Ext/SubResource reference
+  GSD035 checksum mismatch     GSD036 checksum sidecar malformed
+  GSD037 checksum sidecar unreadable / oversized
+  GSD038 stale baseline entries
 """
 
 from __future__ import annotations
 
 import argparse
+from array import array
 import copy
+import datetime
+import fnmatch
+import hashlib
+import html
+from itertools import accumulate
 import json
 import math
 import os
 import re
+import stat
 import sys
+import tempfile
+from urllib.parse import quote
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 TOOL = "godot-save-doctor"
 
 MAX_DEPTH = 100
@@ -46,6 +60,73 @@ DEFAULT_MAX_MB = 16.0
 BACKUP_SUFFIXES = (".corrupt.bak", ".bak", ".old", ".tmp")
 EXT_FORMATS = {".json": "json", ".cfg": "config", ".tres": "tres"}
 SEVERITY_RANK = {"info": 0, "warning": 1, "error": 2}
+CHECKSUM_ALGOS = (("sha256", 64), ("md5", 32))
+SIDECAR_MAX_BYTES = 64 * 1024
+# Triage tie-break rank for checksum status (lower is better).
+CHECKSUM_RANK = {"match": 0, "absent": 1, "off": 1, "malformed": 2,
+                 "unreadable": 2, "mismatch": 3}
+# Directory scanning (check/triage positional directories).
+SCAN_SKIP_DIRS = frozenset((".godot", ".git", ".hg", ".svn"))
+MAX_SCAN_DEPTH = 64
+DEFAULT_MAX_FILES = {"check": 10000, "triage": 1000}
+DEFAULT_MAX_TOTAL_MB = 512.0
+DEFAULT_TRIAGE_TOP = 50
+# Schema inference (init-schema --from): structure only, never ranges,
+# lengths, or enums, so observed save values are not copied.
+INFER_MAX_SAMPLES = 100
+INFER_MAX_TOTAL_BYTES = 64 * 1024 * 1024
+INFER_MAX_FIELDS = 2000
+INFER_DYNAMIC_CHILD_LIMIT = 64
+INFER_VERSION_CANDIDATES = {
+    "json": ("version", "save_version", "schema_version",
+             "format_version", "meta.version", "metadata.version",
+             "header.version"),
+    "config": ("meta.version", "metadata.version", "header.version",
+               "save.version"),
+    "tres": ("resource.version", "resource.save_version",
+             "resource.schema_version", "resource.format_version"),
+}
+
+RULE_DESCRIPTIONS = {
+    "GSD001": "empty file",
+    "GSD002": "binary content / NUL",
+    "GSD003": "invalid UTF-8",
+    "GSD004": "UTF-8 BOM",
+    "GSD005": "file size over limit",
+    "GSD006": "unsupported format",
+    "GSD007": "JSON syntax error",
+    "GSD008": "JSON duplicate key",
+    "GSD009": "NaN / Infinity",
+    "GSD010": "nesting too deep",
+    "GSD011": "ConfigFile syntax",
+    "GSD012": "duplicate section",
+    "GSD013": "duplicate key",
+    "GSD014": "Variant literal error",
+    "GSD015": ".tres header missing",
+    "GSD016": ".tres format value",
+    "GSD017": "duplicate resource id",
+    "GSD018": "res:// path missing (project root)",
+    "GSD019": ".tres property duplicated",
+    "GSD020": "schema: required field missing",
+    "GSD021": "schema: type mismatch",
+    "GSD022": "schema: range/length violation",
+    "GSD023": "schema: enum violation",
+    "GSD024": "schema: unknown key",
+    "GSD025": "schema: version mismatch",
+    "GSD026": "schema: root type mismatch",
+    "GSD027": "migration operation failed",
+    "GSD028": "unknown .tres section",
+    "GSD029": "load_steps mismatch",
+    "GSD030": "malformed uid",
+    "GSD031": ".tres has no [resource] section",
+    "GSD032": "ext/sub resource missing id",
+    "GSD033": "property outside any section",
+    "GSD034": "unknown Ext/SubResource reference",
+    "GSD035": "checksum mismatch",
+    "GSD036": "checksum sidecar malformed",
+    "GSD037": "checksum sidecar unreadable / oversized",
+    "GSD038": "stale baseline entries",
+}
 
 
 class UsageError(Exception):
@@ -91,6 +172,252 @@ def detect_format(path, input_format="auto"):
 
 def is_tmp_name(path):
     return os.path.basename(path).lower().endswith(".tmp")
+
+
+# ---------------------------------------------------------------------------
+# Directory scanning (check / triage)
+#
+# A positional directory is scanned recursively for supported save
+# files; no --recursive flag is needed.  Expansion and validation of
+# every input happen before any file is parsed, so a missing path, an
+# unreadable sub-directory, an empty scan, or a limit breach aborts
+# with exit code 2 instead of producing a partial report.  Discovered
+# unsupported files are silently skipped (an explicitly named file
+# still gets GSD006).  Hidden entries, .godot/.git/.hg/.svn, symlinks
+# below the root, and non-regular files are skipped by default.
+# ---------------------------------------------------------------------------
+
+def _is_supported_candidate(name, input_format="auto"):
+    fmt = detect_format(name)
+    if fmt == "unknown":
+        return False
+    return input_format == "auto" or fmt == input_format
+
+
+def _matches_exclude(rel_posix, patterns):
+    """Match a root-relative POSIX path against --exclude globs.
+
+    A pattern without a slash matches the basename at any depth; a
+    pattern with a slash matches the relative path.  A trailing
+    "/**" or "/*" also matches the directory itself, so the whole
+    subtree is pruned.  Negation patterns are not supported.
+    """
+    basename = rel_posix.rsplit("/", 1)[-1]
+    for pattern in patterns:
+        pat = pattern.replace("\\", "/")
+        if "/" not in pat:
+            if fnmatch.fnmatchcase(basename, pat):
+                return True
+            continue
+        if fnmatch.fnmatchcase(rel_posix, pat):
+            return True
+        for suffix in ("/**", "/*"):
+            if pat.endswith(suffix) and fnmatch.fnmatchcase(
+                    rel_posix, pat[: -len(suffix)]):
+                return True
+    return False
+
+
+def _entry_is_link(entry):
+    """True for symlinks and Windows reparse points (junctions)."""
+    try:
+        if entry.is_symlink():
+            return True
+    except OSError:
+        return False
+    try:
+        attrs = entry.stat(follow_symlinks=False).st_file_attributes
+    except (OSError, AttributeError):
+        return False
+    return bool(attrs & 0x400)  # FILE_ATTRIBUTE_REPARSE_POINT
+
+
+def _scan_directory(root, input_format, exclude, include_hidden):
+    """Recursively collect supported candidates under one root.
+
+    Returns (candidates, skipped_symlinks) where candidates is a
+    deterministically sorted list of display paths (the root's given
+    form is preserved).  Raises UsageError on unreadable directories,
+    excessive depth, or directory cycles.
+    """
+    found = []  # (relative parts tuple, display path)
+    skipped_symlinks = 0
+    try:
+        root_real = os.path.realpath(root)
+    except OSError:
+        root_real = root
+    # Stack items: (display path, relative POSIX path, depth, ancestors)
+    stack = [(root, "", 0, (root_real,))]
+    while stack:
+        display, rel, depth, ancestors = stack.pop()
+        try:
+            with os.scandir(display) as iterator:
+                entries = list(iterator)
+        except OSError as exc:
+            raise UsageError("cannot read directory %s: %s"
+                             % (display, exc.strerror or exc))
+        entries.sort(key=lambda e: (e.name.casefold(), e.name))
+        subdirs = []
+        for entry in entries:
+            name = entry.name
+            child_rel = name if not rel else rel + "/" + name
+            child_display = os.path.join(display, name)
+            if name.startswith(".") and not include_hidden:
+                continue
+            if _matches_exclude(child_rel, exclude):
+                continue
+            if _entry_is_link(entry):
+                skipped_symlinks += 1
+                continue
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+                is_file = entry.is_file(follow_symlinks=False)
+            except OSError as exc:
+                raise UsageError("cannot access %s: %s"
+                                 % (child_display, exc.strerror or exc))
+            if is_dir:
+                if name in SCAN_SKIP_DIRS:
+                    continue
+                child_depth = depth + 1
+                if child_depth > MAX_SCAN_DEPTH:
+                    raise UsageError(
+                        "directory nesting deeper than %d levels under "
+                        "%s; scan a sub-directory instead"
+                        % (MAX_SCAN_DEPTH, root))
+                real = os.path.realpath(child_display)
+                if real in ancestors:
+                    raise UsageError(
+                        "directory cycle detected at %s; refusing to "
+                        "scan" % child_display)
+                subdirs.append((child_display, child_rel, child_depth,
+                                ancestors + (real,)))
+            elif is_file:
+                if _is_supported_candidate(name, input_format):
+                    found.append((tuple(child_rel.split("/")),
+                                  child_display))
+            # Non-regular files (FIFO, socket, device) are skipped.
+        # Push reversed so traversal order stays deterministic.
+        stack.extend(reversed(subdirs))
+    found.sort(key=lambda item: tuple(
+        (part.casefold(), part) for part in item[0]))
+    return [display for _parts, display in found], skipped_symlinks
+
+
+def expand_input_paths(paths, command, input_format="auto", exclude=(),
+                       include_hidden=False, max_files=None,
+                       max_total_mb=DEFAULT_MAX_TOTAL_MB,
+                       protected_paths=()):
+    """Expand positional files/directories into the final file list.
+
+    Files and directories may be mixed; positional order is kept and
+    discovered files are inserted at their directory's position.
+    Schema/config/baseline files found inside a scanned directory are
+    auto-excluded (an explicitly named file is kept).  When any
+    directory is present the list is de-duplicated by real path,
+    keeping the first occurrence; explicit-only input keeps the
+    historical behaviour (duplicates kept).  File-count and
+    discovered-total-size limits abort before parsing.
+
+    Returns a dict with paths, has_directory, and scan statistics.
+    """
+    for pattern in exclude:
+        if not pattern or pattern.startswith("!"):
+            raise UsageError(
+                "invalid --exclude pattern %r (negation patterns are "
+                "not supported)" % (pattern,))
+    protected_real = set()
+    protected_inodes = set()
+    for protected in protected_paths:
+        if not protected:
+            continue
+        protected_real.add(os.path.normcase(os.path.realpath(protected)))
+        try:
+            st = os.stat(protected)
+        except OSError:
+            continue
+        protected_inodes.add((st.st_dev, st.st_ino))
+
+    expanded = []  # (display path, discovered?)
+    has_directory = False
+    directories_scanned = 0
+    skipped_symlinks = 0
+    discovered_sizes = {}
+    for path in paths:
+        try:
+            st = os.stat(path)
+        except OSError as exc:
+            raise UsageError("cannot access %s: %s"
+                             % (path, exc.strerror or exc))
+        if stat.S_ISDIR(st.st_mode):
+            has_directory = True
+            directories_scanned += 1
+            candidates, skipped = _scan_directory(
+                path, input_format, exclude, include_hidden)
+            skipped_symlinks += skipped
+            kept = 0
+            for candidate in candidates:
+                try:
+                    cst = os.stat(candidate)
+                except OSError as exc:
+                    raise UsageError("cannot access %s: %s"
+                                     % (candidate, exc.strerror or exc))
+                real = os.path.normcase(os.path.realpath(candidate))
+                if real in protected_real or \
+                        (cst.st_dev, cst.st_ino) in protected_inodes:
+                    continue
+                expanded.append((candidate, True))
+                discovered_sizes[candidate] = cst.st_size
+                kept += 1
+            if kept == 0:
+                raise UsageError(
+                    "no supported save files found under %s" % path)
+        elif stat.S_ISREG(st.st_mode):
+            expanded.append((path, False))
+        else:
+            raise UsageError("not a regular file: %s" % path)
+
+    if has_directory:
+        seen = set()
+        deduped = []
+        for display, discovered in expanded:
+            key = os.path.normcase(os.path.realpath(display))
+            if key in seen:
+                continue
+            seen.add(key)
+            deduped.append((display, discovered))
+        expanded = deduped
+
+    if max_files is not None and len(expanded) > max_files:
+        raise UsageError(
+            "too many save files: %d found, limit is %d; raise "
+            "--max-files or narrow the scan with --exclude"
+            % (len(expanded), max_files))
+    discovered = [display for display, flag in expanded if flag]
+    total_bytes = sum(discovered_sizes.get(display, 0)
+                      for display in discovered)
+    if total_bytes > max_total_mb * 1024 * 1024:
+        raise UsageError(
+            "discovered save files total %.3g MB, over the %.3g MB "
+            "limit; raise --max-total-mb or narrow the scan with "
+            "--exclude" % (total_bytes / (1024 * 1024), max_total_mb))
+    return {
+        "paths": [display for display, _flag in expanded],
+        "has_directory": has_directory,
+        "directories_scanned": directories_scanned,
+        "discovered_files": len(discovered),
+        "skipped_symlinks": skipped_symlinks,
+    }
+
+
+def _scan_summary_fields(expansion):
+    """Summary fields present only when a directory was scanned."""
+    if not expansion["has_directory"]:
+        return {}
+    return {
+        "directories_scanned": expansion["directories_scanned"],
+        "discovered_files": expansion["discovered_files"],
+        "skipped_symlinks": expansion["skipped_symlinks"],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -394,28 +721,32 @@ def check_nonfinite(data, findings):
 # Format parsers. Each returns (data or None, findings, extra dict).
 # ---------------------------------------------------------------------------
 
+# A JSON string literal, including an unterminated one running to the end
+# of the text (a truncated save). Brackets inside must not count as depth.
+_JSON_STRING_RE = re.compile(r'"(?:\\[\s\S]|[^"\\])*(?:"|\\?\Z)')
+# Byte translation for the depth scan: opening brackets become +1, closing
+# brackets become 255 (read back as -1 through array('b')), and every
+# other byte is deleted.
+_BRACKET_TABLE = bytes(
+    1 if byte in b"{[" else 255 if byte in b"}]" else byte
+    for byte in range(256))
+_NON_BRACKET_BYTES = bytes(
+    byte for byte in range(256) if byte not in b"{}[]")
+
+
 def _json_depth(text):
-    depth = 0
-    max_depth = 0
-    quote = False
-    i = 0
-    while i < len(text):
-        ch = text[i]
-        if quote:
-            if ch == "\\":
-                i += 2
-                continue
-            if ch == '"':
-                quote = False
-        elif ch == '"':
-            quote = True
-        elif ch in "[{":
-            depth += 1
-            max_depth = max(max_depth, depth)
-        elif ch in "]}":
-            depth -= 1
-        i += 1
-    return max_depth
+    """Maximum bracket nesting depth, ignoring brackets inside strings.
+
+    Equivalent to a character-by-character scan (including malformed
+    input: unterminated strings swallow the rest, stray closing brackets
+    drive the depth negative without raising the maximum), but the string
+    removal, byte filtering and prefix sums all run in C, which keeps
+    large saves fast.
+    """
+    stripped = _JSON_STRING_RE.sub("", text)
+    steps = stripped.encode("ascii", "ignore").translate(
+        _BRACKET_TABLE, delete=_NON_BRACKET_BYTES)
+    return max(0, max(accumulate(array("b", steps)), default=0))
 
 
 def parse_json_text(text):
@@ -800,9 +1131,136 @@ def parse_tres_text(text, project_root=None):
 # File loading
 # ---------------------------------------------------------------------------
 
+def _parse_sidecar(text, hex_len, basename):
+    """Return the expected digest from sidecar text, or None if malformed.
+
+    Accepts coreutils lines (``<hex>  <name>`` / ``<hex> *<name>``) and a
+    bare hex digest.  With several lines, the line naming this file wins;
+    a single line is used even if it names something else.
+    """
+    entries = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) > 2:
+            return None
+        digest = parts[0].lower()
+        if len(digest) != hex_len or any(
+                c not in "0123456789abcdef" for c in digest):
+            return None
+        name = parts[1].lstrip("*") if len(parts) == 2 else None
+        entries.append((digest, name))
+    if not entries:
+        return None
+    for digest, name in entries:
+        if name is not None and (
+                name == basename
+                or name.endswith("/" + basename)
+                or name.endswith("\\" + basename)):
+            return digest
+    if len(entries) == 1:
+        return entries[0][0]
+    return None
+
+
+def verify_checksum_sidecars(path, findings):
+    """Verify ``<path>.sha256`` / ``<path>.md5`` sidecars if present.
+
+    Absence is not a finding.  Only the full file name plus the checksum
+    extension is recognised, so ``save.json.bak`` is checked against
+    ``save.json.bak.sha256`` only, never ``save.json.sha256``.  Digest
+    values are never included in findings or the returned report.
+    """
+    present = []
+    for algo, hex_len in CHECKSUM_ALGOS:
+        sidecar = path + "." + algo
+        if os.path.lexists(sidecar):
+            present.append((algo, hex_len, sidecar))
+    if not present:
+        return {"status": "absent", "sidecars": []}
+    # Hash the original bytes (BOM included), streaming so oversized
+    # files that are refused for parsing are still verified.
+    hashers = {algo: hashlib.new(algo) for algo, _, _ in present}
+    try:
+        with open(path, "rb") as handle:
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    break
+                for hasher in hashers.values():
+                    hasher.update(chunk)
+    except OSError:
+        hashers = {}
+    basename = os.path.basename(path)
+    sidecars = []
+    for algo, hex_len, sidecar in present:
+        entry = {"file": os.path.basename(sidecar), "algorithm": algo}
+        try:
+            size = os.path.getsize(sidecar)
+            if not os.path.isfile(sidecar) or size > SIDECAR_MAX_BYTES:
+                raise OSError("oversized or not a regular file")
+            with open(sidecar, "rb") as handle:
+                raw = handle.read(SIDECAR_MAX_BYTES + 1)
+            if len(raw) > SIDECAR_MAX_BYTES:
+                raise OSError("oversized")
+        except OSError:
+            entry["status"] = "unreadable"
+            findings.append(finding(
+                "GSD037", "warning",
+                "checksum sidecar %s cannot be read or exceeds %d KiB; "
+                "checksum not verified"
+                % (entry["file"], SIDECAR_MAX_BYTES // 1024)))
+            sidecars.append(entry)
+            continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = None
+        expected = (_parse_sidecar(text, hex_len, basename)
+                    if text is not None else None)
+        if expected is None or algo not in hashers:
+            entry["status"] = "malformed"
+            findings.append(finding(
+                "GSD036", "warning",
+                "checksum sidecar %s is malformed; checksum not verified"
+                % entry["file"]))
+        elif expected == hashers[algo].hexdigest():
+            entry["status"] = "match"
+        else:
+            entry["status"] = "mismatch"
+            findings.append(finding(
+                "GSD035", "error",
+                "checksum mismatch with sidecar %s; the save may be "
+                "corrupted or the sidecar may be stale" % entry["file"]))
+        sidecars.append(entry)
+    statuses = [entry["status"] for entry in sidecars]
+    if "mismatch" in statuses:
+        status = "mismatch"
+    elif "malformed" in statuses:
+        status = "malformed"
+    elif "unreadable" in statuses:
+        status = "unreadable"
+    else:
+        status = "match"
+    return {"status": status, "sidecars": sidecars}
+
+
 def load_save(path, input_format="auto", max_mb=DEFAULT_MAX_MB,
-              project_root=None):
+              project_root=None, checksum="auto"):
     """Read and parse one save file. Raises UsageError for I/O problems."""
+    result = _load_save_parse(path, input_format, max_mb, project_root)
+    if checksum == "off":
+        result["checksum"] = {"status": "off", "sidecars": []}
+    else:
+        result["checksum"] = verify_checksum_sidecars(
+            path, result["findings"])
+    return result
+
+
+def _load_save_parse(path, input_format="auto", max_mb=DEFAULT_MAX_MB,
+                     project_root=None):
     try:
         st = os.stat(path)
     except OSError as exc:
@@ -1419,7 +1877,7 @@ def triage_candidates(results, schema):
     newest = max(mtimes) if mtimes else 0
     oldest = min(mtimes) if mtimes else 0
     candidates = []
-    for result in results:
+    for index, result in enumerate(results):
         reasons = []
         score = 0
         errors = [f for f in result["findings"] if f["severity"] == "error"]
@@ -1481,6 +1939,14 @@ def triage_candidates(results, schema):
         else:
             score += 10
             reasons.append("not a temporary file name (+10)")
+        checksum_status = result.get("checksum", {}).get(
+            "status", "absent")
+        if checksum_status == "match":
+            reasons.append("checksum sidecar matches (+0)")
+        elif checksum_status == "mismatch":
+            reasons.append("checksum mismatch with sidecar (+0)")
+        elif checksum_status in ("malformed", "unreadable"):
+            reasons.append("checksum sidecar could not be verified (+0)")
         if result["parse_ok"] and not errors and score >= 70:
             verdict = "viable"
         elif result["parse_ok"] and score >= 40:
@@ -1491,9 +1957,15 @@ def triage_candidates(results, schema):
             "path": result["path"], "format": result["format"],
             "score": score, "verdict": verdict, "reasons": reasons,
             "size": size, "mtime": result["mtime"],
+            "checksum": result.get("checksum",
+                                   {"status": "absent", "sidecars": []}),
             "findings": result["findings"],
+            "_index": index,
         })
-    candidates.sort(key=lambda c: (-c["score"], -c["mtime"], c["path"]))
+    candidates.sort(key=lambda c: (
+        -c["score"],
+        CHECKSUM_RANK.get(c["checksum"]["status"], 1),
+        -c["mtime"], c["path"]))
     for idx, cand in enumerate(candidates, 1):
         cand["rank"] = idx
     return candidates
@@ -1504,11 +1976,19 @@ def triage_candidates(results, schema):
 # ---------------------------------------------------------------------------
 
 def summarize(results):
-    counts = {"files": len(results), "errors": 0, "warnings": 0, "infos": 0}
+    counts = {"files": len(results), "errors": 0, "warnings": 0,
+              "infos": 0, "suppressed": 0}
     for result in results:
         for item in result["findings"]:
             counts[item["severity"] + "s"] += 1
+        counts["suppressed"] += len(result.get("suppressed", []))
     return counts
+
+
+def _public_findings(findings):
+    """Findings without internal bookkeeping keys (e.g. _order)."""
+    return [{k: v for k, v in item.items() if not k.startswith("_")}
+            for item in findings]
 
 
 def file_report(result):
@@ -1517,8 +1997,195 @@ def file_report(result):
         "format": result["format"],
         "ok": not any(f["severity"] == "error"
                       for f in result["findings"]),
-        "findings": result["findings"],
+        "checksum": result.get("checksum",
+                               {"status": "absent", "sidecars": []}),
+        "findings": _public_findings(result["findings"]),
+        "suppressed": _public_findings(result.get("suppressed", [])),
     }
+
+
+# ---------------------------------------------------------------------------
+# Baseline suppression (check only)
+#
+# A baseline records known findings so CI can fail only on new ones.  The
+# suppression key is (normalized path, code, key) as a multiset: line and
+# message are excluded because save contents change often.  An entry does
+# not suppress a finding whose severity rose above the recorded one.
+# Baseline files hold only path/code/key/severity — never save values,
+# messages, or digests.  Intended for CI fixtures and legacy saves; using
+# one on a real player's save can hide corruption (see README).
+# ---------------------------------------------------------------------------
+
+def _baseline_path(path):
+    """Normalize a path for baseline storage/comparison.
+
+    Paths under the working directory become relative POSIX paths (so an
+    absolute invocation still matches a repository-relative baseline and
+    no user name leaks into the baseline file); other paths keep their
+    given form with POSIX separators.
+    """
+    text = str(path)
+    if os.path.isabs(text):
+        try:
+            rel = os.path.relpath(text)
+        except ValueError:
+            rel = None
+        if rel and rel != ".." and not rel.startswith(".." + os.sep):
+            return os.path.normpath(rel).replace(os.sep, "/")
+        return text.replace("\\", "/")
+    return os.path.normpath(text).replace(os.sep, "/")
+
+
+def load_baseline(path):
+    """Load and strictly validate a baseline file; UsageError if bad."""
+    data = load_json_file(path, "baseline")
+    if not isinstance(data, dict):
+        raise UsageError("baseline must be a JSON object: %s" % path)
+    if set(data) - {"tool", "version", "findings"}:
+        raise UsageError("baseline has unknown fields: %s" % path)
+    if data.get("tool") != TOOL:
+        raise UsageError("baseline tool is not %s: %s" % (TOOL, path))
+    if not isinstance(data.get("version"), str) or not data["version"]:
+        raise UsageError("baseline version must be a string: %s" % path)
+    entries = data.get("findings")
+    if not isinstance(entries, list):
+        raise UsageError("baseline findings must be a list: %s" % path)
+    cleaned = []
+    for entry in entries:
+        if not isinstance(entry, dict) \
+                or set(entry) != {"path", "code", "key", "severity"}:
+            raise UsageError(
+                "baseline findings need path/code/key/severity: %s" % path)
+        if not all(isinstance(entry[field], str)
+                   for field in ("path", "code", "key", "severity")) \
+                or not entry["path"] or not entry["code"] \
+                or entry["severity"] not in SEVERITY_RANK:
+            raise UsageError("invalid baseline finding entry: %s" % path)
+        cleaned.append({
+            "path": _baseline_path(entry["path"]),
+            "code": entry["code"],
+            "key": entry["key"],
+            "severity": entry["severity"],
+        })
+    return cleaned
+
+
+def apply_baseline(results, entries):
+    """Split findings into active/suppressed; return stale entry count.
+
+    Each entry suppresses at most one finding (multiset).  A finding
+    whose severity rose above every matching entry stays active, but the
+    entry still counts as matched (not stale).  GSD038 is never
+    suppressed.  Original finding order is kept in ``_order`` so SARIF
+    fingerprints do not depend on baseline use.
+    """
+    pool = {}
+    for idx, entry in enumerate(entries):
+        pool.setdefault((entry["path"], entry["code"], entry["key"]),
+                        []).append(idx)
+    used = [False] * len(entries)
+    pending = []  # (result, finding) not suppressed in the first pass
+    for result in results:
+        result["suppressed"] = []
+        active = []
+        norm = _baseline_path(result["path"])
+        for order, item in enumerate(result["findings"]):
+            item["_order"] = order
+            chosen = None
+            if item["code"] != "GSD038":
+                candidates = [i for i in pool.get(
+                    (norm, item["code"], item.get("key", "")), [])
+                    if not used[i]
+                    and SEVERITY_RANK[entries[i]["severity"]]
+                    >= SEVERITY_RANK[item["severity"]]]
+                if candidates:
+                    # Lowest sufficient severity, so a higher entry stays
+                    # available for a later, more severe duplicate.
+                    chosen = min(candidates, key=lambda i: (
+                        SEVERITY_RANK[entries[i]["severity"]], i))
+            if chosen is None:
+                active.append(item)
+                pending.append((norm, item))
+            else:
+                used[chosen] = True
+                result["suppressed"].append(item)
+        result["findings"] = active
+    # Second pass: a severity-escalated match is not a stale entry.
+    for norm, item in pending:
+        if item["code"] == "GSD038":
+            continue
+        for idx in pool.get((norm, item["code"], item.get("key", "")), []):
+            if not used[idx]:
+                used[idx] = True
+                break
+    return used.count(False)
+
+
+def _same_file(path_a, path_b):
+    if os.path.abspath(path_a) == os.path.abspath(path_b):
+        return True
+    try:
+        return os.path.exists(path_a) and os.path.exists(path_b) \
+            and os.path.samefile(path_a, path_b)
+    except OSError:
+        return False
+
+
+def write_baseline(path, results, protected_paths):
+    """Atomically write active+suppressed findings as a baseline.
+
+    Refuses to overwrite an input save/schema file (including hard
+    links), preserving the never-modify-originals rule.  GSD038 is
+    never recorded.  Returns the number of recorded findings.
+    """
+    for protected in protected_paths:
+        if protected and _same_file(path, protected):
+            raise UsageError(
+                "baseline output is an input file; originals are never "
+                "modified, choose a different baseline path: %s" % path)
+    parent = os.path.dirname(os.path.abspath(path))
+    if not os.path.isdir(parent):
+        raise UsageError("baseline directory does not exist: %s" % parent)
+    entries = []
+    for result in results:
+        norm = _baseline_path(result["path"])
+        for item in result["findings"] + result.get("suppressed", []):
+            if item["code"] == "GSD038":
+                continue
+            entries.append({
+                "path": norm,
+                "code": item["code"],
+                "key": item.get("key", ""),
+                "severity": item["severity"],
+            })
+    entries.sort(key=lambda e: (e["path"], e["code"], e["key"],
+                                SEVERITY_RANK[e["severity"]]))
+    payload = {"tool": TOOL, "version": __version__, "findings": entries}
+    # ensure_ascii keeps surrogate paths round-trippable.
+    text = json.dumps(payload, ensure_ascii=True, indent=2) + "\n"
+    existed = os.path.exists(path)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+                "w", encoding="utf-8", newline="\n", dir=parent,
+                prefix=".godot-save-doctor-baseline-", delete=False) as fh:
+            tmp_path = fh.name
+            fh.write(text)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    except OSError as exc:
+        raise UsageError("cannot write baseline %s: %s"
+                         % (path, exc.strerror or exc))
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    print("note: %s %s (%d finding(s))" % (
+        "overwrote" if existed else "wrote", path, len(entries)),
+        file=sys.stderr)
+    return len(entries)
 
 
 def print_findings(findings, indent="  "):
@@ -1530,6 +2197,428 @@ def print_findings(findings, indent="  "):
             where += " key %s" % item["key"]
         print("%s%s %s%s: %s" % (indent, item["severity"].upper(),
                                   item["code"], where, item["message"]))
+
+
+def _github_escape(text, property_value=False):
+    text = (str(text).replace("%", "%25")
+            .replace("\r", "%0D").replace("\n", "%0A"))
+    if property_value:
+        text = text.replace(":", "%3A").replace(",", "%2C")
+    return text
+
+
+def print_github_annotations(results, summary, baseline=False,
+                             discovered=None):
+    """GitHub Actions workflow-command annotations, one per finding."""
+    level = {"error": "error", "warning": "warning", "info": "notice"}
+    for result in results:
+        for item in result["findings"]:
+            props = ["file=%s" % _github_escape(result["path"], True)]
+            if "line" in item:
+                props.append("line=%d" % item["line"])
+            props.append("title=%s" % _github_escape(item["code"], True))
+            message = item["message"]
+            if "key" in item:
+                message += " (key %s)" % item["key"]
+            print("::%s %s::%s" % (level[item["severity"]],
+                                   ",".join(props),
+                                   _github_escape(message)))
+    # Suppressed findings get no annotation (only new problems surface),
+    # but their count is always shown when a baseline is in use.
+    extra = ""
+    if baseline or summary.get("suppressed"):
+        extra = ", %d suppressed (baseline)" % summary.get("suppressed", 0)
+    if discovered is not None:
+        extra += ", %d discovered in directories" % discovered
+    print("summary: %d file(s), %d error(s), %d warning(s), "
+          "%d info(s)%s" % (summary["files"], summary["errors"],
+                            summary["warnings"], summary["infos"], extra))
+
+
+def _clean_text(text):
+    """Replace lone surrogates so JSON output stays valid."""
+    return "".join("\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch
+                   for ch in str(text))
+
+
+def _sarif_uri(path):
+    """Relative (when under cwd) percent-encoded URI for a save path.
+
+    Absolute paths outside the working directory are kept as-is (still
+    percent-encoded); no SRCROOT base is emitted, so a report does not
+    leak a single absolute root for arbitrary save folders.
+    """
+    text = str(path).replace("\\", "/")
+    if os.path.isabs(path):
+        try:
+            rel = os.path.relpath(path)
+        except ValueError:
+            rel = None
+        if rel and not rel.startswith(".." + os.sep) and rel != "..":
+            text = rel.replace(os.sep, "/")
+    return quote(_clean_text(text), safe="/:._-~")
+
+
+def render_sarif(results, summary):
+    """SARIF 2.1.0 report for check findings. Save values never appear."""
+    level = {"error": "error", "warning": "warning", "info": "note"}
+
+    def combined(result):
+        # Active+suppressed in original order, so fingerprints and rule
+        # order do not depend on whether a baseline was applied.
+        tagged = [(item, False) for item in result["findings"]]
+        tagged += [(item, True)
+                   for item in result.get("suppressed", [])]
+        tagged.sort(key=lambda pair: pair[0].get("_order", 0))
+        return tagged
+
+    rule_order = []
+    rule_level = {}
+    for result in results:
+        for item, _suppressed in combined(result):
+            code = item["code"]
+            if code not in rule_level:
+                rule_order.append(code)
+                rule_level[code] = item["severity"]
+            elif SEVERITY_RANK[item["severity"]] > SEVERITY_RANK[rule_level[code]]:
+                rule_level[code] = item["severity"]
+    rules = []
+    for code in rule_order:
+        rules.append({
+            "id": code,
+            "name": code,
+            "shortDescription": {
+                "text": RULE_DESCRIPTIONS.get(code, code)},
+            "defaultConfiguration": {"level": level[rule_level[code]]},
+        })
+    rule_index = {code: i for i, code in enumerate(rule_order)}
+    sarif_results = []
+    seen = {}
+    for result in results:
+        uri = _sarif_uri(result["path"])
+        for item, suppressed in combined(result):
+            key = item.get("key", "")
+            ident = (item["code"], uri, key)
+            seq = seen.get(ident, 0)
+            seen[ident] = seq + 1
+            fingerprint = hashlib.sha256(
+                ("%s\0%s\0%s\0%d" % (item["code"], uri, key, seq))
+                .encode("utf-8", "surrogatepass")).hexdigest()
+            message = item["message"]
+            if key:
+                message += " (key %s)" % key
+            line = item.get("line", 1)
+            if not isinstance(line, int) or line < 1:
+                line = 1
+            entry = {
+                "ruleId": item["code"],
+                "ruleIndex": rule_index[item["code"]],
+                "level": level[item["severity"]],
+                "message": {"text": _clean_text(message)},
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": uri},
+                        "region": {"startLine": line},
+                    },
+                }],
+                "partialFingerprints": {
+                    "godotSaveDoctor/v1": fingerprint},
+                "properties": {
+                    "key": _clean_text(key),
+                    "format": result["format"],
+                },
+            }
+            if suppressed:
+                entry["suppressions"] = [{
+                    "kind": "external",
+                    "status": "accepted",
+                    "justification": "Suppressed by the %s baseline."
+                                     % TOOL,
+                }]
+            sarif_results.append(entry)
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {"driver": {
+                "name": TOOL,
+                "version": __version__,
+                "informationUri":
+                    "https://github.com/sik8h/godot-save-doctor",
+                "rules": rules,
+            }},
+            "results": sarif_results,
+            "properties": {"summary": summary},
+        }],
+    }
+
+
+_HTML_CSS = """
+:root{color-scheme:light dark;--bg:#f6f7f9;--surface:#ffffff;
+--surface-muted:#eceef2;--text:#1c1f24;--muted:#5b6270;--border:#c9ced8;
+--error:#b3261e;--error-bg:#fbe9e7;--warning:#8a5a00;--warning-bg:#fff3d6;
+--info:#175a9e;--info-bg:#e3eefb;--ok:#1e6b34;--ok-bg:#e2f2e5;
+--accent:#175a9e}
+@media (prefers-color-scheme:dark){:root{--bg:#14161a;--surface:#1e2127;
+--surface-muted:#262a32;--text:#e8eaee;--muted:#a7adb9;--border:#3a404c;
+--error:#ff9d94;--error-bg:#3d1d1a;--warning:#ffd479;--warning-bg:#3a2f14;
+--info:#93c2f5;--info-bg:#1a2c42;--ok:#8fd6a2;--ok-bg:#17301f;
+--accent:#93c2f5}}
+*{box-sizing:border-box}
+body{margin:0;padding:1.5rem 1rem 3rem;background:var(--bg);color:var(--text);
+font-family:system-ui,-apple-system,"Segoe UI",sans-serif;line-height:1.5}
+main{max-width:72rem;margin:0 auto}
+h1{font-size:1.5rem;margin:0 0 .25rem;overflow-wrap:anywhere}
+h2{font-size:1.1rem;margin:0 0 .5rem;overflow-wrap:anywhere}
+.sub{color:var(--muted);margin:0 0 1.25rem}
+.cards{display:grid;gap:.75rem;margin:0 0 1.25rem;
+grid-template-columns:repeat(auto-fit,minmax(min(10rem,100%),1fr))}
+.card{background:var(--surface);border:1px solid var(--border);
+border-radius:.5rem;padding:.75rem 1rem}
+.card .num{display:block;font-size:1.6rem;font-weight:700}
+.card .lbl{color:var(--muted)}
+section.file,section.candidate{background:var(--surface);
+border:1px solid var(--border);border-radius:.5rem;padding:1rem;
+margin:0 0 1rem}
+.meta{color:var(--muted);margin:0 0 .75rem;overflow-wrap:anywhere}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+overflow-wrap:anywhere}
+.badge{display:inline-block;border:1px solid currentColor;border-radius:1rem;
+padding:0 .55rem;font-size:.85em;font-weight:600;white-space:nowrap}
+.badge.error{color:var(--error);background:var(--error-bg)}
+.badge.warning{color:var(--warning);background:var(--warning-bg)}
+.badge.info{color:var(--info);background:var(--info-bg)}
+.badge.ok,.badge.viable{color:var(--ok);background:var(--ok-bg)}
+.badge.questionable{color:var(--warning);background:var(--warning-bg)}
+.badge.unusable{color:var(--error);background:var(--error-bg)}
+.banner{border:1px solid var(--border);border-radius:.5rem;
+background:var(--surface-muted);padding:1rem;margin:0 0 1.25rem;
+overflow-wrap:anywhere}
+.banner p{margin:.25rem 0}
+table{border-collapse:collapse;width:100%}
+caption{text-align:left;color:var(--muted);padding:0 0 .4rem}
+th,td{border:1px solid var(--border);padding:.4rem .6rem;text-align:left;
+vertical-align:top;overflow-wrap:anywhere}
+thead th{background:var(--surface-muted)}
+.none{color:var(--muted);margin:0}
+.bar{height:.6rem;background:var(--surface-muted);border-radius:1rem;
+overflow:hidden;margin:.4rem 0 .75rem}
+.bar span{display:block;height:100%;background:var(--accent)}
+ul.reasons{margin:.25rem 0 .75rem;padding-left:1.25rem}
+details.suppressed{margin-top:.75rem}
+details.suppressed summary{cursor:pointer;color:var(--muted)}
+@media (max-width:40rem){
+table,thead,tbody,tr,th,td{display:block}
+thead{position:absolute;left:-9999px;top:-9999px}
+tr{border:1px solid var(--border);margin:0 0 .6rem}
+td{border:none;border-bottom:1px solid var(--border)}
+td:last-child{border-bottom:none}
+td::before{content:attr(data-label);display:block;color:var(--muted);
+font-size:.85em;font-weight:600}
+}
+@media print{
+:root{--bg:#ffffff;--surface:#ffffff;--surface-muted:#ffffff;
+--text:#000000;--muted:#333333;--border:#888888;--error:#000000;
+--error-bg:#ffffff;--warning:#000000;--warning-bg:#ffffff;
+--info:#000000;--info-bg:#ffffff;--ok:#000000;--ok-bg:#ffffff;
+--accent:#000000}
+body{padding:0}
+section.file,section.candidate,.card,.banner{break-inside:avoid}
+thead{display:table-header-group}
+table{display:table}tbody{display:table-row-group}tr{display:table-row}
+th,td{display:table-cell}
+td::before{content:none}
+.bar{border:1px solid var(--border)}
+details.suppressed:not([open])>*:not(summary){display:block}
+}
+""".strip()
+
+_BADGE_CLASSES = frozenset((
+    "error", "warning", "info", "ok", "viable", "questionable",
+    "unusable"))
+
+
+def _esc(text):
+    """Escape a dynamic string for HTML text/attribute contexts."""
+    return html.escape(_clean_text(text), quote=True)
+
+
+def _badge(text, cls):
+    if cls not in _BADGE_CLASSES:
+        cls = "info"
+    return '<span class="badge %s">%s</span>' % (cls, _esc(text))
+
+
+def _checksum_text(checksum):
+    """Human checksum status; digest values are never included."""
+    status = checksum.get("status", "absent")
+    sidecars = checksum.get("sidecars", [])
+    if status == "absent":
+        return "checksum: no sidecar"
+    if status == "off":
+        return "checksum: not checked (--checksum off)"
+    detail = ", ".join(
+        "%s (%s, %s)" % (entry.get("file", ""), entry.get("algorithm", ""),
+                          entry.get("status", ""))
+        for entry in sidecars)
+    return "checksum: %s%s" % (status, (" — " + detail) if detail else "")
+
+
+def _html_findings_table(findings, caption):
+    if not findings:
+        return '<p class="none">No findings.</p>'
+    rows = []
+    for item in findings:
+        severity = item["severity"]
+        rows.append(
+            "<tr>"
+            '<td data-label="Severity">%s</td>'
+            '<td data-label="Code"><code>%s</code></td>'
+            '<td data-label="Line">%s</td>'
+            '<td data-label="Key"><code>%s</code></td>'
+            '<td data-label="Message">%s</td>'
+            "</tr>" % (
+                _badge(severity, severity),
+                _esc(item["code"]),
+                _esc(item["line"]) if "line" in item else "—",
+                _esc(item["key"]) if "key" in item else "—",
+                _esc(item["message"])))
+    return (
+        "<table><caption>%s</caption><thead><tr>"
+        '<th scope="col">Severity</th><th scope="col">Code</th>'
+        '<th scope="col">Line</th><th scope="col">Key</th>'
+        '<th scope="col">Message</th></tr></thead>'
+        "<tbody>%s</tbody></table>" % (_esc(caption), "".join(rows)))
+
+
+def _html_cards(items):
+    cards = "".join(
+        '<div class="card"><span class="num">%s</span>'
+        '<span class="lbl">%s</span></div>' % (_esc(value), _esc(label))
+        for label, value in items)
+    return '<div class="cards">%s</div>' % cards
+
+
+def _html_shell(title, body):
+    """Single-file HTML report: no JavaScript, no external resources."""
+    return (
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, '
+        'initial-scale=1">\n'
+        '<meta http-equiv="Content-Security-Policy" '
+        'content="default-src \'none\'; style-src \'unsafe-inline\'">\n'
+        "<title>%s</title>\n<style>\n%s\n</style>\n</head>\n<body>\n"
+        "<main>\n%s\n</main>\n</body>\n</html>" % (
+            _esc(title), _HTML_CSS, body))
+
+
+def _html_suppressed(result):
+    """Collapsed suppressed-findings section (expanded when printing)."""
+    suppressed = result.get("suppressed", [])
+    if not suppressed:
+        return ""
+    return (
+        '<details class="suppressed"><summary>%d suppressed '
+        "(baseline)</summary>%s</details>" % (
+            len(suppressed),
+            _html_findings_table(
+                suppressed,
+                "Suppressed findings for %s" % result["path"])))
+
+
+def render_check_html(results, summary, baseline=False):
+    """HTML check report. Deterministic; save values never appear."""
+    parts = [
+        "<h1>%s check report</h1>" % _esc(TOOL),
+        '<p class="sub">%s %s · save values are never included in '
+        "this report.</p>" % (_esc(TOOL), _esc(__version__)),
+        _html_cards((
+            ("files", summary["files"]),
+            ("errors", summary["errors"]),
+            ("warnings", summary["warnings"]),
+            ("infos", summary["infos"]),
+        ) + ((("suppressed (baseline)",
+               summary.get("suppressed", 0)),)
+             if baseline or summary.get("suppressed") else ())
+        + ((("discovered in directories",
+              summary["discovered_files"]),)
+           if "discovered_files" in summary else ())),
+    ]
+    for result in results:
+        report = file_report(result)
+        status = "OK" if report["ok"] else "PROBLEMS"
+        parts.append(
+            '<section class="file"><h2><code>%s</code> %s</h2>'
+            '<p class="meta">format: %s · %s</p>%s</section>' % (
+                _esc(result["path"]),
+                _badge(status, "ok" if report["ok"] else "error"),
+                _esc(result["format"]),
+                _esc(_checksum_text(report["checksum"])),
+                _html_findings_table(
+                    result["findings"],
+                    "Findings for %s" % result["path"])
+                + _html_suppressed(result)))
+    return _html_shell("%s check report" % TOOL, "\n".join(parts))
+
+
+def render_triage_html(candidates, recommended, summary, shown=None):
+    """HTML triage report. Ranking only; nothing is modified/restored.
+
+    ``candidates`` is the full ranked list (verdict counts and the
+    recommendation come from it); ``shown`` limits which candidate
+    cards are rendered when --top truncates the display.
+    """
+    if shown is None:
+        shown = candidates
+    counts = {"viable": 0, "questionable": 0, "unusable": 0}
+    for cand in candidates:
+        if cand["verdict"] in counts:
+            counts[cand["verdict"]] += 1
+    if recommended:
+        banner = ("<p>Recommended candidate: <code>%s</code></p>"
+                  % _esc(recommended))
+    else:
+        banner = "<p>No usable recovery candidate found.</p>"
+    banner += ("<p>triage does not modify or restore files; review "
+               "before replacing anything.</p>")
+    parts = [
+        "<h1>%s triage report</h1>" % _esc(TOOL),
+        '<p class="sub">%s %s · save values are never included in '
+        "this report.</p>" % (_esc(TOOL), _esc(__version__)),
+        _html_cards((
+            ("candidates", summary.get("candidates_total",
+                                       len(candidates))),
+            ("viable", counts["viable"]),
+            ("questionable", counts["questionable"]),
+            ("unusable", counts["unusable"]),
+        ) + ((("shown", summary["candidates_shown"]),
+              ("omitted", summary["candidates_omitted"]))
+             if summary.get("candidates_omitted") else ())),
+        '<div class="banner">%s</div>' % banner,
+    ]
+    for cand in shown:
+        score = max(0, min(100, int(cand["score"])))
+        mtime = datetime.datetime.fromtimestamp(
+            cand["mtime"], datetime.timezone.utc).isoformat()
+        reasons = "".join("<li>%s</li>" % _esc(reason)
+                          for reason in cand["reasons"])
+        parts.append(
+            '<section class="candidate"><h2>#%d <code>%s</code> %s</h2>'
+            '<p class="meta">score: %d / 100 · format: %s · '
+            "size: %d bytes · modified: %s · %s</p>"
+            '<div class="bar" aria-hidden="true">'
+            '<span style="width:%d%%"></span></div>'
+            '<ul class="reasons">%s</ul>%s</section>' % (
+                cand["rank"], _esc(cand["path"]),
+                _badge(cand["verdict"], cand["verdict"]),
+                cand["score"], _esc(cand["format"]), cand["size"],
+                _esc(mtime), _esc(_checksum_text(cand["checksum"])),
+                score, reasons,
+                _html_findings_table(
+                    cand["findings"],
+                    "Findings for %s" % cand["path"])))
+    return _html_shell("%s triage report" % TOOL, "\n".join(parts))
 
 
 def fail_reached(results, fail_on):
@@ -1570,6 +2659,165 @@ RULES_TEMPLATE = {
 }
 
 
+# Only keys valid for every command, so the template works as-is with
+# check, migrate and triage.  Command-specific keys (schema, fail_on,
+# baseline, rules) are documented in the README.
+CONFIG_TEMPLATE = {
+    "input_format": "auto",
+    "format": "text",
+    "checksum": "auto",
+    "max_file_mb": 16,
+    "project_root": ".",
+}
+
+# Config key -> (args attribute, kind, choices).  Kinds: "path" (string,
+# resolved relative to the config file), "enum", "number", "list"
+# (list of non-empty strings), "bool", "pos_int", "nonneg_int".
+_CONFIG_COMMON = {
+    "input_format": ("input_format", "enum",
+                     ("auto", "json", "config", "tres")),
+    "checksum": ("checksum", "enum", ("auto", "off")),
+    "max_file_mb": ("max_file_mb", "number", None),
+    "project_root": ("project_root", "path", None),
+}
+# Directory-scan keys (check/triage only; migrate takes one file).
+_CONFIG_SCAN = {
+    "exclude": ("exclude", "list", None),
+    "include_hidden": ("include_hidden", "bool", None),
+    "max_files": ("max_files", "pos_int", None),
+    "max_total_mb": ("max_total_mb", "number", None),
+}
+CONFIG_SPECS = {
+    "check": dict(_CONFIG_COMMON, **_CONFIG_SCAN,
+                  schema=("schema", "path", None),
+                  format=("format", "enum",
+                          ("text", "json", "github", "sarif", "html")),
+                  fail_on=("fail_on", "enum",
+                           ("error", "warning", "never")),
+                  baseline=("baseline", "path", None)),
+    "migrate": dict(_CONFIG_COMMON,
+                    rules=("rules", "path", None),
+                    format=("format", "enum", ("text", "json"))),
+    "triage": dict(_CONFIG_COMMON, **_CONFIG_SCAN,
+                   schema=("schema", "path", None),
+                   format=("format", "enum", ("text", "json", "html")),
+                   top=("top", "nonneg_int", None)),
+    # diff: --show-values is deliberately absent, so a config file
+    # cannot enable value printing (unknown-key usage error), the
+    # same rule that keeps write actions CLI-only.
+    "diff": dict(_CONFIG_COMMON,
+                 format=("format", "enum", ("text", "json")),
+                 input_format_old=("input_format_old", "enum",
+                                   ("auto", "json", "config", "tres")),
+                 input_format_new=("input_format_new", "enum",
+                                   ("auto", "json", "config", "tres")),
+                 ignore=("ignore", "list", None),
+                 max_changes=("max_changes", "nonneg_int", None),
+                 stat=("stat", "bool", None),
+                 exit_zero=("exit_zero", "bool", None),
+                 strict_number_types=("strict_number_types", "bool",
+                                      None)),
+}
+_CONFIG_DEFAULTS = {"input_format": "auto", "format": "text",
+                    "fail_on": "error", "max_file_mb": DEFAULT_MAX_MB,
+                    "checksum": "auto"}
+
+
+def apply_config(args):
+    """Merge --config values under CLI options (CLI wins).
+
+    Configurable argparse options default to None so an explicit CLI
+    value is distinguishable from an absent one.  Unknown keys, keys
+    that do not belong to the command, and wrong types are usage
+    errors.  Relative paths resolve against the config file folder.
+    Write actions (--output/--force/--write-baseline) are CLI-only and
+    cannot be set from a config file.
+    """
+    specs = CONFIG_SPECS.get(getattr(args, "command", None))
+    if specs is None:
+        return
+    config = {}
+    if getattr(args, "config", None):
+        config = load_json_file(args.config, "config")
+        if not isinstance(config, dict):
+            raise UsageError("config must be a JSON object: %s"
+                             % args.config)
+        base = os.path.dirname(os.path.abspath(args.config))
+        for key, value in config.items():
+            if key not in specs:
+                raise UsageError(
+                    "config key %r is not valid for %s (valid keys: %s)"
+                    % (key, args.command, ", ".join(sorted(specs))))
+            attr, kind, choices = specs[key]
+            if kind == "path":
+                if not isinstance(value, str) or not value:
+                    raise UsageError(
+                        "config key %r must be a non-empty string" % key)
+                if not os.path.isabs(value):
+                    value = os.path.normpath(os.path.join(base, value))
+            elif kind == "enum":
+                if value not in choices:
+                    raise UsageError(
+                        "config key %r must be one of: %s"
+                        % (key, ", ".join(choices)))
+            elif kind == "number":
+                if isinstance(value, bool) or \
+                        not isinstance(value, (int, float)) or \
+                        not math.isfinite(value) or value <= 0:
+                    raise UsageError(
+                        "config key %r must be a positive number" % key)
+                value = float(value)
+            elif kind == "list":
+                if not isinstance(value, list) or not all(
+                        isinstance(item, str) and item
+                        for item in value):
+                    raise UsageError(
+                        "config key %r must be a list of non-empty "
+                        "strings" % key)
+                value = list(value)
+            elif kind == "bool":
+                if not isinstance(value, bool):
+                    raise UsageError(
+                        "config key %r must be true or false" % key)
+            elif kind in ("pos_int", "nonneg_int"):
+                minimum = 1 if kind == "pos_int" else 0
+                if isinstance(value, bool) or \
+                        not isinstance(value, int) or value < minimum:
+                    raise UsageError(
+                        "config key %r must be an integer >= %d"
+                        % (key, minimum))
+            config[key] = value
+    for key, (attr, _kind, _choices) in specs.items():
+        if getattr(args, attr, None) is None and key in config:
+            setattr(args, attr, config[key])
+    for attr, default in _CONFIG_DEFAULTS.items():
+        if hasattr(args, attr) and getattr(args, attr) is None:
+            setattr(args, attr, default)
+    # Directory-scan defaults (check/triage only).  CLI --exclude
+    # replaces the config list rather than appending to it, because
+    # apply_config only fills attributes the CLI left as None.
+    if args.command in DEFAULT_MAX_FILES:
+        if getattr(args, "exclude", None) is None:
+            args.exclude = []
+        if getattr(args, "include_hidden", None) is None:
+            args.include_hidden = False
+        if getattr(args, "max_files", None) is None:
+            args.max_files = DEFAULT_MAX_FILES[args.command]
+        if getattr(args, "max_total_mb", None) is None:
+            args.max_total_mb = DEFAULT_MAX_TOTAL_MB
+    if args.command == "diff":
+        if getattr(args, "ignore", None) is None:
+            args.ignore = []
+        if getattr(args, "max_changes", None) is None:
+            args.max_changes = 1000
+        for attr in ("stat", "exit_zero", "strict_number_types"):
+            if getattr(args, attr, None) is None:
+                setattr(args, attr, False)
+    if args.command == "migrate" and not args.rules:
+        raise UsageError("--rules is required (or set 'rules' in "
+                         "--config)")
+
+
 # ---------------------------------------------------------------------------
 # Commands
 # ---------------------------------------------------------------------------
@@ -1581,35 +2829,107 @@ def cmd_check(args):
     if args.project_root and not os.path.isdir(args.project_root):
         raise UsageError("project root is not a directory: %s"
                          % args.project_root)
+    baseline_entries = None
+    if args.baseline:
+        baseline_entries = load_baseline(args.baseline)
+    # Expand directories (and validate every input) before parsing.
+    # Schema/config/baseline files inside a scanned directory are
+    # auto-excluded from the candidates.
+    expansion = expand_input_paths(
+        args.paths, "check", input_format=args.input_format,
+        exclude=args.exclude, include_hidden=args.include_hidden,
+        max_files=args.max_files, max_total_mb=args.max_total_mb,
+        protected_paths=[args.schema, args.config, args.baseline,
+                         args.write_baseline])
+    input_paths = expansion["paths"]
+    if args.write_baseline:
+        # Validate the target before checking, so a same-file mistake is
+        # a usage error and nothing is written.  Writing over the
+        # --baseline file itself is allowed (regeneration).
+        for protected in list(input_paths) + [args.schema, args.config]:
+            if protected and _same_file(args.write_baseline, protected):
+                raise UsageError(
+                    "baseline output is an input file; originals are "
+                    "never modified, choose a different baseline path: %s"
+                    % args.write_baseline)
+        parent = os.path.dirname(os.path.abspath(args.write_baseline))
+        if not os.path.isdir(parent):
+            raise UsageError(
+                "baseline directory does not exist: %s" % parent)
     results = []
-    for path in args.paths:
+    for path in input_paths:
         result = load_save(path, args.input_format, args.max_file_mb,
-                           args.project_root)
+                           args.project_root, checksum=args.checksum)
         if schema is not None and result["parse_ok"]:
             result["findings"].extend(
                 apply_schema(result["data"], schema, result["format"]))
+        result["suppressed"] = []
         results.append(result)
+    input_files = len(results)
+    if baseline_entries is not None:
+        stale = apply_baseline(results, baseline_entries)
+        if stale:
+            results.append({
+                "path": args.baseline,
+                "format": "baseline",
+                "parse_ok": True,
+                "checksum": {"status": "absent", "sidecars": []},
+                "findings": [finding(
+                    "GSD038", "info",
+                    "baseline has %d stale entr%s that matched no "
+                    "finding; regenerate it with --write-baseline"
+                    % (stale, "y" if stale == 1 else "ies"))],
+                "suppressed": [],
+            })
+    if args.write_baseline:
+        write_baseline(args.write_baseline, results,
+                       list(input_paths) + [args.schema, args.config])
     summary = summarize(results)
+    summary["files"] = input_files
+    summary.update(_scan_summary_fields(expansion))
     if args.format == "json":
         print(json.dumps({
             "tool": TOOL, "version": __version__, "command": "check",
             "files": [file_report(r) for r in results],
             "summary": summary,
         }, ensure_ascii=False, indent=2))
+    elif args.format == "github":
+        print_github_annotations(
+            results, summary, baseline=bool(args.baseline),
+            discovered=(expansion["discovered_files"]
+                        if expansion["has_directory"] else None))
+    elif args.format == "sarif":
+        print(json.dumps(render_sarif(results, summary),
+                         ensure_ascii=False, indent=2))
+    elif args.format == "html":
+        print(render_check_html(results, summary,
+                                baseline=bool(args.baseline)))
     else:
         for result in results:
             status = "OK" if file_report(result)["ok"] else "PROBLEMS"
             print("%s [%s] %s" % (result["path"], result["format"], status))
             print_findings(result["findings"])
+        extra = ""
+        if args.baseline or summary.get("suppressed"):
+            extra = (", %d suppressed (baseline)"
+                     % summary.get("suppressed", 0))
+        if expansion["has_directory"]:
+            extra += (", %d discovered in directories"
+                      % expansion["discovered_files"])
         print("summary: %d file(s), %d error(s), %d warning(s), "
-              "%d info(s)" % (summary["files"], summary["errors"],
-                              summary["warnings"], summary["infos"]))
+              "%d info(s)%s" % (summary["files"], summary["errors"],
+                                summary["warnings"], summary["infos"],
+                                extra))
     return 1 if fail_reached(results, args.fail_on) else 0
 
 
 def cmd_migrate(args):
     rules = validate_rules_shape(load_json_file(args.rules, "rules"))
-    result = load_save(args.file, args.input_format, DEFAULT_MAX_MB)
+    if args.project_root and not os.path.isdir(args.project_root):
+        raise UsageError("project root is not a directory: %s"
+                         % args.project_root)
+    result = load_save(args.file, args.input_format, args.max_file_mb,
+                       args.project_root, checksum=args.checksum)
     findings = list(result["findings"])
     changes = []
     output_written = None
@@ -1626,6 +2946,11 @@ def cmd_migrate(args):
             raise UsageError(
                 "output path is the original file; the original is "
                 "never modified, choose a different output path")
+        for protected in (args.rules, args.config):
+            if protected and _same_file(args.output, protected):
+                raise UsageError(
+                    "output path is an input file; inputs are never "
+                    "modified, choose a different output path")
         if os.path.exists(args.output):
             try:
                 same = os.path.samefile(args.output, args.file)
@@ -1663,7 +2988,12 @@ def cmd_migrate(args):
             raise UsageError(
                 "output path is the original file; the original is "
                 "never modified, choose a different output path")
-    ok = not fatal and not any(f["severity"] == "error" for f in findings)
+    # Checksum findings are shown but never block a migration, and no
+    # sidecar is created or updated for the output file.
+    ok = not fatal and not any(
+        f["severity"] == "error"
+        and f["code"] not in ("GSD035", "GSD036", "GSD037")
+        for f in findings)
     summary = summarize([{"findings": findings}])
     summary["changes"] = len([c for c in changes
                               if c["status"] == "applied"])
@@ -1674,8 +3004,10 @@ def cmd_migrate(args):
             "preview": output_written is None,
             "output": output_written,
             "changes": changes, "findings": findings,
+            "checksum": result["checksum"],
             "files": [{"path": args.file, "format": result["format"],
-                       "ok": ok, "findings": findings}],
+                       "ok": ok, "checksum": result["checksum"],
+                       "findings": findings}],
             "summary": summary,
         }, ensure_ascii=False, indent=2))
     else:
@@ -1714,35 +3046,69 @@ def cmd_triage(args):
     schema = None
     if args.schema:
         schema = validate_schema_shape(load_json_file(args.schema, "schema"))
+    if args.project_root and not os.path.isdir(args.project_root):
+        raise UsageError("project root is not a directory: %s"
+                         % args.project_root)
+    expansion = expand_input_paths(
+        args.paths, "triage", input_format=args.input_format,
+        exclude=args.exclude, include_hidden=args.include_hidden,
+        max_files=args.max_files, max_total_mb=args.max_total_mb,
+        protected_paths=[args.schema, args.config])
     results = []
-    for path in args.paths:
-        result = load_save(path, args.input_format, DEFAULT_MAX_MB)
+    for path in expansion["paths"]:
+        result = load_save(path, args.input_format, args.max_file_mb,
+                           args.project_root, checksum=args.checksum)
         if schema is not None and result["parse_ok"]:
             result["findings"].extend(
                 apply_schema(result["data"], schema, result["format"]))
         results.append(result)
     candidates = triage_candidates(results, schema)
+    # Recommendation and exit code always use every candidate; --top
+    # only limits how many are displayed.
     recommended = None
     if candidates and candidates[0]["verdict"] in ("viable", "questionable"):
         recommended = candidates[0]["path"]
     any_viable = any(c["verdict"] == "viable" for c in candidates)
+    if args.top is not None:
+        top = args.top
+    elif expansion["has_directory"]:
+        top = DEFAULT_TRIAGE_TOP
+    else:
+        top = 0
+    shown = candidates[:top] if top else list(candidates)
+    shown_results = [results[cand["_index"]] for cand in shown]
+    for cand in candidates:
+        cand.pop("_index", None)
     summary = summarize(results)
+    summary["candidates_total"] = len(candidates)
+    summary["candidates_shown"] = len(shown)
+    summary["candidates_omitted"] = len(candidates) - len(shown)
+    summary.update(_scan_summary_fields(expansion))
     if args.format == "json":
         print(json.dumps({
             "tool": TOOL, "version": __version__, "command": "triage",
-            "candidates": candidates,
+            "candidates": shown,
             "recommended": recommended,
-            "files": [file_report(r) for r in results],
+            "files": [file_report(r) for r in shown_results],
             "summary": summary,
         }, ensure_ascii=False, indent=2))
+    elif args.format == "html":
+        print(render_triage_html(candidates, recommended, summary,
+                                 shown=shown))
     else:
-        for cand in candidates:
+        for cand in shown:
             print("#%d %s [%s] score %d %s" % (
                 cand["rank"], cand["path"], cand["format"], cand["score"],
                 cand["verdict"]))
             for reason in cand["reasons"]:
                 print("    - %s" % reason)
             print_findings(cand["findings"], indent="    ")
+        if summary["candidates_omitted"]:
+            print("showing %d of %d candidates (%d omitted; "
+                  "--top 0 shows all)"
+                  % (summary["candidates_shown"],
+                     summary["candidates_total"],
+                     summary["candidates_omitted"]))
         if recommended:
             print("recommended candidate: %s" % recommended)
             print("review it before replacing anything; triage does not "
@@ -1752,24 +3118,1074 @@ def cmd_triage(args):
     return 0 if any_viable else 1
 
 
-def cmd_init(template):
-    def run(args):
-        text = json.dumps(template, ensure_ascii=False, indent=2) + "\n"
-        if not args.path:
-            sys.stdout.write(text)
-            return 0
+# ---------------------------------------------------------------------------
+# Diff (diff OLD NEW)
+#
+# Semantic comparison by key path: whitespace, comments, key order and
+# number spelling are not differences.  Changes are added / removed /
+# changed / type_changed, with an added or removed subtree folded into
+# one entry at its root.  Save values are never printed by default —
+# only the path, kind and types (plus container sizes); --show-values
+# is the explicit CLI-only opt-in and cannot be set from a config
+# file.  ConfigFile sections align with JSON objects (player.hp), and
+# .tres properties keep their resource. prefix.
+# ---------------------------------------------------------------------------
+
+_DIFF_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _diff_type(value):
+    if isinstance(value, VariantValue):
+        return "variant:%s" % value.name
+    return type_name(value)
+
+
+def _diff_size(value):
+    if isinstance(value, dict):
+        return len(value)
+    if isinstance(value, list):
+        return len(value)
+    if isinstance(value, VariantValue):
+        return len(value.args)
+    return None
+
+
+def _diff_path_text(segments):
+    if not segments:
+        return "$"
+    parts = []
+    for segment in segments:
+        if isinstance(segment, int):
+            parts.append("[%d]" % segment)
+        elif _DIFF_IDENT_RE.match(segment):
+            parts.append(("." if parts else "") + segment)
+        else:
+            parts.append("[%s]" % json.dumps(segment,
+                                             ensure_ascii=False))
+    return "".join(parts)
+
+
+def _parse_ignore_pattern(pattern):
+    """Parse an --ignore path into segments ('*' = one segment).
+
+    Accepts dotted paths (player.hp), array indexes (inventory[2]),
+    quoted keys (["a.b"]) and a bare $ for the root.  Raises
+    UsageError for anything else.
+    """
+    text = pattern.strip()
+    if not text:
+        raise UsageError("invalid --ignore path: %r" % pattern)
+    if text == "$":
+        return []
+    segments = []
+    i = 0
+    n = len(text)
+    expect_segment = True
+    while i < n:
+        ch = text[i]
+        if ch == ".":
+            if expect_segment:
+                raise UsageError("invalid --ignore path: %r" % pattern)
+            expect_segment = True
+            i += 1
+            continue
+        if ch == "[":
+            end = text.find("]", i)
+            if end < 0:
+                raise UsageError("invalid --ignore path: %r" % pattern)
+            inner = text[i + 1:end].strip()
+            if inner == "*":
+                segments.append("*")
+            elif inner.isdigit():
+                segments.append(int(inner))
+            else:
+                try:
+                    key = json.loads(inner)
+                except ValueError:
+                    raise UsageError(
+                        "invalid --ignore path: %r" % pattern)
+                if not isinstance(key, str):
+                    raise UsageError(
+                        "invalid --ignore path: %r" % pattern)
+                segments.append(key)
+            i = end + 1
+            expect_segment = False
+            continue
+        if not expect_segment:
+            raise UsageError("invalid --ignore path: %r" % pattern)
+        start = i
+        while i < n and text[i] not in ".[":
+            i += 1
+        segment = text[start:i]
+        if not segment or "]" in segment:
+            raise UsageError("invalid --ignore path: %r" % pattern)
+        segments.append(segment)
+        expect_segment = False
+    if expect_segment or not segments:
+        raise UsageError("invalid --ignore path: %r" % pattern)
+    return segments
+
+
+def _diff_ignored(segments, patterns):
+    for pattern in patterns:
+        if len(pattern) > len(segments):
+            continue
+        if all(p == "*" or p == s
+               for p, s in zip(pattern, segments)):
+            return True
+    return False
+
+
+def _numbers_equal(old, new):
+    if math.isnan(old) and math.isnan(new):
+        return True
+    return old == new
+
+
+def _diff_record(changes, segments, kind, old=_MISSING, new=_MISSING):
+    entry = {"path": _diff_path_text(segments),
+             "path_segments": list(segments), "kind": kind}
+    if old is not _MISSING:
+        entry["old_type"] = _diff_type(old)
+        size = _diff_size(old)
+        if size is not None:
+            entry["old_size"] = size
+    if new is not _MISSING:
+        entry["new_type"] = _diff_type(new)
+        size = _diff_size(new)
+        if size is not None:
+            entry["new_size"] = size
+    # Values ride along internally only; they are stripped before
+    # printing unless --show-values was given.
+    entry["_old"] = old
+    entry["_new"] = new
+    changes.append(entry)
+
+
+def diff_values(old, new, segments, options, changes, counters):
+    """Recursively compare old/new, appending change entries."""
+    if _diff_ignored(segments, options["ignore"]):
+        counters["ignored"] += 1
+        return
+    old_variant = isinstance(old, VariantValue)
+    new_variant = isinstance(new, VariantValue)
+    if old_variant or new_variant:
+        if old_variant and new_variant and old.name == new.name:
+            if not old.args and not new.args:
+                counters["unchanged"] += 1
+                return
+            for index in range(max(len(old.args), len(new.args))):
+                child = segments + [index]
+                if index >= len(old.args):
+                    if _diff_ignored(child, options["ignore"]):
+                        counters["ignored"] += 1
+                    else:
+                        _diff_record(changes, child, "added",
+                                     new=new.args[index])
+                elif index >= len(new.args):
+                    if _diff_ignored(child, options["ignore"]):
+                        counters["ignored"] += 1
+                    else:
+                        _diff_record(changes, child, "removed",
+                                     old=old.args[index])
+                else:
+                    diff_values(old.args[index], new.args[index],
+                                child, options, changes, counters)
+            return
+        _diff_record(changes, segments, "type_changed",
+                     old=old, new=new)
+        return
+    if isinstance(old, dict) and isinstance(new, dict):
+        if not old and not new:
+            counters["unchanged"] += 1
+            return
+        keys = sorted(set(old) | set(new),
+                      key=lambda k: (str(k).casefold(), str(k)))
+        for key in keys:
+            child = segments + [key]
+            if key not in old:
+                if _diff_ignored(child, options["ignore"]):
+                    counters["ignored"] += 1
+                else:
+                    _diff_record(changes, child, "added", new=new[key])
+            elif key not in new:
+                if _diff_ignored(child, options["ignore"]):
+                    counters["ignored"] += 1
+                else:
+                    _diff_record(changes, child, "removed", old=old[key])
+            else:
+                diff_values(old[key], new[key], child, options,
+                            changes, counters)
+        return
+    if isinstance(old, list) and isinstance(new, list):
+        if not old and not new:
+            counters["unchanged"] += 1
+            return
+        for index in range(max(len(old), len(new))):
+            child = segments + [index]
+            if index >= len(old):
+                if _diff_ignored(child, options["ignore"]):
+                    counters["ignored"] += 1
+                else:
+                    _diff_record(changes, child, "added",
+                                 new=new[index])
+            elif index >= len(new):
+                if _diff_ignored(child, options["ignore"]):
+                    counters["ignored"] += 1
+                else:
+                    _diff_record(changes, child, "removed",
+                                 old=old[index])
+            else:
+                diff_values(old[index], new[index], child, options,
+                            changes, counters)
+        return
+    old_number = isinstance(old, (int, float)) \
+        and not isinstance(old, bool)
+    new_number = isinstance(new, (int, float)) \
+        and not isinstance(new, bool)
+    if old_number and new_number:
+        if options["strict_number_types"] \
+                and type(old) is not type(new):
+            _diff_record(changes, segments, "type_changed",
+                         old=old, new=new)
+        elif _numbers_equal(old, new):
+            counters["unchanged"] += 1
+        else:
+            _diff_record(changes, segments, "changed",
+                         old=old, new=new)
+        return
+    if _diff_type(old) != _diff_type(new):
+        _diff_record(changes, segments, "type_changed",
+                     old=old, new=new)
+        return
+    if isinstance(old, float) and _numbers_equal(old, new):
+        counters["unchanged"] += 1
+    elif old == new:
+        counters["unchanged"] += 1
+    else:
+        _diff_record(changes, segments, "changed", old=old, new=new)
+
+
+def _json_safe_value(value):
+    if isinstance(value, VariantValue):
+        return {"$variant": value.name,
+                "args": [_json_safe_value(a) for a in value.args]}
+    if isinstance(value, float) and not math.isfinite(value):
+        if math.isnan(value):
+            return {"$number": "NaN"}
+        return {"$number": "Infinity" if value > 0 else "-Infinity"}
+    if isinstance(value, dict):
+        return {str(k): _json_safe_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_json_safe_value(v) for v in value]
+    return value
+
+
+def _diff_public_change(entry, show_values):
+    public = {k: v for k, v in entry.items() if not k.startswith("_")}
+    if show_values:
+        if entry["_old"] is not _MISSING:
+            public["old"] = _json_safe_value(entry["_old"])
+        if entry["_new"] is not _MISSING:
+            public["new"] = _json_safe_value(entry["_new"])
+    return public
+
+
+def _diff_value_text(value):
+    text = json.dumps(_json_safe_value(value), ensure_ascii=False)
+    if len(text) > 200:
+        text = text[:200] + "…(%d chars total)" % len(text)
+    return text
+
+
+def _diff_size_text(entry, side):
+    size = entry.get(side + "_size")
+    if size is None:
+        return ""
+    type_name_ = entry.get(side + "_type", "")
+    if type_name_ == "object":
+        unit = "key" if size == 1 else "keys"
+    elif type_name_ == "array":
+        unit = "item" if size == 1 else "items"
+    else:
+        unit = "arg" if size == 1 else "args"
+    return ", %d %s" % (size, unit)
+
+
+def render_diff_text(old_result, new_result, shown, summary,
+                     comparable, show_values, stat):
+    summary_line = (
+        "summary: %d added, %d removed, %d changed, %d type-changed, "
+        "%d unchanged" % (summary["added"], summary["removed"],
+                          summary["changed"], summary["type_changed"],
+                          summary["unchanged"]))
+    if summary["ignored"]:
+        summary_line += ", %d ignored" % summary["ignored"]
+    if not comparable:
+        summary_line = "summary: not comparable (a file did not parse)"
+    if stat:
+        return summary_line + "\n"
+    lines = ["old: %s [%s]" % (old_result["path"], old_result["format"])]
+    for item in old_result["findings"]:
+        lines.append("  %s %s%s: %s" % (
+            item["severity"].upper(), item["code"],
+            " line %d" % item["line"] if "line" in item else "",
+            item["message"]))
+    lines.append("new: %s [%s]"
+                 % (new_result["path"], new_result["format"]))
+    for item in new_result["findings"]:
+        lines.append("  %s %s%s: %s" % (
+            item["severity"].upper(), item["code"],
+            " line %d" % item["line"] if "line" in item else "",
+            item["message"]))
+    symbols = {"added": "+", "removed": "-", "changed": "~",
+               "type_changed": "!"}
+    for entry in shown:
+        kind = entry["kind"]
+        if kind == "added":
+            detail = "(%s%s)" % (entry["new_type"],
+                                 _diff_size_text(entry, "new"))
+            if show_values:
+                detail = ": %s" % _diff_value_text(entry["_new"])
+        elif kind == "removed":
+            detail = "(%s%s)" % (entry["old_type"],
+                                 _diff_size_text(entry, "old"))
+            if show_values:
+                detail = ": %s" % _diff_value_text(entry["_old"])
+        elif kind == "type_changed":
+            detail = "(%s -> %s)" % (entry["old_type"],
+                                     entry["new_type"])
+            if show_values:
+                detail += ": %s -> %s" % (
+                    _diff_value_text(entry["_old"]),
+                    _diff_value_text(entry["_new"]))
+        else:
+            if entry["old_type"] == entry["new_type"]:
+                detail = "(%s)" % entry["old_type"]
+            else:
+                detail = "(%s -> %s)" % (entry["old_type"],
+                                         entry["new_type"])
+            if show_values:
+                detail = ": %s -> %s" % (
+                    _diff_value_text(entry["_old"]),
+                    _diff_value_text(entry["_new"]))
+        lines.append("%s %s %s" % (symbols[kind], entry["path"],
+                                   detail))
+    if summary["omitted"]:
+        lines.append("… %d more changes omitted "
+                     "(--max-changes 0 shows all)"
+                     % summary["omitted"])
+    lines.append(summary_line)
+    return "\n".join(lines) + "\n"
+
+
+def _diff_normalize(result):
+    """Data model for comparison.
+
+    ConfigFile keys outside any section live in the "" bucket; they
+    align with JSON root keys, so merge them into the root (a root
+    key colliding with a section name stays under the "" key).
+    .tres data already carries its resource. prefix.
+    """
+    data = result["data"]
+    if result["format"] == "config" and isinstance(data, dict) \
+            and "" in data:
+        merged = {k: v for k, v in data.items() if k != ""}
+        for key, value in data[""].items():
+            if key not in merged:
+                merged[key] = value
+            else:
+                merged.setdefault("", {})[key] = value
+        return merged
+    return data
+
+
+def cmd_diff(args):
+    if args.project_root and not os.path.isdir(args.project_root):
+        raise UsageError("project root is not a directory: %s"
+                         % args.project_root)
+    patterns = [_parse_ignore_pattern(p) for p in args.ignore]
+    old_format = args.input_format_old or args.input_format
+    new_format = args.input_format_new or args.input_format
+    # Directories and missing files are usage errors (exit 2) via
+    # load_save; parse failures are reported, not raised.
+    old_result = load_save(args.old, old_format, args.max_file_mb,
+                           args.project_root, checksum=args.checksum)
+    new_result = load_save(args.new, new_format, args.max_file_mb,
+                           args.project_root, checksum=args.checksum)
+    comparable = old_result["parse_ok"] and new_result["parse_ok"]
+    changes = []
+    counters = {"unchanged": 0, "ignored": 0}
+    if comparable:
+        options = {"ignore": patterns,
+                   "strict_number_types": args.strict_number_types}
+        diff_values(_diff_normalize(old_result),
+                    _diff_normalize(new_result), [], options,
+                    changes, counters)
+    total = len(changes)
+    shown = changes[:args.max_changes] if args.max_changes else changes
+    summary = {
+        "added": sum(1 for c in changes if c["kind"] == "added"),
+        "removed": sum(1 for c in changes if c["kind"] == "removed"),
+        "changed": sum(1 for c in changes if c["kind"] == "changed"),
+        "type_changed": sum(1 for c in changes
+                            if c["kind"] == "type_changed"),
+        "unchanged": counters["unchanged"],
+        "total_changes": total,
+        "shown": len(shown),
+        "omitted": total - len(shown),
+        "ignored": counters["ignored"],
+    }
+    identical = comparable and total == 0
+    if args.format == "json":
+        def side(result):
+            return {
+                "path": result["path"],
+                "format": result["format"],
+                "ok": result["parse_ok"] and not any(
+                    f["severity"] == "error"
+                    for f in result["findings"]),
+                "checksum": result["checksum"],
+                "findings": _public_findings(result["findings"]),
+            }
+        print(json.dumps({
+            "tool": TOOL, "version": __version__, "command": "diff",
+            "comparable": comparable, "identical": identical,
+            "old": side(old_result), "new": side(new_result),
+            "changes": [_diff_public_change(c, args.show_values)
+                        for c in shown],
+            "summary": summary,
+        }, ensure_ascii=False, indent=2))
+    else:
+        sys.stdout.write(render_diff_text(
+            old_result, new_result, shown, summary, comparable,
+            args.show_values, args.stat))
+    if not comparable:
+        return 1
+    if total and not args.exit_zero:
+        return 1
+    return 0
+
+
+_UUID_KEY_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_EMAIL_KEY_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_LONG_HEX_KEY_RE = re.compile(r"^[0-9a-fA-F]{16,}$")
+_LONG_TOKEN_KEY_RE = re.compile(r"^[A-Za-z0-9+/=_-]{24,}$")
+
+
+def _inferred_type(value):
+    # Conservative Variant handling: the schema language has no Variant
+    # type yet, so a Variant constructor value infers as "any" rather
+    # than pretending it is a plain object.
+    if isinstance(value, VariantValue):
+        return "any"
+    return type_name(value)
+
+
+def _merge_inferred_types(types):
+    if len(types) == 1:
+        return next(iter(types))
+    if types == {"integer", "number"}:
+        return "number"
+    return "any"
+
+
+def _is_representable_key(key):
+    """True when a key can appear in a dotted schema path."""
+    if not isinstance(key, str) or not key or "." in key:
+        return False
+    return all(0x20 <= ord(ch) != 0x7f
+               and not 0xD800 <= ord(ch) <= 0xDFFF for ch in key)
+
+
+def _is_dynamic_key(key):
+    """True for identifier-like keys (ids, UUIDs, tokens, emails)."""
+    if not isinstance(key, str):
+        return True
+    if key.isdigit() or _UUID_KEY_RE.match(key) \
+            or _EMAIL_KEY_RE.match(key) or _LONG_HEX_KEY_RE.match(key):
+        return True
+    return bool(_LONG_TOKEN_KEY_RE.match(key)
+                and any(ch.isdigit() for ch in key)
+                and any(ch.isalpha() for ch in key))
+
+
+def _is_dynamic_key_set(keys):
+    if len(keys) > INFER_DYNAMIC_CHILD_LIMIT:
+        return True
+    if len(keys) < 4:
+        return False
+    dynamic = sum(1 for key in keys if _is_dynamic_key(key))
+    return dynamic * 2 > len(keys)
+
+
+def _is_version_value(value):
+    return not isinstance(value, bool) \
+        and isinstance(value, (int, float)) and math.isfinite(value)
+
+
+def infer_schema(results, version_field=None, no_version=False,
+                 unknown_keys="warn"):
+    """Infer a draft schema from clean sample results.
+
+    Structure only: root/field types, required (present in every
+    sample), top-level known keys, and a detected version field.
+    Ranges, lengths, patterns, and enums are never inferred, so
+    observed values are not copied (the version value itself is the
+    one exception, as in a hand-written schema).  Dynamic-key
+    objects collapse to their parent, and keys that cannot appear in
+    a dotted path are skipped.  Returns (schema, notes); the schema
+    is self-validated against every sample before it is returned.
+    """
+    fmt = results[0]["format"]
+    total = len(results)
+    notes = []
+    root_types = set()
+    known = set()
+    observations = {}  # path -> {count, types, child_keys, overflow}
+    collapsed = set()  # paths whose subtree is not expanded ("" = root)
+    skipped = 0
+
+    def observe(value, segments):
+        nonlocal skipped
+        path = ".".join(segments)
+        obs = observations.get(path)
+        if obs is None:
+            if len(observations) >= 50000:
+                raise UsageError(
+                    "too many fields to infer a schema (limit %d); "
+                    "write the schema by hand instead"
+                    % INFER_MAX_FIELDS)
+            obs = {"count": 0, "types": set(), "child_keys": set(),
+                   "overflow": False}
+            observations[path] = obs
+        obs["count"] += 1
+        obs["types"].add(_inferred_type(value))
+        if not isinstance(value, dict):
+            return
+        keys = list(value)
+        for key in keys:
+            if _is_representable_key(key):
+                if len(obs["child_keys"]) > INFER_DYNAMIC_CHILD_LIMIT:
+                    obs["overflow"] = True
+                else:
+                    obs["child_keys"].add(key)
+        if _is_dynamic_key_set(keys):
+            collapsed.add(path)
+            return
+        for key, child in value.items():
+            if not _is_representable_key(key):
+                skipped += 1
+                continue
+            observe(child, segments + (key,))
+
+    for result in results:
+        data = result["data"]
+        root_types.add(_inferred_type(data))
+        if not isinstance(data, dict):
+            continue
+        if fmt == "tres":
+            resource = data.get("resource")
+            if isinstance(resource, dict):
+                known.update(k for k in resource if isinstance(k, str))
+            observe(resource, ("resource",))
+            continue
+        known.update(k for k in data if isinstance(k, str))
+        if _is_dynamic_key_set(list(data)):
+            collapsed.add("")
+            continue
+        for key, child in data.items():
+            if not _is_representable_key(key):
+                skipped += 1
+                continue
+            observe(child, (key,))
+
+    # Version field: explicit, disabled, or a single auto candidate.
+    version_path = None
+    version_values = None
+    if version_field is not None:
+        segments = split_path(version_field)
+        if not segments or ".".join(segments) != version_field or \
+                not all(_is_representable_key(s) for s in segments):
+            raise UsageError(
+                "invalid --version-field path: %r" % version_field)
+        values = [get_path(r["data"], version_field) for r in results]
+        if not all(_is_version_value(v) for v in values):
+            raise UsageError(
+                "--version-field %s is missing or not a number in "
+                "every sample" % version_field)
+        version_path, version_values = version_field, values
+    elif not no_version:
+        candidates = []
+        for candidate in INFER_VERSION_CANDIDATES[fmt]:
+            values = [get_path(r["data"], candidate) for r in results]
+            if all(_is_version_value(v) for v in values):
+                candidates.append((candidate, values))
+        if len(candidates) == 1:
+            version_path, version_values = candidates[0]
+        elif len(candidates) > 1:
+            notes.append(
+                "note: several version-field candidates found (%s); "
+                "none was adopted, pass --version-field to choose"
+                % ", ".join(c for c, _v in candidates))
+
+    root_type = _merge_inferred_types(root_types)
+    fields = {}
+    if root_types == {"object"}:
+        # A parent whose child-key union is dynamic collapses too,
+        # even when each single sample stayed under the limit.
+        for path, obs in observations.items():
+            if obs["overflow"] or _is_dynamic_key_set(obs["child_keys"]):
+                collapsed.add(path)
+        for path in sorted(observations):
+            if path == version_path:
+                continue
+            segments = path.split(".")
+            if "" in collapsed or any(
+                    ".".join(segments[:i]) in collapsed
+                    for i in range(1, len(segments))):
+                continue
+            obs = observations[path]
+            ftype = _merge_inferred_types(obs["types"])
+            # A numeric segment can also index into a list through
+            # get_path, so do not pin a type when an ancestor was
+            # ever an array.
+            if segments[-1].isdigit() and any(
+                    "array" in observations.get(
+                        ".".join(segments[:i]), {}).get("types", ())
+                    for i in range(1, len(segments))):
+                ftype = "any"
+            fields[path] = {"type": ftype,
+                            "required": obs["count"] == total}
+        if len(fields) > INFER_MAX_FIELDS:
+            raise UsageError(
+                "too many fields to infer a schema (%d found, limit "
+                "%d); write the schema by hand instead"
+                % (len(fields), INFER_MAX_FIELDS))
+        if len(known) > INFER_MAX_FIELDS:
+            raise UsageError(
+                "too many top-level keys to infer a schema (%d found, "
+                "limit %d); write the schema by hand instead"
+                % (len(known), INFER_MAX_FIELDS))
+        known_keys = sorted(known)
+    else:
+        if len(root_types) > 1:
+            notes.append(
+                "note: samples have different root types; only "
+                "root_type was inferred")
+            if unknown_keys != "ignore":
+                unknown_keys = "ignore"
+                notes.append(
+                    "note: unknown_keys was set to ignore because "
+                    "the root types differ")
+        known_keys = []
+
+    schema = {"root_type": root_type}
+    if version_path is not None:
+        if all(v == version_values[0] for v in version_values):
+            schema["version"] = {"path": version_path,
+                                 "expected": version_values[0]}
+        else:
+            schema["version"] = {"path": version_path,
+                                 "min": min(version_values),
+                                 "max": max(version_values)}
+    schema["fields"] = fields
+    schema["unknown_keys"] = unknown_keys
+    schema["known_keys"] = known_keys
+
+    validate_schema_shape(schema)
+    for result in results:
+        problems = apply_schema(result["data"], schema, fmt)
+        if problems:
+            codes = ", ".join(sorted({f["code"] for f in problems}))
+            raise UsageError(
+                "inferred schema failed self-validation against %s "
+                "(%s); no schema was written"
+                % (result["path"], codes))
+    if collapsed:
+        notes.append(
+            "note: %d dynamic-key object(s) were collapsed to their "
+            "parent field; their keys were not copied" % len(collapsed))
+    if skipped:
+        notes.append(
+            "note: %d field(s) with keys that cannot appear in a "
+            "dotted path were skipped" % skipped)
+    return schema, notes
+
+
+def _load_inference_samples(args):
+    paths = args.from_files
+    if len(paths) > INFER_MAX_SAMPLES:
+        raise UsageError(
+            "too many samples: %d given, limit is %d"
+            % (len(paths), INFER_MAX_SAMPLES))
+    total_bytes = 0
+    for path in paths:
+        try:
+            st = os.stat(path)
+        except OSError as exc:
+            raise UsageError("cannot access %s: %s"
+                             % (path, exc.strerror or exc))
+        if stat.S_ISDIR(st.st_mode):
+            raise UsageError(
+                "directories are not accepted as inference samples; "
+                "name each sample file: %s" % path)
+        if not stat.S_ISREG(st.st_mode):
+            raise UsageError("not a regular file: %s" % path)
+        total_bytes += st.st_size
+        if total_bytes > INFER_MAX_TOTAL_BYTES:
+            raise UsageError(
+                "samples are too large in total (limit %d MB)"
+                % (INFER_MAX_TOTAL_BYTES // (1024 * 1024)))
+    results = []
+    for path in paths:
+        result = load_save(
+            path, args.input_format or "auto",
+            args.max_file_mb if args.max_file_mb is not None
+            else DEFAULT_MAX_MB,
+            args.project_root, checksum=args.checksum or "auto")
+        if result["findings"] or not result["parse_ok"]:
+            codes = ", ".join(sorted(
+                {f["code"] for f in result["findings"]})) or "unparsed"
+            raise UsageError(
+                "sample %s is not clean (%s); schema inference needs "
+                "known-good samples without errors or warnings"
+                % (path, codes))
+        results.append(result)
+    formats = {r["format"] for r in results}
+    if len(formats) > 1:
+        raise UsageError(
+            "samples mix formats (%s); infer from one format at a time"
+            % ", ".join(sorted(formats)))
+    return results
+
+
+def _write_init_text(path, text, protected_paths=()):
+    if not path:
+        sys.stdout.write(text)
+        return 0
+    for protected in protected_paths:
+        if protected and _same_file(path, protected):
+            raise UsageError(
+                "output is an input sample; originals are never "
+                "modified, choose a different output path: %s" % path)
+    if os.path.exists(path):
+        raise UsageError("file already exists, not overwriting: %s"
+                         % path)
+    try:
+        with open(path, "x", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+    except OSError as exc:
+        raise UsageError("cannot write %s: %s"
+                         % (path, exc.strerror or exc))
+    print("wrote %s" % path)
+    return 0
+
+
+def cmd_init_schema(args):
+    if not args.from_files:
+        if args.input_format is not None \
+                or args.max_file_mb is not None \
+                or args.project_root is not None \
+                or args.checksum is not None \
+                or args.version_field is not None \
+                or args.no_version \
+                or args.unknown_keys is not None:
+            raise UsageError(
+                "inference options require --from FILE; without "
+                "--from, init-schema prints the fixed template")
+        text = json.dumps(SCHEMA_TEMPLATE, ensure_ascii=False,
+                          indent=2) + "\n"
+        return _write_init_text(args.path, text)
+    if args.path:
+        for sample in args.from_files:
+            if _same_file(args.path, sample):
+                raise UsageError(
+                    "output is an input sample; originals are never "
+                    "modified, choose a different output path: %s"
+                    % args.path)
         if os.path.exists(args.path):
             raise UsageError("file already exists, not overwriting: %s"
                              % args.path)
-        try:
-            with open(args.path, "x", encoding="utf-8", newline="\n") as fh:
-                fh.write(text)
-        except OSError as exc:
-            raise UsageError("cannot write %s: %s"
-                             % (args.path, exc.strerror or exc))
-        print("wrote %s" % args.path)
-        return 0
+    results = _load_inference_samples(args)
+    schema, notes = infer_schema(
+        results, version_field=args.version_field,
+        no_version=args.no_version,
+        unknown_keys=args.unknown_keys or "warn")
+    # ensure_ascii keeps unusual key names round-trippable.
+    text = json.dumps(schema, ensure_ascii=True, indent=2) + "\n"
+    status = _write_init_text(args.path, text,
+                              protected_paths=args.from_files)
+    for note in notes:
+        print(note, file=sys.stderr)
+    print("note: inferred schema is a draft; review required fields "
+          "and add ranges/enums from your game rules before relying "
+          "on it", file=sys.stderr)
+    return status
+
+
+def cmd_init(template):
+    def run(args):
+        text = json.dumps(template, ensure_ascii=False, indent=2) + "\n"
+        return _write_init_text(args.path, text)
     return run
+
+
+COMPLETION_COMMANDS = ("check", "migrate", "triage", "diff",
+                       "init-schema", "init-rules", "init-config",
+                       "completion")
+COMPLETION_SHELLS = ("bash", "zsh", "fish")
+COMPLETION_OPTIONS = {
+    "check": ("--config", "--schema", "--input-format", "--format",
+              "--fail-on", "--max-file-mb", "--project-root",
+              "--checksum", "--baseline", "--write-baseline",
+              "--exclude", "--include-hidden", "--max-files",
+              "--max-total-mb", "--help", "-h"),
+    "migrate": ("--config", "--rules", "--output", "--force",
+                "--input-format", "--format", "--max-file-mb",
+                "--project-root", "--checksum", "--help", "-h"),
+    "triage": ("--config", "--schema", "--input-format", "--format",
+               "--max-file-mb", "--project-root", "--checksum",
+               "--exclude", "--include-hidden", "--max-files",
+               "--max-total-mb", "--top", "--help", "-h"),
+    "diff": ("--config", "--format", "--show-values", "--ignore",
+             "--max-changes", "--stat", "--exit-zero",
+             "--input-format", "--input-format-old",
+             "--input-format-new", "--max-file-mb", "--project-root",
+             "--checksum", "--strict-number-types", "--help", "-h"),
+    "init-schema": ("--from", "--input-format", "--max-file-mb",
+                    "--project-root", "--checksum", "--version-field",
+                    "--no-version", "--unknown-keys", "--help", "-h"),
+    "init-rules": ("--help", "-h"),
+    "init-config": ("--help", "-h"),
+    "completion": ("--help", "-h"),
+}
+COMPLETION_VALUE_OPTIONS = frozenset((
+    "--schema", "--input-format", "--format", "--fail-on",
+    "--max-file-mb", "--project-root", "--rules", "--output",
+    "--checksum", "--baseline", "--write-baseline", "--config",
+    "--exclude", "--max-files", "--max-total-mb", "--top",
+    "--ignore", "--max-changes", "--input-format-old",
+    "--input-format-new", "--from", "--version-field",
+    "--unknown-keys",
+))
+COMPLETION_PATH_OPTIONS = frozenset((
+    "--schema", "--project-root", "--rules", "--output",
+    "--baseline", "--write-baseline", "--config", "--from",
+))
+# --format choices differ per command: only check has github/sarif;
+# migrate has neither github/sarif nor html.
+COMPLETION_FORMATS = {
+    "check": "text json github sarif html",
+    "migrate": "text json",
+    "triage": "text json html",
+    "diff": "text json",
+}
+
+
+def render_completion(shell):
+    """Return a shell completion script for bash, zsh or fish."""
+    commands = " ".join(COMPLETION_COMMANDS)
+    shells = " ".join(COMPLETION_SHELLS)
+    if shell == "bash":
+        lines = [
+            "# bash completion for %s" % TOOL,
+            "_godot_save_doctor() {",
+            "    local cur prev cmd opts",
+            "    COMPREPLY=()",
+            "    cur=\"${COMP_WORDS[COMP_CWORD]}\"",
+            "    prev=\"${COMP_WORDS[COMP_CWORD-1]}\"",
+            "    cmd=\"${COMP_WORDS[1]}\"",
+            "    case \"$prev\" in",
+            "        --format)",
+            "            if [ \"$cmd\" = \"check\" ]; then",
+            "                COMPREPLY=( $(compgen -W "
+            "\"text json github sarif html\" -- \"$cur\") )",
+            "            elif [ \"$cmd\" = \"triage\" ]; then",
+            "                COMPREPLY=( $(compgen -W "
+            "\"text json html\" -- \"$cur\") )",
+            "            else",
+            "                COMPREPLY=( $(compgen -W "
+            "\"text json\" -- \"$cur\") )",
+            "            fi",
+            "            return 0 ;;",
+            "        --fail-on)",
+            "            COMPREPLY=( $(compgen -W "
+            "\"error warning never\" -- \"$cur\") )",
+            "            return 0 ;;",
+            "        --input-format|--input-format-old|"
+            "--input-format-new)",
+            "            COMPREPLY=( $(compgen -W "
+            "\"auto json config tres\" -- \"$cur\") )",
+            "            return 0 ;;",
+            "        --checksum)",
+            "            COMPREPLY=( $(compgen -W "
+            "\"auto off\" -- \"$cur\") )",
+            "            return 0 ;;",
+            "        --unknown-keys)",
+            "            COMPREPLY=( $(compgen -W "
+            "\"warn error ignore\" -- \"$cur\") )",
+            "            return 0 ;;",
+            "    esac",
+            "    if [ \"$COMP_CWORD\" -eq 1 ]; then",
+            "        COMPREPLY=( $(compgen -W \"%s --help -h --version\" "
+            "-- \"$cur\") )" % commands,
+            "        return 0",
+            "    fi",
+            "    if [ \"$cmd\" = \"completion\" ]; then",
+            "        if [ \"$COMP_CWORD\" -eq 2 ]; then",
+            "            COMPREPLY=( $(compgen -W \"%s --help -h\" "
+            "-- \"$cur\") )" % shells,
+            "        fi",
+            "        return 0",
+            "    fi",
+            "    case \"$cur\" in",
+            "        -*) ;;",
+            "        *) return 0 ;;",
+            "    esac",
+            "    case \"$cmd\" in",
+        ]
+        for command in COMPLETION_COMMANDS:
+            if command == "completion":
+                continue
+            lines.append(
+                "        %s) opts=\"%s\" ;;"
+                % (command, " ".join(COMPLETION_OPTIONS[command])))
+        lines += [
+            "        *) opts=\"--help -h --version\" ;;",
+            "    esac",
+            "    COMPREPLY=( $(compgen -W \"$opts\" -- \"$cur\") )",
+            "    return 0",
+            "}",
+            "complete -o default -F _godot_save_doctor %s" % TOOL,
+        ]
+        return "\n".join(lines) + "\n"
+    if shell == "zsh":
+        lines = [
+            "#compdef %s" % TOOL,
+            "# zsh completion for %s" % TOOL,
+            "_godot_save_doctor() {",
+            "    local -a commands shells",
+            "    commands=(%s)" % commands,
+            "    shells=(%s)" % shells,
+            "    if (( CURRENT == 2 )); then",
+            "        compadd -- $commands --help -h --version",
+            "        return",
+            "    fi",
+            "    case \"${words[CURRENT-1]}\" in",
+            "        --format)",
+            "            if [[ \"${words[2]}\" == \"check\" ]]; then",
+            "                compadd -- text json github sarif html",
+            "            elif [[ \"${words[2]}\" == \"triage\" ]]; then",
+            "                compadd -- text json html",
+            "            else",
+            "                compadd -- text json",
+            "            fi",
+            "            return ;;",
+            "        --fail-on) compadd -- error warning never; return ;;",
+            "        --input-format|--input-format-old|"
+            "--input-format-new)",
+            "            compadd -- auto json config tres; return ;;",
+            "        --checksum) compadd -- auto off; return ;;",
+            "        --unknown-keys) compadd -- warn error ignore; return ;;",
+            "    esac",
+            "    if [[ \"${words[2]}\" == \"completion\" ]]; then",
+            "        if (( CURRENT == 3 )); then",
+            "            compadd -- $shells --help -h",
+            "        fi",
+            "        return",
+            "    fi",
+            "    if [[ \"${words[CURRENT]}\" != -* ]]; then",
+            "        _files",
+            "        return",
+            "    fi",
+            "    case \"${words[2]}\" in",
+        ]
+        for command in COMPLETION_COMMANDS:
+            if command == "completion":
+                continue
+            lines.append(
+                "        %s) compadd -- %s ;;"
+                % (command, " ".join(COMPLETION_OPTIONS[command])))
+        lines += [
+            "        *) compadd -- --help -h --version ;;",
+            "    esac",
+            "}",
+            "_godot_save_doctor \"$@\"",
+        ]
+        return "\n".join(lines) + "\n"
+    if shell == "fish":
+        lines = [
+            "# fish completion for %s" % TOOL,
+            "complete -c %s -f" % TOOL,
+            "complete -c %s -n '__fish_use_subcommand' -a '%s'"
+            % (TOOL, commands),
+            "complete -c %s -n '__fish_use_subcommand' -l help" % TOOL,
+            "complete -c %s -n '__fish_use_subcommand' -s h" % TOOL,
+            "complete -c %s -n '__fish_use_subcommand' -l version" % TOOL,
+            "complete -c %s -n '__fish_seen_subcommand_from completion; "
+            "and not __fish_seen_subcommand_from %s' -a '%s'"
+            % (TOOL, shells, shells),
+            "complete -c %s -n '__fish_seen_subcommand_from "
+            "check migrate triage diff init-schema init-rules init-config' -F" % TOOL,
+        ]
+        for command in COMPLETION_COMMANDS:
+            for option in COMPLETION_OPTIONS[command]:
+                if option.startswith("--"):
+                    flag = "-l %s" % option[2:]
+                else:
+                    flag = "-s %s" % option[1:]
+                line = (
+                    "complete -c %s -n '__fish_seen_subcommand_from %s' "
+                    "%s" % (TOOL, command, flag))
+                if option in COMPLETION_VALUE_OPTIONS:
+                    line += " -r"
+                    if option in COMPLETION_PATH_OPTIONS:
+                        line += " -F"
+                    if option == "--format":
+                        line += " -a '%s'" % COMPLETION_FORMATS[command]
+                    elif option == "--fail-on":
+                        line += " -a 'error warning never'"
+                    elif option.startswith("--input-format"):
+                        line += " -a 'auto json config tres'"
+                    elif option == "--checksum":
+                        line += " -a 'auto off'"
+                    elif option == "--unknown-keys":
+                        line += " -a 'warn error ignore'"
+                lines.append(line)
+        return "\n".join(lines) + "\n"
+    raise ValueError("unknown shell: %r" % (shell,))
+
+
+def cmd_completion(args):
+    sys.stdout.write(render_completion(args.shell))
+    return 0
+
+
+def _add_scan_arguments(parser, command):
+    """Directory-scan options shared by check and triage."""
+    parser.add_argument(
+        "--exclude", action="append", default=None, metavar="GLOB",
+        help="exclude discovered paths matching GLOB (repeatable; a "
+             "pattern without '/' matches basenames at any depth, "
+             "otherwise it matches the path relative to the scanned "
+             "directory; negation is not supported)")
+    parser.add_argument(
+        "--include-hidden", action="store_true", default=None,
+        help="include hidden files/directories when scanning "
+             "directories (.godot/.git/.hg/.svn below the root stay "
+             "excluded)")
+    parser.add_argument(
+        "--max-files", type=int, default=None, metavar="N",
+        help="maximum number of save files to process (default %d; "
+             "exceeding it is a usage error, nothing is truncated)"
+             % DEFAULT_MAX_FILES[command])
+    parser.add_argument(
+        "--max-total-mb", type=float, default=None, metavar="N",
+        help="maximum total size in MB of files discovered in "
+             "directories (default %.3g)" % DEFAULT_MAX_TOTAL_MB)
 
 
 def build_parser():
@@ -1783,53 +4199,213 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", metavar="command")
 
     p_check = sub.add_parser("check", help="check save files")
-    p_check.add_argument("paths", nargs="+", metavar="path")
+    p_check.add_argument("paths", nargs="+", metavar="path",
+                         help="save files and/or directories "
+                              "(directories are scanned recursively)")
+    p_check.add_argument("--config", metavar="FILE",
+                         help="read settings from config FILE (JSON; "
+                              "CLI options win, relative paths resolve "
+                              "against the config folder)")
     p_check.add_argument("--schema", metavar="FILE")
-    p_check.add_argument("--input-format", default="auto",
+    p_check.add_argument("--input-format", default=None,
                          choices=("auto", "json", "config", "tres"))
-    p_check.add_argument("--format", default="text",
-                         choices=("text", "json"))
-    p_check.add_argument("--fail-on", default="error",
+    p_check.add_argument("--format", default=None,
+                         choices=("text", "json", "github", "sarif",
+                                  "html"),
+                         help="report format (default text; github prints "
+                              "GitHub Actions annotations, sarif prints "
+                              "a SARIF 2.1.0 report, html prints a "
+                              "single-file HTML report)")
+    p_check.add_argument("--fail-on", default=None,
                          choices=("error", "warning", "never"))
     p_check.add_argument("--max-file-mb", type=float,
-                         default=DEFAULT_MAX_MB, metavar="N")
+                         default=None, metavar="N")
     p_check.add_argument("--project-root", metavar="DIR")
+    p_check.add_argument("--checksum", default=None,
+                     choices=("auto", "off"),
+                     help="verify <file>.sha256/.md5 sidecars when "
+                          "present (default auto; off skips them)")
+    p_check.add_argument("--baseline", metavar="FILE",
+                         help="suppress known findings recorded in "
+                              "baseline FILE (check only; suppressed "
+                              "count is always reported)")
+    p_check.add_argument("--write-baseline", metavar="FILE",
+                         help="record current findings to baseline FILE "
+                              "(active+suppressed; exit code still "
+                              "reflects active findings)")
+    _add_scan_arguments(p_check, "check")
     p_check.set_defaults(func=cmd_check)
 
     p_mig = sub.add_parser(
         "migrate", help="preview or write a rule-based migration")
     p_mig.add_argument("file")
-    p_mig.add_argument("--rules", required=True, metavar="FILE")
+    p_mig.add_argument("--config", metavar="FILE",
+                       help="read settings from config FILE (JSON; "
+                            "CLI options win, relative paths resolve "
+                            "against the config folder)")
+    p_mig.add_argument("--rules", metavar="FILE",
+                       help="migration rules FILE (or 'rules' in "
+                            "--config)")
     p_mig.add_argument("--output", metavar="FILE",
                        help="write migrated copy here (default: preview "
                             "only, nothing written)")
     p_mig.add_argument("--force", action="store_true",
                        help="overwrite an existing output file (never "
                             "the original)")
-    p_mig.add_argument("--input-format", default="auto",
+    p_mig.add_argument("--input-format", default=None,
                        choices=("auto", "json", "config", "tres"))
-    p_mig.add_argument("--format", default="text", choices=("text", "json"))
+    p_mig.add_argument("--format", default=None, choices=("text", "json"))
+    p_mig.add_argument("--max-file-mb", type=float,
+                       default=None, metavar="N")
+    p_mig.add_argument("--project-root", metavar="DIR")
+    p_mig.add_argument("--checksum", default=None,
+                     choices=("auto", "off"),
+                     help="verify <file>.sha256/.md5 sidecars when "
+                          "present (default auto; off skips them)")
     p_mig.set_defaults(func=cmd_migrate)
 
     p_tri = sub.add_parser(
         "triage", help="rank recovery candidates without modifying them")
-    p_tri.add_argument("paths", nargs="+", metavar="path")
+    p_tri.add_argument("paths", nargs="+", metavar="path",
+                       help="candidate files and/or directories "
+                            "(directories are scanned recursively)")
+    p_tri.add_argument("--config", metavar="FILE",
+                       help="read settings from config FILE (JSON; "
+                            "CLI options win, relative paths resolve "
+                            "against the config folder)")
     p_tri.add_argument("--schema", metavar="FILE")
-    p_tri.add_argument("--input-format", default="auto",
+    p_tri.add_argument("--input-format", default=None,
                        choices=("auto", "json", "config", "tres"))
-    p_tri.add_argument("--format", default="text", choices=("text", "json"))
+    p_tri.add_argument("--format", default=None,
+                       choices=("text", "json", "html"),
+                       help="report format (default text; html prints a "
+                            "single-file HTML report)")
+    p_tri.add_argument("--max-file-mb", type=float,
+                       default=None, metavar="N")
+    p_tri.add_argument("--project-root", metavar="DIR")
+    p_tri.add_argument("--checksum", default=None,
+                     choices=("auto", "off"),
+                     help="verify <file>.sha256/.md5 sidecars when "
+                          "present (default auto; off skips them)")
+    _add_scan_arguments(p_tri, "triage")
+    p_tri.add_argument("--top", type=int, default=None, metavar="N",
+                       help="show only the top N candidates (0 shows "
+                            "all; default %d when a directory is "
+                            "scanned, unlimited for named files; the "
+                            "recommendation and exit code always use "
+                            "every candidate)" % DEFAULT_TRIAGE_TOP)
     p_tri.set_defaults(func=cmd_triage)
 
-    p_schema = sub.add_parser("init-schema",
-                              help="print or write a schema template")
+    p_diff = sub.add_parser(
+        "diff", help="compare two save files by key path")
+    p_diff.add_argument("old", help="baseline save file")
+    p_diff.add_argument("new", help="save file to compare against OLD")
+    p_diff.add_argument("--config", metavar="FILE",
+                        help="read settings from config FILE (JSON; "
+                             "CLI options win, relative paths resolve "
+                             "against the config folder; --show-values "
+                             "cannot be set there)")
+    p_diff.add_argument("--format", default=None,
+                        choices=("text", "json"),
+                        help="report format (default text)")
+    p_diff.add_argument("--show-values", action="store_true",
+                        help="include old/new values in the report "
+                             "(default: paths, kinds and types only; "
+                             "CLI only, never from --config)")
+    p_diff.add_argument("--ignore", action="append", default=None,
+                        metavar="PATH",
+                        help="ignore this key path and its subtree "
+                             "(repeatable; * matches one segment, "
+                             "for example player.* or inventory[2])")
+    p_diff.add_argument("--max-changes", type=int, default=None,
+                        metavar="N",
+                        help="show at most N changes (default 1000; "
+                             "0 shows all; the summary always counts "
+                             "every change)")
+    p_diff.add_argument("--stat", action="store_true", default=None,
+                        help="print only the summary line")
+    p_diff.add_argument("--exit-zero", action="store_true",
+                        default=None,
+                        help="exit 0 even when differences are found "
+                             "(a parse failure still exits 1)")
+    p_diff.add_argument("--input-format", default=None,
+                        choices=("auto", "json", "config", "tres"),
+                        help="input format for both files")
+    p_diff.add_argument("--input-format-old", default=None,
+                        choices=("auto", "json", "config", "tres"),
+                        help="input format for OLD (wins over "
+                             "--input-format)")
+    p_diff.add_argument("--input-format-new", default=None,
+                        choices=("auto", "json", "config", "tres"),
+                        help="input format for NEW (wins over "
+                             "--input-format)")
+    p_diff.add_argument("--max-file-mb", type=float,
+                        default=None, metavar="N")
+    p_diff.add_argument("--project-root", metavar="DIR")
+    p_diff.add_argument("--checksum", default=None,
+                        choices=("auto", "off"),
+                        help="verify <file>.sha256/.md5 sidecars when "
+                             "present (default auto; off skips them; "
+                             "a mismatch is shown but does not block "
+                             "the comparison)")
+    p_diff.add_argument("--strict-number-types", action="store_true",
+                        default=None,
+                        help="report 1 -> 1.0 as a type change "
+                             "(default: integer and number are one "
+                             "numeric category)")
+    p_diff.set_defaults(func=cmd_diff)
+
+    p_schema = sub.add_parser(
+        "init-schema",
+        help="print or write a schema template, or infer a draft "
+             "schema from sample saves with --from")
     p_schema.add_argument("path", nargs="?")
-    p_schema.set_defaults(func=cmd_init(SCHEMA_TEMPLATE))
+    p_schema.add_argument(
+        "--from", dest="from_files", action="append", default=None,
+        metavar="FILE",
+        help="infer a draft schema from this known-good sample save "
+             "(repeatable, up to %d samples of one format; structure "
+             "only, observed values are not copied)"
+             % INFER_MAX_SAMPLES)
+    p_schema.add_argument("--input-format", default=None,
+                          choices=("auto", "json", "config", "tres"))
+    p_schema.add_argument("--max-file-mb", type=float,
+                          default=None, metavar="N")
+    p_schema.add_argument("--project-root", metavar="DIR")
+    p_schema.add_argument("--checksum", default=None,
+                          choices=("auto", "off"),
+                          help="verify checksum sidecars of samples "
+                               "(default auto; a mismatch rejects "
+                               "the sample)")
+    version_group = p_schema.add_mutually_exclusive_group()
+    version_group.add_argument(
+        "--version-field", metavar="PATH",
+        help="version field path to adopt (default: adopt only when "
+             "exactly one known candidate is present in every sample)")
+    version_group.add_argument(
+        "--no-version", action="store_true",
+        help="do not infer a version field")
+    p_schema.add_argument("--unknown-keys", default=None,
+                          choices=("warn", "error", "ignore"),
+                          help="unknown_keys mode for the inferred "
+                               "schema (default warn)")
+    p_schema.set_defaults(func=cmd_init_schema)
 
     p_rules = sub.add_parser("init-rules",
                              help="print or write a migration rules "
                                   "template")
     p_rules.add_argument("path", nargs="?")
     p_rules.set_defaults(func=cmd_init(RULES_TEMPLATE))
+
+    p_config = sub.add_parser("init-config",
+                              help="print or write a config template")
+    p_config.add_argument("path", nargs="?")
+    p_config.set_defaults(func=cmd_init(CONFIG_TEMPLATE))
+
+    p_completion = sub.add_parser(
+        "completion", help="print a shell completion script")
+    p_completion.add_argument("shell", choices=COMPLETION_SHELLS)
+    p_completion.set_defaults(func=cmd_completion)
     return parser
 
 
@@ -1839,11 +4415,25 @@ def main(argv=None):
     if not getattr(args, "func", None):
         parser.print_help()
         return 2
-    if getattr(args, "max_file_mb", None) is not None:
-        value = args.max_file_mb
-        if not math.isfinite(value) or value <= 0:
-            parser.error("--max-file-mb must be a positive number")
     try:
+        apply_config(args)
+        if getattr(args, "max_file_mb", None) is not None:
+            value = args.max_file_mb
+            if not math.isfinite(value) or value <= 0:
+                parser.error("--max-file-mb must be a positive number")
+        if getattr(args, "max_total_mb", None) is not None:
+            value = args.max_total_mb
+            if not math.isfinite(value) or value <= 0:
+                parser.error("--max-total-mb must be a positive number")
+        if getattr(args, "max_files", None) is not None \
+                and args.max_files <= 0:
+            parser.error("--max-files must be a positive integer")
+        if getattr(args, "top", None) is not None and args.top < 0:
+            parser.error("--top must be zero or a positive integer")
+        if getattr(args, "max_changes", None) is not None \
+                and args.max_changes < 0:
+            parser.error("--max-changes must be zero or a positive "
+                         "integer")
         return args.func(args)
     except UsageError as exc:
         print("error: %s" % exc, file=sys.stderr)

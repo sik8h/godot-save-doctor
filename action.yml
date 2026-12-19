@@ -5,17 +5,33 @@ author: sik8h
 inputs:
   paths:
     description: >-
-      Save file paths to check, separated by whitespace. Glob patterns are
-      not expanded, and paths containing spaces are not supported here.
+      Save file and/or directory paths to check, separated by whitespace.
+      Directories are scanned recursively for save files. Glob patterns
+      are not expanded, and paths containing spaces are not supported
+      here.
     required: true
   schema:
     description: Optional path to a schema JSON file for schema checks.
     required: false
     default: ""
   fail-on:
-    description: "Severity that fails the check: error, warning, or never."
+    description: >-
+      Severity that fails the check: error, warning, or never. Leave empty
+      to use the config file value, or the tool default (error).
     required: false
-    default: error
+    default: ""
+  baseline:
+    description: >-
+      Optional path to a baseline JSON file; known findings recorded in it
+      are suppressed and counted in the summary.
+    required: false
+    default: ""
+  config:
+    description: >-
+      Optional path to a config JSON file. Explicit inputs above take
+      precedence over values from the config file.
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -35,14 +51,25 @@ runs:
         GSD_PATHS: ${{ inputs.paths }}
         GSD_SCHEMA: ${{ inputs.schema }}
         GSD_FAIL_ON: ${{ inputs.fail-on }}
+        GSD_BASELINE: ${{ inputs.baseline }}
+        GSD_CONFIG: ${{ inputs.config }}
         GSD_SCRIPT: ${{ github.action_path }}/godot_save_doctor.py
       run: |
         set -f
         # Intentional word splitting for the whitespace-separated paths.
         # shellcheck disable=SC2206
         paths=($GSD_PATHS)
-        args=(check "${paths[@]}" --fail-on "$GSD_FAIL_ON")
+        args=(check "${paths[@]}" --format github)
+        if [ -n "$GSD_FAIL_ON" ]; then
+          args+=(--fail-on "$GSD_FAIL_ON")
+        fi
         if [ -n "$GSD_SCHEMA" ]; then
           args+=(--schema "$GSD_SCHEMA")
+        fi
+        if [ -n "$GSD_BASELINE" ]; then
+          args+=(--baseline "$GSD_BASELINE")
+        fi
+        if [ -n "$GSD_CONFIG" ]; then
+          args+=(--config "$GSD_CONFIG")
         fi
         python "$GSD_SCRIPT" "${args[@]}"

@@ -6,6 +6,7 @@ public behaviour (commands, exit codes, JSON report shape) rather than
 the implementation.
 """
 
+import hashlib
 import json
 import os
 import subprocess
@@ -146,7 +147,7 @@ class TestMeta(DoctorTestCase):
     def test_version(self):
         proc = run_cli("--version")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("0.1.0", proc.stdout)
+        self.assertIn("0.2.0", proc.stdout)
 
     def test_help_lists_commands(self):
         proc = run_cli("--help")
@@ -219,6 +220,43 @@ class TestCheckJson(DoctorTestCase):
         proc, report = self.check_json(path)
         self.assertIn(proc.returncode, (0, 1))
         self.assertTrue(self.findings(report))
+
+    def test_depth_boundary_100_passes_101_fails(self):
+        ok = self.write("ok.json", "[" * 100 + "]" * 100)
+        proc, report = self.check_json(ok)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        deep = self.write("deep.json", "[" * 101 + "]" * 101)
+        proc, report = self.check_json(deep)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("GSD010",
+                      [f["code"] for f in self.findings(report)])
+
+    def test_brackets_inside_strings_do_not_count_as_depth(self):
+        path = self.write_json(
+            "save.json", {"note": "[" * 200 + "{" * 200 + "]" * 200})
+        proc, report = self.check_json(path)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("GSD010",
+                         [f["code"] for f in self.findings(report)])
+
+    def test_escaped_quote_keeps_brackets_inside_string(self):
+        # The \" escape must not end the string, so the brackets after it
+        # are still string content, not nesting.
+        path = self.write("save.json", '{"note": "a\\" ' + "[" * 200 + '"}')
+        proc, report = self.check_json(path)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("GSD010",
+                         [f["code"] for f in self.findings(report)])
+
+    def test_unterminated_string_brackets_are_not_depth(self):
+        # Truncated save: brackets after the opening quote are string
+        # content, so this is a syntax error, not a depth error.
+        path = self.write("save.json", '{"note": "' + "[" * 200)
+        proc, report = self.check_json(path)
+        self.assertEqual(proc.returncode, 1)
+        codes = [f["code"] for f in self.findings(report)]
+        self.assertIn("GSD007", codes)
+        self.assertNotIn("GSD010", codes)
 
     def test_empty_file_reported(self):
         path = self.write("save.json", "")
@@ -795,6 +833,229 @@ class TestInitTemplates(DoctorTestCase):
         self.assertEqual(out.read_text(encoding="utf-8"), "keep me")
 
 
+class TestInitSchemaInference(DoctorTestCase):
+    def infer(self, *args):
+        proc = run_cli("init-schema", *args)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return proc, json.loads(proc.stdout)
+
+    def test_single_json_structure_only_no_values_copied(self):
+        secret = "SECRET-TOKEN-9f27-do-not-print"
+        save = dict(VALID_SAVE)
+        save["player"] = {"name": secret, "hp": 80}
+        path = self.write_json("save.json", save)
+        proc, schema = self.infer("--from", path)
+        self.assertEqual(schema["root_type"], "object")
+        self.assertEqual(schema["version"],
+                         {"path": "version", "expected": 2})
+        self.assertEqual(schema["fields"]["coins"],
+                         {"type": "integer", "required": True})
+        self.assertEqual(schema["fields"]["player.hp"]["type"], "integer")
+        self.assertEqual(schema["fields"]["settings.volume"]["type"],
+                         "number")
+        self.assertNotIn("version", schema["fields"])
+        self.assertEqual(schema["unknown_keys"], "warn")
+        self.assertEqual(schema["known_keys"], sorted(schema["known_keys"]))
+        self.assertEqual(list(schema["fields"]), sorted(schema["fields"]))
+        for leaked in (secret, "Ada", "story", "150", "potion"):
+            self.assertNotIn(leaked, proc.stdout)
+            self.assertNotIn(leaked, proc.stderr)
+        for spec in schema["fields"].values():
+            self.assertEqual(set(spec), {"type", "required"})
+        self.assertIn("draft", proc.stderr)
+
+    def test_multi_sample_merge_required_types_and_version_range(self):
+        first = self.write_json("a.json", {
+            "version": 1, "hp": 80, "mode": "story",
+            "opt": {"x": 1}, "mixed": "text"})
+        second = self.write_json("b.json", {
+            "version": 3, "hp": 80.5, "mode": "hard", "mixed": 7})
+        _proc, schema = self.infer("--from", first, "--from", second)
+        self.assertEqual(schema["version"],
+                         {"path": "version", "min": 1, "max": 3})
+        self.assertEqual(schema["fields"]["hp"],
+                         {"type": "number", "required": True})
+        self.assertEqual(schema["fields"]["opt"],
+                         {"type": "object", "required": False})
+        self.assertEqual(schema["fields"]["opt.x"],
+                         {"type": "integer", "required": False})
+        self.assertEqual(schema["fields"]["mixed"]["type"], "any")
+        self.assertNotIn("enum", json.dumps(schema))
+        self.assertNotIn("story", json.dumps(schema))
+
+    def test_root_scalar_and_mixed_roots(self):
+        scalar = self.write_json("scalar.json", [1, 2])
+        _proc, schema = self.infer("--from", scalar)
+        self.assertEqual(schema["root_type"], "array")
+        self.assertEqual(schema["fields"], {})
+        self.assertEqual(schema["known_keys"], [])
+        obj = self.write_json("obj.json", {"version": 1})
+        proc, schema = self.infer("--from", scalar, "--from", obj)
+        self.assertEqual(schema["root_type"], "any")
+        self.assertEqual(schema["fields"], {})
+        self.assertIn("different root types", proc.stderr)
+
+    def test_config_and_tres_paths_and_variant_any(self):
+        cfg = self.write("settings.cfg", VALID_CFG)
+        _proc, schema = self.infer("--from", cfg)
+        self.assertEqual(schema["version"],
+                         {"path": "meta.version", "expected": 2})
+        self.assertEqual(schema["known_keys"],
+                         ["meta", "player", "settings"])
+        self.assertEqual(schema["fields"]["player.position"]["type"],
+                         "any")
+        self.assertEqual(schema["fields"]["player.stats.wins"]["type"],
+                         "integer")
+        tres = self.write("player.tres", VALID_TRES)
+        _proc, schema = self.infer("--from", tres)
+        self.assertEqual(schema["version"],
+                         {"path": "resource.version", "expected": 2})
+        self.assertIn("player_name", schema["known_keys"])
+        self.assertNotIn("resource", schema["known_keys"])
+        self.assertEqual(schema["fields"]["resource.script"]["type"],
+                         "any")
+        self.assertNotIn("1_abcd", json.dumps(schema))
+
+    def test_dynamic_keys_collapse_and_dot_keys_skipped(self):
+        items = {"item-%03d-secret" % i: {"count": i}
+                 for i in range(80)}
+        save = {"version": 1, "items": items,
+                "a.b": {"hidden": 1}, "plain": True}
+        path = self.write_json("save.json", save)
+        proc, schema = self.infer("--from", path)
+        self.assertEqual(schema["fields"]["items"],
+                         {"type": "object", "required": True})
+        self.assertFalse(any(k.startswith("items.")
+                             for k in schema["fields"]))
+        self.assertNotIn("item-000-secret", proc.stdout)
+        self.assertNotIn("a.b", schema["fields"])
+        self.assertIn("collapsed", proc.stderr)
+        self.assertIn("skipped", proc.stderr)
+
+    def test_version_candidates_explicit_and_disabled(self):
+        path = self.write_json("save.json", {
+            "version": 2, "save_version": 5, "hp": 1})
+        proc, schema = self.infer("--from", path)
+        self.assertNotIn("version", schema)
+        self.assertIn("version", schema["fields"])
+        self.assertIn("candidates", proc.stderr)
+        _proc, schema = self.infer("--from", path,
+                                   "--version-field", "save_version")
+        self.assertEqual(schema["version"],
+                         {"path": "save_version", "expected": 5})
+        single = self.write_json("single.json", {"version": 2})
+        _proc, schema = self.infer("--from", single, "--no-version")
+        self.assertNotIn("version", schema)
+        proc = run_cli("init-schema", "--from", single,
+                       "--version-field", "missing")
+        self.assertEqual(proc.returncode, 2)
+        proc = run_cli("init-schema", "--from", single,
+                       "--version-field", "version", "--no-version")
+        self.assertEqual(proc.returncode, 2)
+
+    def test_rejects_unclean_mixed_and_directory_samples(self):
+        good = self.write_json("good.json", VALID_SAVE)
+        cases = [
+            ("broken.json", "{broken"),
+            ("dup.json", '{"version": 2, "version": 2}'),
+            ("bom.json", b"\xef\xbb\xbf{\"version\": 2}"),
+        ]
+        for name, content in cases:
+            bad = self.write(name, content)
+            out = self.dir / ("out-" + name)
+            proc = run_cli("init-schema", out, "--from", bad)
+            self.assertEqual(proc.returncode, 2, name)
+            self.assertFalse(out.exists(), name)
+        cfg = self.write("settings.cfg", VALID_CFG)
+        proc = run_cli("init-schema", "--from", good, "--from", cfg)
+        self.assertEqual(proc.returncode, 2)
+        proc = run_cli("init-schema", "--from", self.dir)
+        self.assertEqual(proc.returncode, 2)
+        proc = run_cli("init-schema", "--from", self.dir / "nope.json")
+        self.assertEqual(proc.returncode, 2)
+        proc = run_cli("init-schema", "--unknown-keys", "error")
+        self.assertEqual(proc.returncode, 2)
+
+    def test_checksum_mismatch_rejected_unless_off(self):
+        path = self.write_json("save.json", VALID_SAVE)
+        self.write("save.json.sha256", "0" * 64 + "  save.json\n")
+        proc = run_cli("init-schema", "--from", path)
+        self.assertEqual(proc.returncode, 2)
+        self.assertNotIn("0" * 64, proc.stderr)
+        proc, _schema = self.infer("--from", path, "--checksum", "off")
+        self.assertEqual(proc.returncode, 0)
+
+    def test_output_refuses_sample_links_and_overwrite(self):
+        path = self.write_json("save.json", VALID_SAVE)
+        before = path.read_bytes()
+        proc = run_cli("init-schema", path, "--from", path)
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(path.read_bytes(), before)
+        hard = self.dir / "hard.json"
+        try:
+            os.link(path, hard)
+        except OSError:
+            hard = None
+        if hard is not None:
+            proc = run_cli("init-schema", hard, "--from", path)
+            self.assertEqual(proc.returncode, 2)
+            self.assertEqual(path.read_bytes(), before)
+        out = self.dir / "schema.json"
+        proc = run_cli("init-schema", out, "--from", path)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        json.loads(out.read_text(encoding="utf-8"))
+        proc = run_cli("init-schema", out, "--from", path)
+        self.assertEqual(proc.returncode, 2)
+
+    def test_unknown_keys_option_backup_suffix_and_determinism(self):
+        path = self.write_json("save.json.bak", VALID_SAVE)
+        first, schema = self.infer("--from", path,
+                                   "--unknown-keys", "error")
+        second, _schema = self.infer("--from", path,
+                                     "--unknown-keys", "error")
+        self.assertEqual(schema["unknown_keys"], "error")
+        self.assertEqual(first.stdout, second.stdout)
+
+    def test_inferred_schema_checks_samples_clean(self):
+        first = self.write_json("a.json", VALID_SAVE)
+        second_save = dict(VALID_SAVE)
+        second_save["coins"] = 200
+        second = self.write_json("b.json", second_save)
+        out = self.dir / "inferred.json"
+        proc = run_cli("init-schema", out, "--from", first,
+                       "--from", second)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = run_cli("check", "--schema", out, first, second)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_sample_and_field_limits(self):
+        path = self.write_json("save.json", VALID_SAVE)
+        args = []
+        for _ in range(101):
+            args += ["--from", path]
+        proc = run_cli("init-schema", *args)
+        self.assertEqual(proc.returncode, 2)
+        big = {"version": 1}
+        for parent in range(32):
+            big["group%02d" % parent] = {
+                "field%02d" % i: i for i in range(64)}
+        big_path = self.write_json("big.json", big)
+        proc = run_cli("init-schema", "--from", big_path)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("too many fields", proc.stderr)
+
+    def test_completion_covers_inference_options(self):
+        for shell in ("bash", "zsh", "fish"):
+            proc = run_cli("completion", shell)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            words = ("-l from", "-l version-field", "-l no-version",
+                     "-l unknown-keys") if shell == "fish" else (
+                         "--from", "--version-field", "--no-version",
+                         "--unknown-keys")
+            for word in words + ("warn error ignore",):
+                self.assertIn(word, proc.stdout, shell)
+
+
 class TestExamples(DoctorTestCase):
     def test_example_v2_passes_schema(self):
         proc = run_cli("check", "--schema", EXAMPLE / "schema.json",
@@ -824,6 +1085,1667 @@ class TestExamples(DoctorTestCase):
         proc = run_cli("triage", EXAMPLE / "corrupted.json",
                        EXAMPLE / "save_backup.json.bak")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+
+class TestGithubFormat(DoctorTestCase):
+    def test_error_annotation_with_line_and_title(self):
+        path = self.write("save.json", '{\n  "version": 2,\n  "coins": 15')
+        proc = run_cli("check", "--format", "github", path)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("::error file=%s,line=" % path, proc.stdout)
+        self.assertIn(",title=GSD", proc.stdout)
+        self.assertIn("summary: 1 file(s), 1 error(s)", proc.stdout)
+
+    def test_clean_file_has_no_annotations(self):
+        path = self.write_json("save.json", VALID_SAVE)
+        proc = run_cli("check", "--format", "github", path)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("::error", proc.stdout)
+        self.assertNotIn("::warning", proc.stdout)
+        self.assertIn("summary: 1 file(s), 0 error(s)", proc.stdout)
+
+    def test_warning_annotation_and_fail_on(self):
+        path = self.write("save.json", '{"version": 2, "version": 2}')
+        proc = run_cli("check", "--format", "github", path)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("::warning file=%s" % path, proc.stdout)
+        proc = run_cli("check", "--format", "github",
+                       "--fail-on", "warning", path)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+
+    def test_annotation_escapes_path_and_hides_values(self):
+        secret = "SECRET-TOKEN-9f27-do-not-print"
+        save = dict(VALID_SAVE)
+        save["player"] = {"name": secret, "hp": "not-a-number"}
+        path = self.write_json("weird,name:save.json", save)
+        schema = self.write_json("schema.json", SCHEMA)
+        proc = run_cli("check", "--format", "github",
+                       "--schema", schema, path)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertNotIn(secret, proc.stdout)
+        self.assertIn("weird%2Cname%3Asave.json", proc.stdout)
+        self.assertIn("(key player.hp)", proc.stdout)
+
+    def test_github_format_only_for_check(self):
+        path = self.write_json("save.json", VALID_SAVE)
+        proc = run_cli("triage", "--format", "github", path)
+        self.assertEqual(proc.returncode, 2)
+
+
+class TestSarifFormat(DoctorTestCase):
+    def check_sarif(self, *args):
+        proc = run_cli("check", "--format", "sarif", *args)
+        return proc, json.loads(proc.stdout)
+
+    def run0(self, report):
+        return report["runs"][0]
+
+    def test_corrupted_json_rule_level_line(self):
+        path = self.write("save.json", '{\n  "version": 2,\n  "coins": 15')
+        proc, report = self.check_sarif(path)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertEqual(report["version"], "2.1.0")
+        run = self.run0(report)
+        self.assertEqual(run["tool"]["driver"]["name"], "godot-save-doctor")
+        result = run["results"][0]
+        self.assertEqual(result["level"], "error")
+        self.assertTrue(result["ruleId"].startswith("GSD"))
+        rule = run["tool"]["driver"]["rules"][result["ruleIndex"]]
+        self.assertEqual(rule["id"], result["ruleId"])
+        self.assertEqual(rule["defaultConfiguration"]["level"], "error")
+        region = result["locations"][0]["physicalLocation"]["region"]
+        self.assertGreaterEqual(region["startLine"], 1)
+        self.assertEqual(run["properties"]["summary"]["errors"], 1)
+
+    def test_clean_file_empty_results_and_rules(self):
+        path = self.write_json("save.json", VALID_SAVE)
+        proc, report = self.check_sarif(path)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        run = self.run0(report)
+        self.assertEqual(run["results"], [])
+        self.assertEqual(run["tool"]["driver"]["rules"], [])
+
+    def test_warning_level_and_fail_on(self):
+        path = self.write("save.json", '{"version": 2, "version": 2}')
+        proc, report = self.check_sarif(path)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.run0(report)["results"][0]["level"],
+                         "warning")
+        proc = run_cli("check", "--format", "sarif",
+                       "--fail-on", "warning", path)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+
+    def test_schema_key_in_message_and_properties_no_values(self):
+        secret = "SECRET-TOKEN-9f27-do-not-print"
+        save = dict(VALID_SAVE)
+        save["player"] = {"name": secret, "hp": "not-a-number"}
+        path = self.write_json("save.json", save)
+        schema = self.write_json("schema.json", SCHEMA)
+        proc, report = self.check_sarif("--schema", schema, path)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertNotIn(secret, proc.stdout)
+        hits = [r for r in self.run0(report)["results"]
+                if r["properties"]["key"] == "player.hp"]
+        self.assertTrue(hits)
+        self.assertIn("(key player.hp)", hits[0]["message"]["text"])
+
+    def test_same_code_one_rule_distinct_fingerprints(self):
+        path = self.write_json("save.json", {"version": 2})
+        schema = self.write_json("schema.json", {
+            "fields": {"alpha": {"type": "integer"},
+                       "beta": {"type": "integer"}}})
+        proc, report = self.check_sarif("--schema", schema, path)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        run = self.run0(report)
+        results = [r for r in run["results"] if r["ruleId"] == "GSD020"]
+        self.assertEqual(len(results), 2)
+        rules = [r for r in run["tool"]["driver"]["rules"]
+                 if r["id"] == "GSD020"]
+        self.assertEqual(len(rules), 1)
+        self.assertEqual(results[0]["ruleIndex"], results[1]["ruleIndex"])
+        fps = [r["partialFingerprints"]["godotSaveDoctor/v1"]
+               for r in results]
+        self.assertNotEqual(fps[0], fps[1])
+
+    def test_same_code_same_key_fingerprints_differ_by_sequence(self):
+        path = self.write("settings.cfg",
+                          "[s]\na=1\na=2\na=3\n")
+        proc, report = self.check_sarif(path)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        results = [r for r in self.run0(report)["results"]
+                   if r["ruleId"] == "GSD013"]
+        self.assertEqual(len(results), 2)
+        self.assertEqual({r["properties"]["key"] for r in results},
+                         {"s.a"})
+        fps = [r["partialFingerprints"]["godotSaveDoctor/v1"]
+               for r in results]
+        self.assertNotEqual(fps[0], fps[1])
+
+    def test_line_less_finding_start_line_one(self):
+        path = self.write_json("save.json", {"version": 2})
+        schema = self.write_json("schema.json", {
+            "fields": {"alpha": {"type": "integer"}}})
+        proc, report = self.check_sarif("--schema", schema, path)
+        result = self.run0(report)["results"][0]
+        region = result["locations"][0]["physicalLocation"]["region"]
+        self.assertEqual(region["startLine"], 1)
+        self.assertNotIn("startColumn", region)
+
+    def test_uri_percent_encoded(self):
+        path = self.write("my save,\ud55c\uad6d.json", '{"version": 2,')
+        proc, report = self.check_sarif(path)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        uri = (self.run0(report)["results"][0]["locations"][0]
+               ["physicalLocation"]["artifactLocation"]["uri"])
+        self.assertIn("%20", uri)
+        self.assertIn("%2C", uri)
+        self.assertNotIn(" ", uri)
+        self.assertNotIn(",", uri)
+
+    def test_absolute_path_under_cwd_becomes_relative(self):
+        path = self.write("save.json", '{"version": 2,')
+        proc = subprocess.run(
+            [sys.executable, str(CLI), "check", "--format", "sarif",
+             str(path)], capture_output=True, text=True, timeout=60,
+            cwd=str(self.dir))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        report = json.loads(proc.stdout)
+        uri = (self.run0(report)["results"][0]["locations"][0]
+               ["physicalLocation"]["artifactLocation"]["uri"])
+        self.assertEqual(uri, "save.json")
+        self.assertEqual(
+            self.run0(report)["properties"]["summary"]["files"], 1)
+
+    def test_sarif_format_only_for_check(self):
+        path = self.write_json("save.json", VALID_SAVE)
+        proc = run_cli("triage", "--format", "sarif", path)
+        self.assertEqual(proc.returncode, 2)
+        rules = self.write_json("rules.json", {"operations": []})
+        proc = run_cli("migrate", "--format", "sarif",
+                       "--rules", rules, path)
+        self.assertEqual(proc.returncode, 2)
+
+    def test_completion_offers_sarif_for_check_only(self):
+        for shell in ("bash", "zsh", "fish"):
+            proc = run_cli("completion", shell)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("sarif", proc.stdout, shell)
+        proc = run_cli("completion", "fish")
+        self.assertEqual(proc.stdout.count("sarif"), 1)
+
+    def test_multiple_files_order_and_rule_dedup(self):
+        first = self.write("a.json", '{"version": 2,')
+        second = self.write("b.json", '{"version": 2, "version": 2}')
+        third = self.write("c.json", '{"version": 2,')
+        proc, report = self.check_sarif(first, second, third)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        run = self.run0(report)
+        uris = [r["locations"][0]["physicalLocation"]
+                ["artifactLocation"]["uri"] for r in run["results"]]
+        self.assertTrue(uris[0].endswith("a.json"), uris)
+        self.assertTrue(uris[-1].endswith("c.json"), uris)
+        ids = [r["id"] for r in run["tool"]["driver"]["rules"]]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual(run["properties"]["summary"]["files"], 3)
+
+
+class TestCompletion(DoctorTestCase):
+    def test_bash_completion(self):
+        proc = run_cli("completion", "bash")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("complete -o default -F _godot_save_doctor "
+                      "godot-save-doctor", proc.stdout)
+        for word in ("check", "migrate", "triage", "init-schema",
+                     "init-rules", "completion", "--fail-on",
+                     "text json github sarif html"):
+            self.assertIn(word, proc.stdout)
+
+    def test_zsh_completion(self):
+        proc = run_cli("completion", "zsh")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(proc.stdout.startswith("#compdef "
+                                               "godot-save-doctor"))
+        self.assertIn("_godot_save_doctor", proc.stdout)
+        self.assertIn("text json github sarif html", proc.stdout)
+
+    def test_fish_completion(self):
+        proc = run_cli("completion", "fish")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("complete -c godot-save-doctor", proc.stdout)
+        self.assertIn("__fish_seen_subcommand_from check", proc.stdout)
+        self.assertIn("-a 'text json github sarif html'", proc.stdout)
+
+    def test_unknown_shell_is_usage_error(self):
+        proc = run_cli("completion", "tcsh")
+        self.assertEqual(proc.returncode, 2)
+
+    def test_missing_shell_is_usage_error(self):
+        proc = run_cli("completion")
+        self.assertEqual(proc.returncode, 2)
+
+
+class TestChecksum(DoctorTestCase):
+    def sidecar(self, path, algo="sha256", digest=None, style="coreutils"):
+        if digest is None:
+            digest = hashlib.new(algo, path.read_bytes()).hexdigest()
+        if style == "coreutils":
+            content = "%s  %s\n" % (digest, path.name)
+        elif style == "binary":
+            content = "%s *%s\n" % (digest, path.name)
+        else:
+            content = digest + "\n"
+        return self.write(path.name + "." + algo, content), digest
+
+    def test_matching_sha256_passes_and_reports_status(self):
+        path = self.write_json("save.json", VALID_SAVE)
+        _, digest = self.sidecar(path)
+        proc, report = self.check_json(path)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        checksum = report["files"][0]["checksum"]
+        self.assertEqual(checksum["status"], "match")
+        self.assertEqual(checksum["sidecars"][0]["algorithm"], "sha256")
+        self.assertNotIn(digest, proc.stdout)
+
+    def test_bare_and_binary_marker_sidecars_match(self):
+        for style in ("bare", "binary"):
+            path = self.write_json("save_%s.json" % style, VALID_SAVE)
+            self.sidecar(path, style=style)
+            proc, report = self.check_json(path)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(report["files"][0]["checksum"]["status"],
+                             "match")
+
+    def test_mismatch_is_gsd035_error_without_digest(self):
+        path = self.write_json("save.json", VALID_SAVE)
+        wrong = "0" * 64
+        self.sidecar(path, digest=wrong)
+        proc, report = self.check_json(path)
+        self.assertEqual(proc.returncode, 1)
+        findings = self.findings(report)
+        self.assertEqual([f["code"] for f in findings], ["GSD035"])
+        self.assertEqual(findings[0]["severity"], "error")
+        self.assertIn("stale", findings[0]["message"])
+        self.assertEqual(report["files"][0]["checksum"]["status"],
+                         "mismatch")
+        self.assertNotIn(wrong, proc.stdout)
+        actual = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.assertNotIn(actual, proc.stdout)
+
+    def test_absent_sidecar_is_not_a_finding(self):
+        path = self.write_json("save.json", VALID_SAVE)
+        proc, report = self.check_json(path)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.findings(report), [])
+        self.assertEqual(report["files"][0]["checksum"],
+                         {"status": "absent", "sidecars": []})
+
+    def test_extension_replaced_sidecar_is_ignored(self):
+        path = self.write_json("save.json", VALID_SAVE)
+        self.write("save.sha256", "0" * 64 + "  save.json\n")
+        proc, report = self.check_json(path)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(report["files"][0]["checksum"]["status"],
+                         "absent")
+
+    def test_backup_uses_only_its_own_sidecar(self):
+        backup = self.write_json("save.json.bak", VALID_SAVE)
+        # The main save's sidecar must not be applied to the backup.
+        self.write("save.json.sha256", "0" * 64 + "  save.json\n")
+        proc, report = self.check_json(backup)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(report["files"][0]["checksum"]["status"],
+                         "absent")
+        self.sidecar(backup, digest="0" * 64)
+        proc, report = self.check_json(backup)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual([f["code"] for f in self.findings(report)],
+                         ["GSD035"])
+
+    def test_malformed_sidecar_is_gsd036_warning(self):
+        path = self.write_json("save.json", VALID_SAVE)
+        self.write("save.json.sha256", "not a checksum\n")
+        proc, report = self.check_json(path)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        findings = self.findings(report)
+        self.assertEqual([f["code"] for f in findings], ["GSD036"])
+        self.assertEqual(findings[0]["severity"], "warning")
+        self.assertEqual(report["files"][0]["checksum"]["status"],
+                         "malformed")
+
+    def test_oversized_sidecar_is_gsd037_warning(self):
+        path = self.write_json("save.json", VALID_SAVE)
+        self.write("save.json.sha256", "a" * (64 * 1024 + 1))
+        proc, report = self.check_json(path)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual([f["code"] for f in self.findings(report)],
+                         ["GSD037"])
+        self.assertEqual(report["files"][0]["checksum"]["status"],
+                         "unreadable")
+
+    def test_both_sidecars_are_verified(self):
+        path = self.write_json("save.json", VALID_SAVE)
+        self.sidecar(path, "sha256")
+        self.sidecar(path, "md5", digest="0" * 32)
+        proc, report = self.check_json(path)
+        self.assertEqual(proc.returncode, 1)
+        checksum = report["files"][0]["checksum"]
+        self.assertEqual(checksum["status"], "mismatch")
+        self.assertEqual(
+            [(s["algorithm"], s["status"]) for s in checksum["sidecars"]],
+            [("sha256", "match"), ("md5", "mismatch")])
+
+    def test_checksum_off_skips_sidecars(self):
+        path = self.write_json("save.json", VALID_SAVE)
+        self.sidecar(path, digest="0" * 64)
+        proc, report = self.check_json("--checksum", "off", path)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.findings(report), [])
+        self.assertEqual(report["files"][0]["checksum"]["status"], "off")
+
+    def test_bom_bytes_are_hashed_as_on_disk(self):
+        raw = b"\xef\xbb\xbf" + json.dumps(VALID_SAVE).encode("utf-8")
+        path = self.write("save.json", raw)
+        self.sidecar(path)
+        proc, report = self.check_json(path)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(report["files"][0]["checksum"]["status"],
+                         "match")
+        self.assertEqual([f["code"] for f in self.findings(report)],
+                         ["GSD004"])
+
+    def test_triage_mismatch_blocks_viable_and_loses_ties(self):
+        good = self.write_json("good.json", VALID_SAVE)
+        self.sidecar(good)
+        stale = self.write_json("stale.json", VALID_SAVE)
+        self.sidecar(stale, digest="0" * 64)
+        now = time.time()
+        # Same score and mtime: checksum status breaks the tie, and the
+        # mismatching candidate cannot be viable despite its score.
+        os.utime(good, (now, now))
+        os.utime(stale, (now, now))
+        proc = run_cli("triage", "--format", "json", stale, good)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        candidates = json.loads(proc.stdout)["candidates"]
+        self.assertEqual(candidates[0]["path"], str(good))
+        self.assertEqual(candidates[0]["verdict"], "viable")
+        self.assertEqual(candidates[1]["verdict"], "questionable")
+        self.assertEqual(candidates[1]["checksum"]["status"],
+                         "mismatch")
+        self.assertIn("checksum mismatch with sidecar (+0)",
+                      candidates[1]["reasons"])
+
+    def test_migrate_shows_mismatch_but_writes_no_sidecar(self):
+        source = self.write_json("save.json", V1_SAVE)
+        self.sidecar(source, digest="0" * 64)
+        rules = self.write_json("rules.json", RULES)
+        out = self.dir / "save_v2.json"
+        proc = run_cli("migrate", source, "--rules", rules,
+                       "--output", out)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("GSD035", proc.stdout)
+        self.assertTrue(out.exists())
+        self.assertFalse((self.dir / "save_v2.json.sha256").exists())
+        self.assertFalse((self.dir / "save_v2.json.md5").exists())
+
+    def test_example_sidecar_matches(self):
+        proc, report = self.check_json(EXAMPLE / "save_v2.json")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(report["files"][0]["checksum"]["status"],
+                         "match")
+
+
+class TestHtmlFormat(DoctorTestCase):
+    def check_html(self, *args):
+        return run_cli("check", "--format", "html", *args)
+
+    def triage_html(self, *args):
+        return run_cli("triage", "--format", "html", *args)
+
+    def test_clean_check_report_shell(self):
+        path = self.write_json("save.json", VALID_SAVE)
+        proc = self.check_html(path)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue(proc.stdout.startswith("<!DOCTYPE html>"))
+        self.assertIn('name="viewport"', proc.stdout)
+        self.assertIn("Content-Security-Policy", proc.stdout)
+        self.assertIn("default-src 'none'", proc.stdout)
+        self.assertIn("No findings.", proc.stdout)
+        self.assertIn("godot-save-doctor check report", proc.stdout)
+
+    def test_corrupted_check_shows_finding_and_summary(self):
+        path = self.write("save.json", '{\n  "version": 2,\n  "coins": 15')
+        proc = self.check_html(path)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("GSD007", proc.stdout)
+        self.assertIn('data-label="Line"', proc.stdout)
+        proc = run_cli("check", "--format", "html",
+                       "--fail-on", "never", path)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("GSD007", proc.stdout)
+
+    def test_xss_in_filename_and_key_is_escaped(self):
+        path = self.write_json("<script>alert(1)</script>.json",
+                               {"version": 2})
+        schema = self.write_json("schema.json", {
+            "fields": {"<script>key</script>": {"type": "integer"}}})
+        proc = self.check_html("--schema", schema, path)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertNotIn("<script>alert", proc.stdout)
+        self.assertNotIn("<script>key", proc.stdout)
+        self.assertIn("&lt;script&gt;", proc.stdout)
+
+    def test_values_never_printed_check_and_triage(self):
+        secret = "SECRET-TOKEN-9f27-do-not-print"
+        save = dict(VALID_SAVE)
+        save["player"] = {"name": secret, "hp": "not-a-number"}
+        path = self.write_json("save.json", save)
+        schema = self.write_json("schema.json", SCHEMA)
+        proc = self.check_html("--schema", schema, path)
+        self.assertNotIn(secret, proc.stdout)
+        self.assertIn("player.hp", proc.stdout)
+        proc = self.triage_html("--schema", schema, path)
+        self.assertNotIn(secret, proc.stdout)
+        self.assertIn("player.hp", proc.stdout)
+
+    def test_no_external_resources_or_scripts(self):
+        path = self.write_json("save.json", VALID_SAVE)
+        for proc in (self.check_html(path), self.triage_html(path)):
+            self.assertNotIn("http://", proc.stdout)
+            self.assertNotIn("https://", proc.stdout)
+            self.assertNotIn("<script", proc.stdout)
+            self.assertNotIn("<link", proc.stdout)
+            self.assertNotIn("src=", proc.stdout)
+            self.assertNotIn("@import", proc.stdout)
+            self.assertNotIn("url(", proc.stdout)
+
+    def test_dark_print_mobile_css_present(self):
+        path = self.write_json("save.json", VALID_SAVE)
+        proc = self.check_html(path)
+        self.assertIn("prefers-color-scheme:dark", proc.stdout)
+        self.assertIn("@media print", proc.stdout)
+        self.assertIn("overflow-wrap:anywhere", proc.stdout)
+        self.assertIn("@media (max-width:40rem)", proc.stdout)
+        self.assertIn("attr(data-label)", proc.stdout)
+        self.assertIn("color-scheme:light dark", proc.stdout)
+
+    def test_triage_recommended_candidate(self):
+        good = self.write_json("save.json", VALID_SAVE)
+        bad = self.write("save.json.bak", '{"version": 2,')
+        proc = self.triage_html(good, bad)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("Recommended candidate:", proc.stdout)
+        self.assertIn("viable", proc.stdout)
+        self.assertIn("triage does not modify or restore files",
+                      proc.stdout)
+        self.assertIn("#1", proc.stdout)
+        self.assertIn("score:", proc.stdout)
+
+    def test_triage_no_usable_candidate(self):
+        bad = self.write("save.json", '{"version": 2,')
+        proc = self.triage_html(bad)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("No usable recovery candidate found", proc.stdout)
+        self.assertIn("unusable", proc.stdout)
+
+    def test_checksum_status_shown_digest_hidden(self):
+        path = self.write_json("save.json", VALID_SAVE)
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.write("save.json.sha256", "%s  save.json\n" % digest)
+        proc = self.check_html(path)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("checksum: match", proc.stdout)
+        self.assertIn("save.json.sha256", proc.stdout)
+        self.assertNotIn(digest, proc.stdout)
+        self.write("save.json.sha256", "%s  save.json\n" % ("0" * 64))
+        proc = self.check_html(path)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("checksum: mismatch", proc.stdout)
+        self.assertNotIn("0" * 64, proc.stdout)
+
+    def test_migrate_html_is_usage_error(self):
+        path = self.write_json("save.json", V1_SAVE)
+        rules = self.write_json("rules.json", RULES)
+        proc = run_cli("migrate", "--format", "html",
+                       "--rules", rules, path)
+        self.assertEqual(proc.returncode, 2)
+
+    def test_completion_offers_html_for_check_and_triage(self):
+        for shell in ("bash", "zsh", "fish"):
+            proc = run_cli("completion", shell)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("text json github sarif html", proc.stdout,
+                          shell)
+            self.assertIn("text json html", proc.stdout, shell)
+        proc = run_cli("completion", "fish")
+        # check + triage lines carry html; the migrate line must not.
+        migrate_lines = [line for line in proc.stdout.splitlines()
+                         if "__fish_seen_subcommand_from migrate' -l format"
+                         in line]
+        self.assertEqual(len(migrate_lines), 1)
+        for line in migrate_lines:
+            self.assertNotIn("html", line)
+
+    def test_deterministic_output(self):
+        path = self.write("save.json", '{"version": 2,')
+        first = self.check_html(path)
+        second = self.check_html(path)
+        self.assertEqual(first.stdout, second.stdout)
+        first = self.triage_html(path)
+        second = self.triage_html(path)
+        self.assertEqual(first.stdout, second.stdout)
+
+    def test_multiple_files_order_and_long_korean_path(self):
+        first = self.write("a.json", '{"version": 2,')
+        second = self.write_json(
+            "긴-한국어-경로-세이브-파일-이름이-아주-긴-경우.json",
+            VALID_SAVE)
+        proc = self.check_html(first, second)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertLess(proc.stdout.index("a.json"),
+                        proc.stdout.index("긴-한국어"))
+        self.assertIn("No findings.", proc.stdout)
+
+
+class TestBaseline(DoctorTestCase):
+    SECRET = "SECRET-TOKEN-9f27-do-not-print"
+
+    def run_cwd(self, *args):
+        return subprocess.run(
+            [sys.executable, str(CLI), *[str(a) for a in args]],
+            capture_output=True, text=True, timeout=60, cwd=self.dir)
+
+    def bad_save(self, name="save.json", hp=-1):
+        save = json.loads(json.dumps(VALID_SAVE))
+        save["player"]["hp"] = hp
+        save["player"]["name"] = self.SECRET
+        return self.write_json(name, save)
+
+    def schema_file(self, unknown="warn"):
+        schema = json.loads(json.dumps(SCHEMA))
+        schema["unknown_keys"] = unknown
+        return self.write_json("schema.json", schema)
+
+    def write_baseline(self, save, schema, name="base.json"):
+        base = self.dir / name
+        proc = run_cli("check", save, "--schema", schema,
+                       "--write-baseline", base)
+        return proc, base
+
+    def test_roundtrip_suppresses_and_write_exit_is_active(self):
+        save, schema = self.bad_save(), self.schema_file()
+        proc, base = self.write_baseline(save, schema)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("note: wrote", proc.stderr)
+        data = json.loads(base.read_text(encoding="utf-8"))
+        self.assertEqual(data["tool"], "godot-save-doctor")
+        self.assertEqual(data["findings"], [{
+            "path": str(save), "code": "GSD022", "key": "player.hp",
+            "severity": "error"}])
+        self.assertNotIn(self.SECRET, base.read_text(encoding="utf-8"))
+        proc, report = self.check_json(
+            save, "--schema", schema, "--baseline", base)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(report["summary"]["suppressed"], 1)
+        self.assertEqual(report["summary"]["errors"], 0)
+        self.assertEqual(self.findings(report), [])
+        self.assertEqual(report["files"][0]["suppressed"][0]["code"],
+                         "GSD022")
+        self.assertNotIn(self.SECRET, proc.stdout)
+
+    def test_new_finding_stays_active(self):
+        save, schema = self.bad_save(), self.schema_file()
+        _proc, base = self.write_baseline(save, schema)
+        save = self.bad_save(hp=-2)
+        data = json.loads(save.read_text(encoding="utf-8"))
+        data["coins"] = -5
+        save.write_text(json.dumps(data), encoding="utf-8")
+        proc, report = self.check_json(
+            save, "--schema", schema, "--baseline", base)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual([f["key"] for f in self.findings(report)],
+                         ["coins"])
+        self.assertEqual(report["summary"]["suppressed"], 1)
+
+    def test_line_move_still_suppressed(self):
+        save = self.write("dup.json", '{"a": 1, "a": 2}')
+        base = self.dir / "base.json"
+        proc = run_cli("check", save, "--write-baseline", base)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        save.write_text('\n\n\n{"a": 1, "a": 2}', encoding="utf-8")
+        proc = run_cli("check", save, "--baseline", base,
+                       "--fail-on", "warning")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("1 suppressed (baseline)", proc.stdout)
+
+    def test_multiset_one_entry_suppresses_one(self):
+        save = self.write("dup.cfg", "[s]\nx=1\nx=2\nx=3\n")
+        base = self.write_json("base.json", {
+            "tool": "godot-save-doctor", "version": "0.1.0",
+            "findings": [{"path": str(save), "code": "GSD013",
+                          "key": "s.x", "severity": "warning"}]})
+        proc, report = self.check_json(save, "--baseline", base)
+        self.assertEqual(len(self.findings(report)), 1)
+        self.assertEqual(report["summary"]["suppressed"], 1)
+        self.assertEqual(report["summary"]["warnings"], 1)
+
+    def test_severity_escalation_reappears_not_stale(self):
+        save = self.write_json("save.json", dict(VALID_SAVE, extra=1))
+        base = self.dir / "base.json"
+        proc = run_cli("check", save, "--schema", self.schema_file("warn"),
+                       "--write-baseline", base)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        proc, report = self.check_json(
+            save, "--schema", self.schema_file("error"),
+            "--baseline", base)
+        self.assertEqual(proc.returncode, 1)
+        codes = [f["code"] for f in self.findings(report)]
+        self.assertIn("GSD024", codes)
+        self.assertNotIn("GSD038", codes)
+        self.assertEqual(report["summary"]["suppressed"], 0)
+
+    def test_stale_entry_gsd038_and_regeneration_excludes_it(self):
+        save, schema = self.bad_save(), self.schema_file()
+        _proc, base = self.write_baseline(save, schema)
+        good = self.write_json("save.json", VALID_SAVE)
+        proc, report = self.check_json(
+            good, "--schema", schema, "--baseline", base)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(report["summary"]["infos"], 1)
+        self.assertEqual(report["summary"]["files"], 1)
+        stale = [f for entry in report["files"]
+                 for f in entry["findings"] if f["code"] == "GSD038"]
+        self.assertEqual(len(stale), 1)
+        self.assertEqual(stale[0]["severity"], "info")
+        proc = run_cli("check", good, "--schema", schema,
+                       "--baseline", base, "--write-baseline", base)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("note: overwrote", proc.stderr)
+        data = json.loads(base.read_text(encoding="utf-8"))
+        self.assertEqual(data["findings"], [])
+
+    def test_invalid_baseline_is_usage_error(self):
+        save = self.write_json("save.json", VALID_SAVE)
+        cases = [
+            self.dir / "missing.json",
+            self.write("bad.json", "{not json"),
+            self.write_json("tool.json", {
+                "tool": "other", "version": "0.1.0", "findings": []}),
+            self.write_json("sev.json", {
+                "tool": "godot-save-doctor", "version": "0.1.0",
+                "findings": [{"path": "x", "code": "GSD001", "key": "",
+                              "severity": "fatal"}]}),
+            self.write_json("extra.json", {
+                "tool": "godot-save-doctor", "version": "0.1.0",
+                "findings": [], "surprise": True}),
+            self.write_json("shape.json", {
+                "tool": "godot-save-doctor", "version": "0.1.0",
+                "findings": [{"path": "x", "code": "GSD001"}]}),
+        ]
+        for base in cases:
+            proc = run_cli("check", save, "--baseline", base)
+            self.assertEqual(proc.returncode, 2, (base, proc.stdout))
+
+    def test_write_baseline_refuses_input_schema_and_hardlink(self):
+        save, schema = self.bad_save(), self.schema_file()
+        before = save.read_bytes()
+        for target in (save, schema):
+            proc = run_cli("check", save, "--schema", schema,
+                           "--write-baseline", target)
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        link = self.dir / "link.json"
+        os.link(save, link)
+        proc = run_cli("check", save, "--schema", schema,
+                       "--write-baseline", link)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(save.read_bytes(), before)
+
+    def test_absolute_invocation_matches_relative_baseline(self):
+        save, schema = self.bad_save(), self.schema_file()
+        proc = self.run_cwd("check", "save.json", "--schema",
+                            "schema.json", "--write-baseline", "base.json")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        data = json.loads((self.dir / "base.json").read_text(
+            encoding="utf-8"))
+        self.assertEqual(data["findings"][0]["path"], "save.json")
+        proc = self.run_cwd("check", save, "--schema", schema,
+                            "--baseline", "base.json")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("1 suppressed (baseline)", proc.stdout)
+
+    def test_all_formats_show_suppressed_count(self):
+        save, schema = self.bad_save(), self.schema_file()
+        _proc, base = self.write_baseline(save, schema)
+        proc = run_cli("check", save, "--schema", schema,
+                       "--baseline", base, "--format", "github")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("::error", proc.stdout)
+        self.assertIn("1 suppressed (baseline)", proc.stdout)
+        proc = run_cli("check", save, "--schema", schema,
+                       "--baseline", base, "--format", "html")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("suppressed (baseline)", proc.stdout)
+        self.assertIn('<details class="suppressed">', proc.stdout)
+        self.assertIn("details.suppressed:not([open])", proc.stdout)
+        self.assertNotIn(self.SECRET, proc.stdout)
+        proc = run_cli("check", save, "--schema", schema,
+                       "--baseline", base, "--format", "sarif")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        run = json.loads(proc.stdout)["runs"][0]
+        self.assertEqual(run["properties"]["summary"]["suppressed"], 1)
+        self.assertEqual(run["results"][0]["suppressions"], [{
+            "kind": "external", "status": "accepted",
+            "justification":
+                "Suppressed by the godot-save-doctor baseline."}])
+        self.assertNotIn(self.SECRET, proc.stdout)
+
+    def test_sarif_fingerprint_stable_with_baseline(self):
+        save, schema = self.bad_save(), self.schema_file()
+        _proc, base = self.write_baseline(save, schema)
+        prints = []
+        for extra in ([], ["--baseline", base]):
+            proc = run_cli("check", save, "--schema", schema,
+                           "--format", "sarif", *extra)
+            result = json.loads(proc.stdout)["runs"][0]["results"][0]
+            prints.append(
+                result["partialFingerprints"]["godotSaveDoctor/v1"])
+        self.assertEqual(prints[0], prints[1])
+
+    def test_checksum_mismatch_baseline_hides_digest(self):
+        save = self.write_json("save.json", VALID_SAVE)
+        digest = "0" * 64
+        self.write("save.json.sha256", "%s  save.json\n" % digest)
+        base = self.dir / "base.json"
+        proc = run_cli("check", save, "--write-baseline", base)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertNotIn(digest, base.read_text(encoding="utf-8"))
+        proc = run_cli("check", save, "--baseline", base)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn(digest, proc.stdout)
+        self.assertIn("1 suppressed (baseline)", proc.stdout)
+
+    def test_completion_check_only_and_other_commands_reject(self):
+        for shell in ("bash", "zsh", "fish"):
+            proc = run_cli("completion", shell)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(
+                "--baseline" in proc.stdout
+                or "-l baseline" in proc.stdout, shell)
+            self.assertTrue(
+                "--write-baseline" in proc.stdout
+                or "-l write-baseline" in proc.stdout, shell)
+        proc = run_cli("completion", "fish")
+        for command in ("migrate", "triage"):
+            lines = [line for line in proc.stdout.splitlines()
+                     if "__fish_seen_subcommand_from %s'" % command in line
+                     and "baseline" in line]
+            self.assertEqual(lines, [], command)
+        save = self.write_json("save.json", VALID_SAVE)
+        rules = self.write_json("rules.json", RULES)
+        base = self.dir / "base.json"
+        self.assertEqual(run_cli(
+            "triage", save, "--baseline", base).returncode, 2)
+        self.assertEqual(run_cli(
+            "migrate", save, "--rules", rules,
+            "--baseline", base).returncode, 2)
+
+    def test_unused_baseline_regression_shape(self):
+        save, schema = self.bad_save(), self.schema_file()
+        proc, report = self.check_json(save, "--schema", schema)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(report["summary"]["suppressed"], 0)
+        self.assertEqual(report["files"][0]["suppressed"], [])
+        proc = run_cli("check", save, "--schema", schema)
+        self.assertNotIn("suppressed", proc.stdout)
+        proc = run_cli("check", save, "--schema", schema,
+                       "--format", "github")
+        self.assertNotIn("suppressed", proc.stdout)
+
+class TestConfig(DoctorTestCase):
+    def config(self, obj, name="cfg/doctor.json"):
+        return self.write_json(name, obj)
+
+    def test_config_applies_and_relative_schema(self):
+        self.write_json("cfg/schema.json", SCHEMA)
+        save = self.write_json("save.json", VALID_SAVE)
+        cfg = self.config({"schema": "schema.json", "format": "json",
+                           "fail_on": "warning"})
+        proc = run_cli("check", "--config", cfg, save)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["command"], "check")
+
+    def test_cli_wins_over_config(self):
+        save = self.write("save.json", "{broken")
+        cfg = self.config({"format": "json", "fail_on": "never"})
+        proc = run_cli("check", "--config", cfg, "--format", "text",
+                       "--fail-on", "error", save)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("PROBLEMS", proc.stdout)
+
+    def test_unknown_and_wrong_command_keys_rejected(self):
+        save = self.write_json("save.json", VALID_SAVE)
+        for obj, cmd in (({"nope": 1}, "check"),
+                         ({"fail_on": "never"}, "triage"),
+                         ({"schema": "s.json"}, "migrate"),
+                         ({"output": "x.json"}, "migrate"),
+                         ({"write_baseline": "b.json"}, "check")):
+            cfg = self.config(obj)
+            proc = run_cli(cmd, "--config", cfg, save)
+            self.assertEqual(proc.returncode, 2, (obj, proc.stdout))
+            self.assertIn("not valid for", proc.stderr)
+
+    def test_type_errors_rejected(self):
+        save = self.write_json("save.json", VALID_SAVE)
+        for obj in ({"format": "yaml"}, {"max_file_mb": "16"},
+                    {"max_file_mb": True}, {"max_file_mb": 0},
+                    {"max_file_mb": -1}, {"schema": 3},
+                    {"checksum": "sha256"}, {"input_format": "xml"}):
+            cfg = self.config(obj)
+            proc = run_cli("check", "--config", cfg, save)
+            self.assertEqual(proc.returncode, 2, (obj, proc.stdout))
+        for raw in ("[1, 2]", "{broken"):
+            cfg = self.write("cfg/doctor.json", raw)
+            proc = run_cli("check", "--config", cfg, save)
+            self.assertEqual(proc.returncode, 2, raw)
+        proc = run_cli("check", "--config", self.dir / "missing.json",
+                       save)
+        self.assertEqual(proc.returncode, 2)
+
+    def test_migrate_rules_from_config_relative(self):
+        self.write_json("cfg/rules.json", RULES)
+        save = self.write_json("save.json", V1_SAVE)
+        cfg = self.config({"rules": "rules.json", "format": "json"})
+        proc = run_cli("migrate", "--config", cfg, save)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue(json.loads(proc.stdout)["preview"])
+        proc = run_cli("migrate", save)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--rules is required", proc.stderr)
+
+    def test_triage_and_checksum_from_config(self):
+        save = self.write_json("save.json", VALID_SAVE)
+        self.write("save.json.sha256", "0" * 64 + "  save.json\n")
+        cfg = self.config({"checksum": "off"})
+        proc = run_cli("triage", "--config", cfg, save)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("viable", proc.stdout)
+        cfg = self.config({"checksum": "auto"})
+        proc = run_cli("check", "--config", cfg, save)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("GSD035", proc.stdout)
+
+    def test_baseline_from_config_relative(self):
+        save = self.write("save.json", "{broken")
+        base = self.dir / "cfg" / "base.json"
+        base.parent.mkdir(parents=True, exist_ok=True)
+        proc = run_cli("check", save, "--write-baseline", base)
+        self.assertEqual(proc.returncode, 1)
+        cfg = self.config({"baseline": "base.json"})
+        proc = run_cli("check", "--config", cfg, save)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("1 suppressed (baseline)", proc.stdout)
+
+    def test_init_config_stdout_file_and_no_overwrite(self):
+        proc = run_cli("init-config")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        template = json.loads(proc.stdout)
+        self.assertEqual(template["checksum"], "auto")
+        out = self.dir / "doctor.json"
+        proc = run_cli("init-config", out)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        save = self.write_json("save.json", VALID_SAVE)
+        for cmd in ("check", "triage"):
+            proc = run_cli(cmd, "--config", out, save)
+            self.assertEqual(proc.returncode, 0,
+                             cmd + proc.stdout + proc.stderr)
+        proc = run_cli("init-config", out)
+        self.assertEqual(proc.returncode, 2)
+
+    def test_config_value_not_printed(self):
+        secret = "SECRET-TOKEN-9f27-do-not-print"
+        save = dict(VALID_SAVE)
+        save["player"] = {"name": secret, "hp": "not-a-number"}
+        path = self.write_json("save.json", save)
+        self.write_json("cfg/schema.json", SCHEMA)
+        cfg = self.config({"schema": "schema.json", "format": "json"})
+        proc = run_cli("check", "--config", cfg, path)
+        self.assertNotIn(secret, proc.stdout + proc.stderr)
+
+    def test_completion_includes_config(self):
+        for shell in ("bash", "zsh", "fish"):
+            proc = run_cli("completion", shell)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("init-config", proc.stdout, shell)
+            self.assertIn("config", proc.stdout, shell)
+
+
+class TestDirectoryScan(DoctorTestCase):
+    def paths(self, report):
+        return [item["path"] for item in report["files"]]
+
+    def names(self, report):
+        return [Path(p).name for p in self.paths(report)]
+
+    def test_recursive_discovery_and_summary(self):
+        root = self.dir / "saves"
+        self.write_json("saves/save.json", VALID_SAVE)
+        self.write_json("saves/slots/a.JSON", VALID_SAVE)
+        self.write("saves/slots/settings.Cfg", VALID_CFG)
+        self.write("saves/deep/player.TRES", VALID_TRES)
+        self.write_json("saves/save.json.bak", VALID_SAVE)
+        self.write("saves/save.cfg.old", VALID_CFG)
+        self.write_json("saves/save.json.corrupt.bak", VALID_SAVE)
+        self.write_json("saves/save.json.bak.tmp", VALID_SAVE)
+        proc, report = self.check_json(root)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(report["summary"]["files"], 8)
+        self.assertEqual(report["summary"]["directories_scanned"], 1)
+        self.assertEqual(report["summary"]["discovered_files"], 8)
+        self.assertEqual(report["summary"]["skipped_symlinks"], 0)
+        # Deterministic order: relative-path components, case-folded.
+        rel = [Path(p).relative_to(root).as_posix()
+               for p in self.paths(report)]
+        self.assertEqual(rel, sorted(
+            rel, key=lambda r: tuple((part.casefold(), part)
+                                     for part in r.split("/"))))
+
+    def test_unsupported_and_sidecars_skipped_in_scan(self):
+        root = self.dir / "saves"
+        self.write_json("saves/save.json", VALID_SAVE)
+        for name in ("save.res", "save.scn", "save.import", "save.uid",
+                     "save", "save.bak", "save.json.sha256",
+                     "save.json.md5", "notes.txt"):
+            self.write("saves/" + name, "x")
+        proc, report = self.check_json(root)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.names(report), ["save.json"])
+        # Explicitly naming an unsupported file still reports GSD006.
+        proc, report = self.check_json(root / "save.res")
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(self.findings(report)[0]["code"], "GSD006")
+
+    def test_input_format_narrows_discovery(self):
+        root = self.dir / "saves"
+        self.write_json("saves/save.json", VALID_SAVE)
+        self.write_json("saves/save.json.bak", VALID_SAVE)
+        self.write("saves/settings.cfg", VALID_CFG)
+        self.write("saves/player.tres", VALID_TRES)
+        proc, report = self.check_json("--input-format", "json", root)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(sorted(self.names(report)),
+                         ["save.json", "save.json.bak"])
+
+    def test_hidden_and_vcs_dirs_excluded(self):
+        root = self.dir / "saves"
+        self.write_json("saves/save.json", VALID_SAVE)
+        self.write_json("saves/.hidden.json", VALID_SAVE)
+        self.write_json("saves/.secret/inner.json", VALID_SAVE)
+        for skip in (".godot", ".git", ".hg", ".svn"):
+            self.write_json("saves/%s/inner.json" % skip, VALID_SAVE)
+        proc, report = self.check_json(root)
+        self.assertEqual(self.names(report), ["save.json"])
+        proc, report = self.check_json("--include-hidden", root)
+        self.assertEqual(sorted(self.names(report)),
+                         [".hidden.json", "inner.json", "save.json"])
+        # An explicitly named hidden/.godot root is scanned.
+        proc, report = self.check_json(root / ".godot")
+        self.assertEqual(self.names(report), ["inner.json"])
+        proc, report = self.check_json(root / ".secret")
+        self.assertEqual(self.names(report), ["inner.json"])
+
+    def test_symlinks_not_followed_but_root_link_ok(self):
+        root = self.dir / "saves"
+        target = self.write_json("saves/save.json", VALID_SAVE)
+        outside = self.write_json("outside.json", VALID_SAVE)
+        try:
+            os.symlink(outside, root / "link.json")
+            os.symlink(self.dir, root / "linkdir")
+            link_root = self.dir / "linkroot"
+            os.symlink(root, link_root)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable")
+        proc, report = self.check_json(root)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.names(report), ["save.json"])
+        self.assertEqual(report["summary"]["skipped_symlinks"], 2)
+        proc, report = self.check_json(link_root)
+        self.assertEqual(self.names(report), ["save.json"])
+        self.assertTrue(self.paths(report)[0].startswith(str(link_root)))
+        self.assertTrue(target.exists())
+
+    def test_special_files_skipped(self):
+        root = self.dir / "saves"
+        self.write_json("saves/save.json", VALID_SAVE)
+        fifo = root / "pipe.json"
+        try:
+            os.mkfifo(fifo)
+        except (OSError, AttributeError, NotImplementedError):
+            self.skipTest("mkfifo unavailable")
+        proc, report = self.check_json(root)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.names(report), ["save.json"])
+
+    def test_mixed_inputs_order_and_dedupe(self):
+        root = self.dir / "saves"
+        first = self.write_json("first.json", VALID_SAVE)
+        inside = self.write_json("saves/a.json", VALID_SAVE)
+        self.write_json("saves/b.json", VALID_SAVE)
+        last = self.write_json("last.json", VALID_SAVE)
+        proc, report = self.check_json(first, root, inside, last, root)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.names(report),
+                         ["first.json", "a.json", "b.json", "last.json"])
+        self.assertEqual(report["summary"]["directories_scanned"], 2)
+        self.assertEqual(report["summary"]["discovered_files"], 2)
+        # Explicit-only duplicates keep historical behaviour.
+        proc, report = self.check_json(first, first)
+        self.assertEqual(report["summary"]["files"], 2)
+        self.assertNotIn("discovered_files", report["summary"])
+
+    def test_empty_or_missing_directory_is_usage_error(self):
+        (self.dir / "empty").mkdir()
+        self.write("only/notes.txt", "x")
+        for target in (self.dir / "empty", self.dir / "only",
+                       self.dir / "missing"):
+            proc = run_cli("check", target)
+            self.assertEqual(proc.returncode, 2, target)
+            self.assertEqual(proc.stdout, "")
+        proc = run_cli("check", self.dir / "empty")
+        self.assertIn("no supported save files", proc.stderr)
+
+    def test_unreadable_subdir_and_depth_limit(self):
+        root = self.dir / "saves"
+        self.write_json("saves/save.json", VALID_SAVE)
+        locked = root / "locked"
+        self.write_json("saves/locked/inner.json", VALID_SAVE)
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            locked.chmod(0)
+            try:
+                proc = run_cli("check", root)
+                self.assertEqual(proc.returncode, 2)
+                self.assertEqual(proc.stdout, "")
+            finally:
+                locked.chmod(0o755)
+        deep = self.dir / "deep"
+        path = deep
+        for _ in range(65):
+            path = path / "d"
+        path.mkdir(parents=True)
+        (path / "save.json").write_text(json.dumps(VALID_SAVE),
+                                        encoding="utf-8")
+        proc = run_cli("check", deep)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("deeper than 64", proc.stderr)
+
+    def test_exclude_patterns(self):
+        root = self.dir / "saves"
+        self.write_json("saves/save.json", VALID_SAVE)
+        self.write("saves/settings.cfg", VALID_CFG)
+        self.write("saves/sub/settings2.cfg", VALID_CFG)
+        self.write_json("saves/cache/old.json", VALID_SAVE)
+        self.write_json("saves/slots/old/a.json", VALID_SAVE)
+        self.write_json("saves/slots/new/b.json", VALID_SAVE)
+        proc, report = self.check_json(
+            "--exclude", "settings*.cfg", "--exclude", "cache/**",
+            "--exclude", "slots/old/*", root)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(sorted(self.names(report)),
+                         ["b.json", "save.json"])
+        proc = run_cli("check", "--exclude", "!save.json", root)
+        self.assertEqual(proc.returncode, 2)
+
+    def test_protected_files_auto_excluded(self):
+        root = self.dir / "saves"
+        self.write_json("saves/save.json", VALID_SAVE)
+        schema = self.write_json("saves/schema.json", SCHEMA)
+        proc, report = self.check_json("--schema", schema, root)
+        self.assertEqual(self.names(report), ["save.json"])
+        config = self.write_json("saves/doctor.json",
+                                 {"format": "json"})
+        proc = run_cli("check", "--config", config, root)
+        report = json.loads(proc.stdout)
+        self.assertNotIn("doctor.json", self.names(report))
+        baseline = self.write_json("saves/baseline.json", {
+            "tool": "godot-save-doctor", "version": "0.1.0",
+            "findings": []})
+        proc, report = self.check_json("--baseline", baseline, root)
+        self.assertNotIn("baseline.json", self.names(report))
+        # Explicitly naming the schema keeps it as an input.
+        proc, report = self.check_json(schema, root)
+        self.assertIn("schema.json", self.names(report))
+
+    def test_write_baseline_inside_scanned_dir(self):
+        root = self.dir / "saves"
+        self.write("saves/save.json", "{broken")
+        baseline = root / "baseline.json"
+        proc = run_cli("check", root, "--write-baseline", baseline)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertTrue(baseline.exists())
+        # Regeneration: existing baseline in the scan dir is excluded.
+        proc = run_cli("check", root, "--baseline", baseline,
+                       "--write-baseline", baseline)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        # Explicitly naming the write target as input is refused.
+        proc = run_cli("check", baseline, root,
+                       "--write-baseline", baseline)
+        self.assertEqual(proc.returncode, 2)
+
+    def test_max_files_and_total_limits(self):
+        root = self.dir / "saves"
+        for idx in range(3):
+            self.write_json("saves/save%d.json" % idx, VALID_SAVE)
+        proc = run_cli("check", "--max-files", "2", root)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--max-files", proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        proc = run_cli("check", "--max-total-mb", "0.000001", root)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--max-total-mb", proc.stderr)
+        for bad in (("--max-files", "0"), ("--max-files", "-1"),
+                    ("--max-total-mb", "0"), ("--max-total-mb", "nan")):
+            proc = run_cli("check", bad[0], bad[1], root)
+            self.assertEqual(proc.returncode, 2, bad)
+
+    def test_check_formats_with_directory(self):
+        root = self.dir / "saves"
+        self.write("saves/save.json", "{broken")
+        proc = run_cli("check", "--format", "github", root)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("1 discovered in directories", proc.stdout)
+        proc = run_cli("check", "--format", "sarif", root)
+        sarif = json.loads(proc.stdout)
+        summary = sarif["runs"][0]["properties"]["summary"]
+        self.assertEqual(summary["discovered_files"], 1)
+        proc = run_cli("check", "--format", "html", root)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("discovered in directories", proc.stdout)
+        proc = run_cli("check", root)
+        self.assertIn("1 discovered in directories", proc.stdout)
+
+    def test_triage_directory_bak_beats_corrupt(self):
+        root = self.dir / "saves"
+        corrupt = self.write("saves/save.json", '{"version": 2, "player": ')
+        backup = self.write_json("saves/save.json.bak", VALID_SAVE)
+        now = time.time()
+        os.utime(backup, (now - 3600, now - 3600))
+        os.utime(corrupt, (now, now))
+        proc = run_cli("triage", "--format", "json", root)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(Path(report["candidates"][0]["path"]).name,
+                         "save.json.bak")
+        self.assertEqual(report["summary"]["candidates_total"], 2)
+        self.assertEqual(report["summary"]["discovered_files"], 2)
+        self.assertEqual(report["summary"]["files"], 2)
+
+    def test_triage_top_limits_display_not_judgement(self):
+        root = self.dir / "saves"
+        for idx in range(55):
+            self.write_json("saves/save%02d.json" % idx, VALID_SAVE)
+        proc = run_cli("triage", "--format", "json", root)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["summary"]["candidates_total"], 55)
+        self.assertEqual(report["summary"]["candidates_shown"], 50)
+        self.assertEqual(report["summary"]["candidates_omitted"], 5)
+        self.assertEqual(len(report["candidates"]), 50)
+        self.assertEqual(len(report["files"]), 50)
+        self.assertEqual(report["summary"]["files"], 55)
+        proc = run_cli("triage", "--format", "json", "--top", "0", root)
+        report = json.loads(proc.stdout)
+        self.assertEqual(len(report["candidates"]), 55)
+        proc = run_cli("triage", "--top", "2", root)
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("showing 2 of 55 candidates", proc.stdout)
+        # Judgement uses all candidates: the only viable one is hidden
+        # behind --top 1 by score order? All are viable here, so use a
+        # corrupt majority plus one good file instead.
+        root2 = self.dir / "mixed"
+        for idx in range(3):
+            self.write("mixed/bad%d.json" % idx, "{broken")
+        self.write_json("mixed/good.json", VALID_SAVE)
+        proc = run_cli("triage", "--top", "1", root2)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("recommended candidate", proc.stdout)
+        proc = run_cli("triage", "--top", "-1", root2)
+        self.assertEqual(proc.returncode, 2)
+
+    def test_config_scan_keys_and_cli_override(self):
+        root = self.dir / "saves"
+        self.write_json("saves/save.json", VALID_SAVE)
+        self.write("saves/settings.cfg", VALID_CFG)
+        self.write_json("saves/.hidden.json", VALID_SAVE)
+        cfg = self.write_json("doctor.json", {
+            "exclude": ["settings.cfg"], "include_hidden": True,
+            "max_files": 10, "max_total_mb": 10, "format": "json"})
+        proc = run_cli("check", "--config", cfg, root)
+        report = json.loads(proc.stdout)
+        self.assertEqual(sorted(self.names(report)),
+                         [".hidden.json", "save.json"])
+        # CLI --exclude replaces the config list.
+        proc = run_cli("check", "--config", cfg, "--exclude",
+                       ".hidden.json", root)
+        report = json.loads(proc.stdout)
+        self.assertEqual(sorted(self.names(report)),
+                         ["save.json", "settings.cfg"])
+        cfg = self.write_json("doctor2.json", {"top": 1})
+        proc = run_cli("triage", "--config", cfg, "--format", "json",
+                       root)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["summary"]["candidates_shown"], 1)
+        # Wrong-command and type errors exit 2.
+        for obj, cmd in (({"exclude": []}, "migrate"),
+                         ({"top": 1}, "check"),
+                         ({"exclude": "x"}, "check"),
+                         ({"include_hidden": "yes"}, "check"),
+                         ({"max_files": 0}, "check"),
+                         ({"max_files": True}, "check"),
+                         ({"top": -1}, "triage")):
+            bad = self.write_json("bad.json", obj)
+            proc = run_cli(cmd, "--config", bad, root)
+            self.assertEqual(proc.returncode, 2, (obj, proc.stdout))
+
+    def test_migrate_directory_and_scan_options_rejected(self):
+        root = self.dir / "saves"
+        self.write_json("saves/save.json", V1_SAVE)
+        rules = self.write_json("rules.json", RULES)
+        proc = run_cli("migrate", "--rules", rules, root)
+        self.assertEqual(proc.returncode, 2)
+        for option in ("--exclude", "--max-files", "--top"):
+            proc = run_cli("migrate", "--rules", rules, option, "x",
+                           root / "save.json")
+            self.assertEqual(proc.returncode, 2, option)
+        proc = run_cli("check", "--top", "1", root)
+        self.assertEqual(proc.returncode, 2)
+
+    def test_scan_never_modifies_and_hides_values(self):
+        root = self.dir / "saves"
+        secret = "SECRET-TOKEN-9f27-do-not-print"
+        save = dict(VALID_SAVE)
+        save["player"] = {"name": secret, "hp": "not-a-number"}
+        path = self.write_json("saves/save.json", save)
+        schema = self.write_json("schema.json", SCHEMA)
+        before = hashlib.sha256(path.read_bytes()).hexdigest()
+        for fmt in ("text", "json", "github", "sarif", "html"):
+            proc = run_cli("check", "--format", fmt, "--schema",
+                           schema, root)
+            self.assertNotIn(secret, proc.stdout + proc.stderr, fmt)
+        proc = run_cli("triage", "--schema", schema, root)
+        self.assertNotIn(secret, proc.stdout + proc.stderr)
+        self.assertEqual(
+            hashlib.sha256(path.read_bytes()).hexdigest(), before)
+
+    def test_completion_scan_options(self):
+        for shell in ("bash", "zsh"):
+            proc = run_cli("completion", shell)
+            for word in ("--exclude", "--include-hidden",
+                         "--max-files", "--max-total-mb", "--top"):
+                self.assertIn(word, proc.stdout, (shell, word))
+        proc = run_cli("completion", "fish")
+        for word in ("-l exclude", "-l include-hidden", "-l max-files",
+                     "-l max-total-mb", "-l top"):
+            self.assertIn(word, proc.stdout, word)
+        # --top belongs to triage only in fish completion lines.
+        top_lines = [line for line in proc.stdout.splitlines()
+                     if "-l top" in line]
+        self.assertTrue(top_lines)
+        self.assertTrue(all("triage" in line for line in top_lines))
+
+
+class TestDiff(DoctorTestCase):
+    def diff_json(self, *args):
+        proc = run_cli("diff", "--format", "json", *args)
+        return proc, json.loads(proc.stdout)
+
+    def test_identical_and_key_order(self):
+        old = self.write("old.json", '{"a": 1, "b": {"c": [1, 2]}}')
+        new = self.write("new.json", '{"b": {"c": [1, 2]}, "a": 1}')
+        proc, report = self.diff_json(old, new)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue(report["comparable"])
+        self.assertTrue(report["identical"])
+        self.assertEqual(report["changes"], [])
+        self.assertEqual(report["summary"]["unchanged"], 3)
+        proc = run_cli("diff", old, old)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+
+    def test_four_kinds_and_direction(self):
+        old = self.write_json("old.json", {
+            "keep": 1, "gone": True, "hp": 80, "level": "3"})
+        new = self.write_json("new.json", {
+            "keep": 1, "fresh": "x", "hp": 75, "level": 3})
+        proc, report = self.diff_json(old, new)
+        self.assertEqual(proc.returncode, 1)
+        kinds = {c["path"]: c["kind"] for c in report["changes"]}
+        self.assertEqual(kinds, {"fresh": "added", "gone": "removed",
+                                 "hp": "changed",
+                                 "level": "type_changed"})
+        self.assertEqual(report["summary"]["total_changes"], 4)
+        self.assertEqual(report["summary"]["unchanged"], 1)
+        proc, back = self.diff_json(new, old)
+        kinds = {c["path"]: c["kind"] for c in back["changes"]}
+        self.assertEqual(kinds["fresh"], "removed")
+        self.assertEqual(kinds["gone"], "added")
+        proc = run_cli("diff", old, new)
+        for line in ("+ fresh (string)", "- gone (boolean)",
+                     "~ hp (integer)", "! level (string -> integer)"):
+            self.assertIn(line, proc.stdout)
+
+    def test_subtree_folding_and_sizes(self):
+        old = self.write_json("old.json", {"a": 1})
+        new = self.write_json("new.json", {
+            "a": 1, "settings": {"volume": 0.8, "mute": False},
+            "bag": [1, 2, 3]})
+        proc, report = self.diff_json(old, new)
+        self.assertEqual(proc.returncode, 1)
+        by_path = {c["path"]: c for c in report["changes"]}
+        self.assertEqual(set(by_path), {"settings", "bag"})
+        self.assertEqual(by_path["settings"]["new_size"], 2)
+        self.assertEqual(by_path["bag"]["new_size"], 3)
+        self.assertNotIn("settings.volume", by_path)
+
+    def test_null_vs_missing_and_empty_container(self):
+        old = self.write_json("old.json", {"a": None})
+        new = self.write_json("new.json", {"b": {}, "c": []})
+        proc, report = self.diff_json(old, new)
+        kinds = {c["path"]: c["kind"] for c in report["changes"]}
+        self.assertEqual(kinds, {"a": "removed", "b": "added",
+                                 "c": "added"})
+        self.assertEqual(report["summary"]["unchanged"], 0)
+
+    def test_number_semantics(self):
+        old = self.write_json("old.json", {
+            "a": True, "b": 1, "c": 1, "d": -0.0})
+        new = self.write_json("new.json", {
+            "a": 1, "b": 1.0, "c": 1.5, "d": 0.0})
+        proc, report = self.diff_json(old, new)
+        kinds = {c["path"]: c["kind"] for c in report["changes"]}
+        self.assertEqual(kinds, {"a": "type_changed", "c": "changed"})
+        proc, report = self.diff_json("--strict-number-types", old, new)
+        kinds = {c["path"]: c["kind"] for c in report["changes"]}
+        self.assertEqual(kinds["b"], "type_changed")
+        self.assertEqual(kinds["c"], "type_changed")
+
+    def test_arrays_index_based(self):
+        old = self.write_json("old.json", {
+            "items": [{"id": 1}, {"id": 2}], "tail": [1, 2, 3]})
+        new = self.write_json("new.json", {
+            "items": [{"id": 1}, {"id": 9}, {"id": 3}],
+            "tail": [1, 2]})
+        proc, report = self.diff_json(old, new)
+        kinds = {c["path"]: c["kind"] for c in report["changes"]}
+        self.assertEqual(kinds, {"items[1].id": "changed",
+                                 "items[2]": "added",
+                                 "tail[2]": "removed"})
+        seg = [c for c in report["changes"]
+               if c["path"] == "items[1].id"][0]
+        self.assertEqual(seg["path_segments"], ["items", 1, "id"])
+
+    def test_variant_values(self):
+        old = self.write("old.cfg",
+                         "[player]\nposition=Vector2(12, 34)\n")
+        new = self.write("new.cfg",
+                         "[player]\nposition=Vector2(12, 40)\n")
+        proc, report = self.diff_json(old, new)
+        self.assertEqual([c["path"] for c in report["changes"]],
+                         ["player.position[1]"])
+        newer = self.write("newer.cfg",
+                           "[player]\nposition=Vector3(12, 34, 0)\n")
+        proc, report = self.diff_json(old, newer)
+        change = report["changes"][0]
+        self.assertEqual(change["kind"], "type_changed")
+        self.assertEqual(change["old_type"], "variant:Vector2")
+        self.assertEqual(change["new_type"], "variant:Vector3")
+        as_json = self.write_json("pos.json",
+                                  {"player": {"position": [12, 34]}})
+        proc, report = self.diff_json(old, as_json)
+        self.assertEqual(report["changes"][0]["kind"], "type_changed")
+
+    def test_cross_format_alignment(self):
+        cfg = self.write("save.cfg",
+                         "[player]\nname=\"Ada\"\nhp=80\n")
+        js = self.write_json("save.json",
+                             {"player": {"name": "Ada", "hp": 75}})
+        proc, report = self.diff_json(cfg, js)
+        self.assertEqual([c["path"] for c in report["changes"]],
+                         ["player.hp"])
+        tres = self.write("player.tres", VALID_TRES)
+        tres2 = self.write(
+            "player2.tres", VALID_TRES.replace("hp = 80", "hp = 70"))
+        proc, report = self.diff_json(tres, tres2)
+        self.assertEqual([c["path"] for c in report["changes"]],
+                         ["resource.hp"])
+        backup = self.write_json("save.json.bak", VALID_SAVE)
+        current = self.write_json("save.json", dict(VALID_SAVE,
+                                                    coins=200))
+        proc, report = self.diff_json(backup, current)
+        self.assertEqual([c["path"] for c in report["changes"]],
+                         ["coins"])
+        self.assertEqual(report["old"]["format"], "json")
+
+    def test_values_hidden_by_default(self):
+        secret = "SECRET-TOKEN-9f27-do-not-print"
+        old = self.write_json("old.json", {"name": secret, "hp": 80})
+        new = self.write_json("new.json", {"name": "other", "hp": 80})
+        for fmt in ("text", "json"):
+            proc = run_cli("diff", "--format", fmt, old, new)
+            self.assertNotIn(secret, proc.stdout + proc.stderr, fmt)
+            self.assertNotIn("other", proc.stdout, fmt)
+        proc = run_cli("diff", "--show-values", old, new)
+        self.assertIn(secret, proc.stdout)
+        proc, report = self.diff_json("--show-values", old, new)
+        self.assertEqual(report["changes"][0]["old"], secret)
+        self.assertEqual(report["changes"][0]["new"], "other")
+
+    def test_show_values_truncation_and_encoding(self):
+        long_text = "x" * 500
+        old = self.write_json("old.json", {"blob": long_text})
+        new = self.write_json("new.json", {"blob": "y"})
+        proc = run_cli("diff", "--show-values", old, new)
+        self.assertIn("502 chars total", proc.stdout)
+        self.assertNotIn(long_text, proc.stdout)
+        cfg_old = self.write("a.cfg", "[p]\npos=Vector2(1, 2)\n"
+                                      "ratio=nan\n")
+        cfg_new = self.write("b.cfg", "[p]\npos=Vector2(1, 3)\n"
+                                      "ratio=inf\n")
+        proc, report = self.diff_json("--show-values", cfg_old, cfg_new)
+        by_path = {c["path"]: c for c in report["changes"]}
+        self.assertEqual(by_path["p.ratio"]["old"],
+                         {"$number": "NaN"})
+        self.assertEqual(by_path["p.ratio"]["new"],
+                         {"$number": "Infinity"})
+        proc, report = self.diff_json(
+            "--show-values",
+            self.write("c.cfg", "[p]\n"),
+            self.write("d.cfg", "[p]\npos=Vector2(1, 2)\n"))
+        self.assertEqual(report["changes"][0]["new"],
+                         {"$variant": "Vector2", "args": [1, 2]})
+
+    def test_ignore_paths(self):
+        old = self.write_json("old.json", {
+            "player": {"hp": 80, "mp": 10}, "playtime": 100,
+            "items": [1, 2]})
+        new = self.write_json("new.json", {
+            "player": {"hp": 70, "mp": 5}, "playtime": 200,
+            "items": [1, 3]})
+        proc, report = self.diff_json(
+            "--ignore", "playtime", "--ignore", "player.*",
+            "--ignore", "items[1]", old, new)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertTrue(report["identical"])
+        self.assertEqual(report["summary"]["ignored"], 4)
+        proc = run_cli("diff", "--ignore", "player..hp", old, new)
+        self.assertEqual(proc.returncode, 2)
+        proc = run_cli("diff", "--ignore", "", old, new)
+        self.assertEqual(proc.returncode, 2)
+
+    def test_max_changes_and_stat(self):
+        old = self.write_json("old.json",
+                              {"k%d" % i: i for i in range(10)})
+        new = self.write_json("new.json",
+                              {"k%d" % i: i + 100 for i in range(10)})
+        proc, report = self.diff_json("--max-changes", "3", old, new)
+        self.assertEqual(len(report["changes"]), 3)
+        self.assertEqual(report["summary"]["total_changes"], 10)
+        self.assertEqual(report["summary"]["omitted"], 7)
+        proc = run_cli("diff", "--max-changes", "3", old, new)
+        self.assertIn("7 more changes omitted", proc.stdout)
+        proc, report = self.diff_json("--max-changes", "0", old, new)
+        self.assertEqual(len(report["changes"]), 10)
+        proc = run_cli("diff", "--stat", old, new)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(len(proc.stdout.strip().splitlines()), 1)
+        self.assertIn("summary:", proc.stdout)
+        proc = run_cli("diff", "--max-changes", "-1", old, new)
+        self.assertEqual(proc.returncode, 2)
+
+    def test_parse_failure_not_comparable(self):
+        broken = self.write("broken.json", '{"a": 1')
+        good = self.write_json("good.json", {"a": 1})
+        proc, report = self.diff_json(broken, good)
+        self.assertEqual(proc.returncode, 1)
+        self.assertFalse(report["comparable"])
+        self.assertEqual(report["changes"], [])
+        self.assertTrue(report["old"]["findings"])
+        proc = run_cli("diff", "--exit-zero", broken, good)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("not comparable", proc.stdout)
+        proc, report = self.diff_json(broken, broken)
+        self.assertEqual(proc.returncode, 1)
+        self.assertFalse(report["comparable"])
+
+    def test_warnings_still_compare(self):
+        dup = self.write("dup.json", '{"a": 1, "a": 2}')
+        good = self.write_json("good.json", {"a": 2})
+        proc, report = self.diff_json(dup, good)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertTrue(report["identical"])
+        self.assertTrue(report["old"]["findings"])
+
+    def test_checksum_mismatch_shown_not_blocking(self):
+        old = self.write_json("old.json", {"a": 1})
+        new = self.write_json("new.json", {"a": 1})
+        digest = hashlib.sha256(b"not the file").hexdigest()
+        self.write("new.json.sha256", digest + "  new.json\n")
+        proc, report = self.diff_json(old, new)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertEqual(report["new"]["checksum"]["status"],
+                         "mismatch")
+        self.assertNotIn(digest, proc.stdout)
+        codes = [f["code"] for f in report["new"]["findings"]]
+        self.assertIn("GSD035", codes)
+
+    def test_usage_errors(self):
+        good = self.write_json("good.json", {"a": 1})
+        proc = run_cli("diff", self.dir / "missing.json", good)
+        self.assertEqual(proc.returncode, 2)
+        proc = run_cli("diff", self.dir, good)
+        self.assertEqual(proc.returncode, 2)
+        for fmt in ("github", "sarif", "html"):
+            proc = run_cli("diff", "--format", fmt, good, good)
+            self.assertEqual(proc.returncode, 2, fmt)
+        proc = run_cli("diff", good)
+        self.assertEqual(proc.returncode, 2)
+
+    def test_exit_zero(self):
+        old = self.write_json("old.json", {"a": 1})
+        new = self.write_json("new.json", {"a": 2})
+        proc = run_cli("diff", "--exit-zero", old, new)
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("~ a", proc.stdout)
+
+    def test_config_keys_and_show_values_rejected(self):
+        old = self.write_json("old.json", {"a": 1, "playtime": 1})
+        new = self.write_json("new.json", {"a": 2, "playtime": 2})
+        config = self.write_json("config.json", {
+            "format": "json", "ignore": ["playtime"],
+            "max_changes": 5, "exit_zero": True})
+        proc = run_cli("diff", "--config", config, old, new)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual([c["path"] for c in report["changes"]], ["a"])
+        # CLI wins over config.
+        proc = run_cli("diff", "--config", config, "--format", "text",
+                       old, new)
+        self.assertIn("summary:", proc.stdout)
+        bad = self.write_json("bad.json", {"show_values": True})
+        proc = run_cli("diff", "--config", bad, old, new)
+        self.assertEqual(proc.returncode, 2)
+        bad = self.write_json("bad2.json", {"schema": "x.json"})
+        proc = run_cli("diff", "--config", bad, old, new)
+        self.assertEqual(proc.returncode, 2)
+        bad = self.write_json("bad3.json", {"ignore": "playtime"})
+        proc = run_cli("diff", "--config", bad, old, new)
+        self.assertEqual(proc.returncode, 2)
+
+    def test_input_format_overrides(self):
+        old = self.write("old.dat", '{"a": 1}')
+        new = self.write("new.dat", '{"a": 2}')
+        proc = run_cli("diff", old, new)
+        self.assertEqual(proc.returncode, 1)  # unsupported: GSD006
+        proc, report = self.diff_json("--input-format", "json",
+                                      old, new)
+        self.assertEqual(proc.returncode, 1)
+        self.assertTrue(report["comparable"])
+        proc, report = self.diff_json(
+            "--input-format-old", "json", "--input-format-new",
+            "json", old, new)
+        self.assertTrue(report["comparable"])
+
+    def test_root_and_dotted_keys(self):
+        old = self.write_json("old.json", [1, 2])
+        new = self.write_json("new.json", [1, 3, 4])
+        proc, report = self.diff_json(old, new)
+        paths = {c["path"] for c in report["changes"]}
+        self.assertEqual(paths, {"[1]", "[2]"})
+        old = self.write_json("old2.json", {"a.b": 1, "": 2})
+        new = self.write_json("new2.json", {"a.b": 9, "": 2})
+        proc, report = self.diff_json(old, new)
+        self.assertEqual([c["path"] for c in report["changes"]],
+                         ['["a.b"]'])
+        self.assertEqual(report["changes"][0]["path_segments"],
+                         ["a.b"])
+        scalar_old = self.write_json("s1.json", 1)
+        scalar_new = self.write_json("s2.json", "x")
+        proc, report = self.diff_json(scalar_old, scalar_new)
+        self.assertEqual(report["changes"][0]["path"], "$")
+        self.assertEqual(report["changes"][0]["kind"], "type_changed")
+
+    def test_deep_nesting_and_determinism(self):
+        def nested(depth, leaf):
+            value = leaf
+            for _ in range(depth):
+                value = {"a": value}
+            return value
+        old = self.write_json("old.json", nested(90, 1))
+        new = self.write_json("new.json", nested(90, 2))
+        proc1 = run_cli("diff", "--format", "json", old, new)
+        proc2 = run_cli("diff", "--format", "json", old, new)
+        self.assertEqual(proc1.returncode, 1)
+        self.assertEqual(proc1.stdout, proc2.stdout)
+        before = (hashlib.sha256(old.read_bytes()).hexdigest(),
+                  hashlib.sha256(new.read_bytes()).hexdigest())
+        run_cli("diff", "--show-values", old, new)
+        after = (hashlib.sha256(old.read_bytes()).hexdigest(),
+                 hashlib.sha256(new.read_bytes()).hexdigest())
+        self.assertEqual(before, after)
+
+    def test_completion_diff(self):
+        for shell in ("bash", "zsh"):
+            proc = run_cli("completion", shell)
+            for word in ("diff", "--show-values", "--ignore",
+                         "--max-changes", "--input-format-old"):
+                self.assertIn(word, proc.stdout, (shell, word))
+        proc = run_cli("completion", "fish")
+        for word in ("-l show-values", "-l ignore", "-l max-changes",
+                     "-l input-format-old", "-l strict-number-types"):
+            self.assertIn(word, proc.stdout, word)
+        show_lines = [line for line in proc.stdout.splitlines()
+                      if "-l show-values" in line]
+        self.assertTrue(show_lines)
+        self.assertTrue(all("diff" in line for line in show_lines))
+        fmt_lines = [line for line in proc.stdout.splitlines()
+                     if "diff" in line and "-l format" in line]
+        self.assertTrue(any("-a 'text json'" in line
+                            for line in fmt_lines))
 
 
 if __name__ == "__main__":
