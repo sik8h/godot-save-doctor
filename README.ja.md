@@ -54,8 +54,8 @@ godot-save-doctor check save.json
 godot-save-doctor check <path...> [options]
 godot-save-doctor migrate <file> [--rules FILE] [--output FILE] [--force] [--input-format auto|json|config|tres] [--format text|json] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE]
 godot-save-doctor triage <path...> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N] [--top N]
-godot-save-doctor diff <old> <new> [--format text|json] [--show-values] [--ignore PATH] [--max-changes N] [--stat] [--exit-zero] [--input-format auto|json|config|tres] [--input-format-old auto|json|config|tres] [--input-format-new auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--strict-number-types] [--config FILE]
-godot-save-doctor init-schema [path] [--from FILE ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--unknown-keys warn|error|ignore]
+godot-save-doctor diff <old> <new> [--format text|json] [--show-values] [--ignore PATH] [--max-changes N] [--stat] [--exit-zero] [--input-format auto|json|config|tres] [--input-format-old auto|json|config|tres] [--input-format-new auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--strict-number-types] [--array-mode index|sequence] [--config FILE]
+godot-save-doctor init-schema [path] [--from FILE ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--infer-enums] [--unknown-keys warn|error|ignore]
 godot-save-doctor init-rules [path]
 godot-save-doctor init-config [path]
 godot-save-doctor completion bash|zsh|fish
@@ -134,13 +134,39 @@ godot-save-doctor diff save.json.bak save.json
 なりません。変更は `added`、`removed`、`changed`、`type_changed`
 の 4 種類で、キーパス（`player.hp`、`inventory[2]`）に報告されます。
 追加・削除されたサブツリーはルート 1 件に折りたたまれ、コンテナの
-サイズも表示されます。配列はインデックスで比較するため、途中への
-挿入では後続の項目がずれます。`true` と `1` は型変更で、`1` と
+サイズも表示されます。配列はデフォルトのインデックス方式
+（`--array-mode index`）で比較するため、途中への挿入では後続の
+項目がずれます。`--array-mode sequence` では等しい要素がその場で
+整列し、挿入・削除は `added`/`removed` 1 件として報告されます。
+置換ブロックは要素を順にペアにして再帰比較するため、変更された
+オブジェクトは変わった葉がそのまま報告されます。パスは追加・変更
+では新しいインデックス、削除では古いインデックスを使います。
+非常に大きい配列（どちらかが 100,000 要素超、旧×新のサイズ積が
+1,000,000 超、または sequence 演算予算の合計 4,000,000 超）は
+その配列だけインデックス比較にフォールバックし、注記で知らせ
+ます（テキストの `note:` 行、JSON の `notes` と
+`summary.sequence_fallbacks`）。黙って切り替えません。整列に使う
+要素 fingerprint は内部専用で表示しません。`true` と `1` は
+型変更で、`1` と
 `1.0` は `--strict-number-types` を付けない限り差分ではありません。
 ConfigFile のセクションは JSON オブジェクトと対応し
 （`[player] hp=80` は `player.hp`）、`.tres` のプロパティは
 `resource.` 接頭辞を保ち、`Vector2(12, 34)` のような Variant 値は
-引数ごとに比較されます（`player.position[1]`）。
+引数ごとに比較されます（`player.position[1]`）。`.tres` の
+`[ext_resource]` と `[sub_resource]` セクションも
+`ext_resource.<id>.<属性>`、`sub_resource.<id>.<属性>` として
+比較されます（`type` や `path` などのヘッダー属性と、セクションの
+プロパティ行を含みます。`id` 自体がパス区間になり、`id` のない
+セクション（`GSD032` 警告）は `"#0"` のような位置キーで比較
+されます）。これは diff 専用のビューで、check のスキーマ、
+スキーマ推論、migrate は `resource.` のみのモデルを保ちます。
+Godot が再保存時にリソース id を振り直すことがあるため、内容が
+同じでもセクションの `removed` 1 件と `added` 1 件（および
+`resource.script[0]` のような参照引数の変更）が表示される場合が
+あります。そのノイズが不要な場合は `--ignore ext_resource
+--ignore sub_resource` で除外し（参照プロパティも
+`--ignore resource.script` のように併せて）、属性ごとに絞る場合は
+`--ignore 'ext_resource.*.path'` のように指定します。
 
 **デフォルトでは値を表示しません。** パス、変更の種類、型（と
 コンテナサイズ）だけを表示するので、他のレポートと同様に共有
@@ -156,7 +182,8 @@ Variant と非有限数は `{"$variant": ...}` / `{"$number": ...}` に
 `--max-changes N`（表示上限、デフォルト `1000`、`0` で全表示。
 要約は常に全体の件数）、`--stat`（要約行のみ）、`--exit-zero`
 （差分があっても終了コード 0）、両方共通の `--input-format` または
-片側ごとの `--input-format-old` / `--input-format-new`、そして共通の
+片側ごとの `--input-format-old` / `--input-format-new`、
+`--array-mode index|sequence`（デフォルト `index`）、そして共通の
 `--max-file-mb`、`--project-root`、`--checksum`、`--config`。
 ディレクトリは受け付けません（終了コード 2）。どちらかがパースに
 失敗すると、両方の指摘を `comparable: false` で報告し終了コードは
@@ -288,7 +315,8 @@ CSS のみ、`default-src 'none'` の Content-Security-Policy 付き）。
 `triage` は `schema` を追加、`migrate` は `rules` を追加（設定に
 あれば `--rules` は省略可）、`diff` は `input_format_old`、
 `input_format_new`、`ignore`（パスのリスト）、`max_changes`、
-`stat`、`exit_zero`、`strict_number_types` を追加します。値は対応オプションと同じ選択肢です。
+`stat`、`exit_zero`、`strict_number_types`、`array_mode` を追加します。値は
+対応オプションと同じ選択肢です。
 `init-config` は共通キーのテンプレートを出力するか、既存ファイル
 を上書きせずにパスへ書きます。
 
@@ -311,16 +339,30 @@ CSS のみ、`default-src 'none'` の Content-Security-Policy 付き）。
 （`version`、`save_version`、`meta.version`、`resource.version`
 など）がすべてのサンプルにちょうど 1 つある場合のバージョンフィールド
 です。`--version-field` で明示するか `--no-version` で無効化できます。
-範囲・長さ・パターン・enum は推論しないため、観測したセーブ値は
-コピーされません（バージョン値自体を除く）。動的キーオブジェクト
+範囲・長さ・パターンは推論せず、enum は明示的な opt-in である
+`--infer-enums` を指定したときだけ推論するため、既定では観測した
+セーブ値はコピーされません（バージョン値自体を除く）。
+`--infer-enums` はサンプルが 3 件以上のときだけ働き、異なる短い
+識別子らしい文字列値（英字で始まり英数字・`_`・`-`、最大 32 文字）
+が 2〜8 個の文字列フィールドにだけ `enum` を作ります。パスの最後の
+要素が本人・秘密系（`name`、`id`、`token`、`secret`、`password`、
+`email`、`path`、`url`、`locale`、`language`、`player`、`user`、
+`account` および `player_name`、`userId` のような形）なら常に
+除外され、数値・boolean の enum は作りません。enum を推論した
+場合は、観測値をスキーマにコピーしたフィールド数を標準エラーに
+警告します（値自体は出しません）。共有前に見直してください。動的キーオブジェクト
 （子が 64 個超、または識別子らしいキーが大半）は親フィールドに
 畳まれ、ドットを含むキーはドットパスで表せないためスキップされます。
-Variant 値は `any` と推論されます。エラーや警告のあるサンプル
+Variant 値は `variant` 型と推論され、すべてのサンプルで同じ
+コンストラクタなら名前まで固定し（例: `"variant": "Vector2"`）、
+コンストラクタが異なれば名前なしにします。一部のサンプルだけ
+Variant で他は通常の値のフィールドは `any` に広がります。
+エラーや警告のあるサンプル
 （チェックサム不一致を含む、`--checksum off` を除く）と形式の混在は
 終了コード 2 で拒否され、推論スキーマは書き込み前にすべての
 サンプルで自己検証されます。出力先は既存ファイルやサンプルの
 いずれでもあってはなりません。結果は草案として扱い、`required` を
-見直してゲームルールに基づく範囲と enum を追加してください
+見直してゲームルールに基づく範囲を追加してください
 （サンプルが 1 件だとすべて required になります）。
 
 
@@ -340,7 +382,7 @@ Variant 値は `any` と推論されます。エラーや警告のあるサン�
 
 ## チェック内容
 
-指摘にはチェックコード（`GSD001`〜`GSD038`、下表。0.2.0 のため表は
+指摘にはチェックコード（`GSD001`〜`GSD038`、下表。0.2.1 のため表は
 変わる場合がある）と重大度（`error`、`warning`、`info`）が付きます。
 カテゴリは次のとおりです。
 
@@ -420,6 +462,7 @@ summary: {files, errors, warnings, infos, suppressed}}`。
   "fields": {
     "player.name": {"type": "string", "required": true, "min_length": 1},
     "player.hp": {"type": "number", "min": 0, "max": 9999},
+    "player.position": {"type": "variant", "variant": "Vector2"},
     "mode": {"type": "string", "enum": ["story", "hard"]},
     "inventory": {"type": "array", "min_items": 0}
   },
@@ -433,7 +476,13 @@ summary: {files, errors, warnings, infos, suppressed}}`。
 - フィールドパスはドット表記です。ConfigFile セーブでは
   `section.key`、`.tres` セーブでは `resource.<プロパティ>` です。
 - 型は `string`、`number`、`integer`、`boolean`、`array`、`object`、
-  `null`、`any` です。boolean は number として扱われません。
+  `null`、`any`、`variant` です。boolean は number として扱われません。
+  `variant` は ConfigFile・`.tres` セーブの `Vector2(12, 34)` のような
+  Godot Variant コンストラクタ値と `ExtResource(...)`・
+  `SubResource(...)` 参照に一致します。`"variant": "Vector2"` を
+  付けるとそのコンストラクタだけを許可し、名前を省くとすべての
+  Variant 値を許可します。互換性のため `object` も `variant` 型が
+  できる前と同様に Variant 値を引き続き許可します。
 - `version` はセーブ形式バージョンを保持するフィールドを指定します。
   正確な値は `expected`、許容範囲は `min`/`max` で指定し、外れた値は
   報告されます。

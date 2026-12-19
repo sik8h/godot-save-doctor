@@ -1,0 +1,9 @@
+include README.md README.ko.md README.ja.md README.zh-CN.md README.es.md
+include LICENSE CHANGELOG.md CONTRIBUTING.md
+include action.yml .pre-commit-hooks.yaml
+recursive-include example *
+recursive-include tests *.py
+global-exclude *.pyc
+exclude STATE.md
+prune drafts
+prune review

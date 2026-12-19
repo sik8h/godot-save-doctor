@@ -5,6 +5,79 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-19
+
+### Added
+
+- `init-schema --from --infer-enums`: opt-in string enum inference.
+  By default inference stays structure-only and observed values are
+  never collected. With the flag, a string field gets an `enum`
+  only from at least 3 samples with 2-8 distinct short identifier
+  values (a letter, then letters, digits, `_`, or `-`, at most 32
+  characters); fields whose last path segment names identity or
+  secret-ish data (`name`, `id`, `token`, `secret`, `password`,
+  `email`, `path`, `url`, `locale`, `language`, `player`, `user`,
+  `account`, including `player_name`/`userId` forms) are always
+  excluded, and numeric or boolean enums are never inferred. A
+  standard-error warning reports how many fields copied observed
+  values into the schema, never the values themselves. Shell
+  completion covers the new option.
+
+- `diff` now compares `.tres` `[ext_resource]` and
+  `[sub_resource]` sections as `ext_resource.<id>.<attribute>` /
+  `sub_resource.<id>.<attribute>` (header attributes such as
+  `type` and `path`, plus property lines; the `id` is the path
+  segment, and a section without an `id` compares under a
+  positional `"#0"`-style key). Between two `.tres` files both
+  kinds are always present, so an added or removed section
+  reports per id; against another format only non-empty kinds
+  appear. This is a diff-only view — check schemas, schema
+  inference, and migrate keep the `resource.`-only model — and
+  values stay hidden by default as everywhere in `diff`. Godot
+  may renumber resource ids on re-save, which shows as one
+  `removed` plus one `added` section; `--ignore ext_resource
+  --ignore sub_resource` (plus the reference property) silences
+  that churn.
+
+- `diff --array-mode sequence`: arrays still compare by index by
+  default, but sequence mode aligns equal elements in place (by an
+  internal element fingerprint that is never printed), so an
+  insertion or deletion is one `added`/`removed` entry instead of a
+  shift of everything after it. Replaced blocks pair their elements
+  in order and recurse, paths use the new index for added/changed
+  entries and the old index for removed ones, and `--ignore`
+  patterns below an array (for example `items[*].seen`) are honoured
+  during alignment. Very large arrays (over 100,000 elements on
+  either side, an old×new size product over 1,000,000, or the total
+  sequence work budget of 4,000,000 exceeded) fall back to index
+  comparison for that array with a note (text `note:` line; JSON
+  `notes` plus `summary.sequence_fallbacks`; the JSON report also
+  gains `array_mode`). Config key `array_mode` and shell completion
+  cover the new option.
+
+- Schema type `variant` for Godot Variant constructor values in
+  ConfigFile and `.tres` saves, including `ExtResource(...)` and
+  `SubResource(...)` references:
+  `{"type": "variant", "variant": "Vector2"}` requires that
+  constructor, while omitting the `variant` name accepts any Variant
+  value. A `variant` name on a field of another type, or a name that
+  is not a constructor identifier, is a schema usage error (exit
+  code 2); type mismatches report both constructors, for example
+  `field is variant:Vector3, schema expects variant:Vector2`.
+  Existing schemas keep working: `object` still accepts Variant
+  values, as it did before this type existed. Schema inference
+  (`init-schema --from`) now infers Variant fields as `variant`,
+  pinning the constructor name when every sample uses the same one,
+  leaving it unnamed when constructors differ, and widening to `any`
+  when a field is a Variant in some samples and a plain value in
+  others (previously Variant fields inferred as `any`).
+
+- Packaging preparation for a future PyPI release (not yet published
+  there): `MANIFEST.in` so the source distribution includes all five
+  READMEs, `LICENSE`, the changelog, examples, and tests, and the
+  license metadata now uses the SPDX form (`license = "MIT"` with
+  `license-files`, PEP 639) instead of the legacy table form.
+
 ## [0.2.0] - 2026-12-19
 
 ### Added

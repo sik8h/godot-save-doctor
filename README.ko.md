@@ -56,8 +56,8 @@ godot-save-doctor check save.json
 godot-save-doctor check <path...> [options]
 godot-save-doctor migrate <file> [--rules FILE] [--output FILE] [--force] [--input-format auto|json|config|tres] [--format text|json] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE]
 godot-save-doctor triage <path...> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N] [--top N]
-godot-save-doctor diff <old> <new> [--format text|json] [--show-values] [--ignore PATH] [--max-changes N] [--stat] [--exit-zero] [--input-format auto|json|config|tres] [--input-format-old auto|json|config|tres] [--input-format-new auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--strict-number-types] [--config FILE]
-godot-save-doctor init-schema [path] [--from FILE ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--unknown-keys warn|error|ignore]
+godot-save-doctor diff <old> <new> [--format text|json] [--show-values] [--ignore PATH] [--max-changes N] [--stat] [--exit-zero] [--input-format auto|json|config|tres] [--input-format-old auto|json|config|tres] [--input-format-new auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--strict-number-types] [--array-mode index|sequence] [--config FILE]
+godot-save-doctor init-schema [path] [--from FILE ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--infer-enums] [--unknown-keys warn|error|ignore]
 godot-save-doctor init-rules [path]
 godot-save-doctor init-config [path]
 godot-save-doctor completion bash|zsh|fish
@@ -135,12 +135,34 @@ godot-save-doctor diff save.json.bak save.json
 아닙니다. 변경은 `added`, `removed`, `changed`, `type_changed`
 네 종류로 키 경로(`player.hp`, `inventory[2]`)에 보고되며, 추가·삭제된
 하위 트리는 루트 1건으로 접어서 컨테이너 크기와 함께 표시합니다.
-배열은 인덱스로 비교하므로 중간 삽입 시 뒤 항목이 밀립니다.
+배열은 기본값인 인덱스 방식(`--array-mode index`)으로 비교하므로
+중간 삽입 시 뒤 항목이 밀립니다. `--array-mode sequence`를 주면
+같은 원소가 제자리에서 정렬되어 삽입·삭제가 `added`/`removed`
+1건으로 보고되고, 교체 구간은 원소를 순서대로 쌍으로 재귀
+비교하므로 수정된 객체는 바뀐 잎이 그대로 보고됩니다. 경로는
+추가·변경 시 새 인덱스, 삭제 시 옛 인덱스를 씁니다. 아주 큰
+배열(한쪽 100,000개 초과, 옛×새 크기 곱 1,000,000 초과, 전체
+sequence 연산 예산 4,000,000 초과)은 해당 배열만 인덱스 비교로
+폴백하고 주석으로 알립니다(텍스트 `note:` 줄, JSON `notes`와
+`summary.sequence_fallbacks`). 조용히 바꾸지 않습니다. 정렬에
+쓰는 원소 fingerprint는 내부 전용이며 출력하지 않습니다.
 `true`와 `1`은 타입 변경이고, `1`과 `1.0`은
 `--strict-number-types`를 주지 않으면 차이가 아닙니다. ConfigFile
 섹션은 JSON 객체와 정렬되고(`[player] hp=80`은 `player.hp`),
 `.tres` 속성은 `resource.` 접두사를 유지하며, `Vector2(12, 34)` 같은
-Variant 값은 인자별로 비교합니다(`player.position[1]`).
+Variant 값은 인자별로 비교합니다(`player.position[1]`). `.tres`의
+`[ext_resource]`·`[sub_resource]` 섹션도
+`ext_resource.<id>.<속성>`, `sub_resource.<id>.<속성>` 경로로
+비교합니다(헤더 속성 `type`·`path` 등과 섹션의 속성 줄 포함. `id`
+자체는 경로 구간이 되고, `id`가 없는 섹션(`GSD032` 경고)은
+`"#0"` 같은 위치 키로 비교합니다). 이는 diff 전용 뷰이며, check
+스키마·스키마 추론·migrate는 `resource.`만 보는 모델을 유지합니다.
+Godot이 다시 저장할 때 리소스 id를 바꿀 수 있어, 내용이 같아도
+섹션 `removed` 1건과 `added` 1건(그리고
+`resource.script[0]` 같은 참조 인자 변경)이 보일 수 있습니다. 이
+잡음이 필요 없으면 `--ignore ext_resource --ignore sub_resource`로
+제외하고(참조 속성도 `--ignore resource.script`처럼 함께), 속성별로
+좁히려면 `--ignore 'ext_resource.*.path'`처럼 지정합니다.
 
 **기본적으로 값을 출력하지 않습니다.** 경로·변경 종류·타입(과
 컨테이너 크기)만 표시하므로 다른 보고서처럼 공유할 수 있습니다.
@@ -155,7 +177,8 @@ Variant 값은 인자별로 비교합니다(`player.position[1]`).
 기본값 `1000`, `0`은 전체 표시, 요약은 항상 전체 개수),
 `--stat`(요약 줄만), `--exit-zero`(차이가 있어도 종료 0),
 양쪽 공통 `--input-format` 또는 한쪽씩 `--input-format-old` /
-`--input-format-new`, 그리고 공통 `--max-file-mb`, `--project-root`,
+`--input-format-new`, `--array-mode index|sequence`(기본값
+`index`), 그리고 공통 `--max-file-mb`, `--project-root`,
 `--checksum`, `--config`. 디렉터리는 받지 않습니다(종료코드 2).
 한쪽이라도 파싱에 실패하면 양쪽 발견 항목을 `comparable: false`로
 보고하고 종료코드 1입니다(`--exit-zero`여도 마찬가지). 경고와 체크섬
@@ -279,7 +302,8 @@ godot-save-doctor triage save.json save.json.bak --format html > report.html
 `triage`는 `schema` 추가, `migrate`는 `rules` 추가(설정에 있으면
 `--rules` 생략 가능), `diff`는 `input_format_old`,
 `input_format_new`, `ignore`(경로 목록), `max_changes`, `stat`,
-`exit_zero`, `strict_number_types` 추가. 값은 대응 옵션과 같은 선택지를 씁니다.
+`exit_zero`, `strict_number_types`, `array_mode` 추가. 값은 대응
+옵션과 같은 선택지를 씁니다.
 `init-config`는 공통 키 템플릿을 출력하거나, 기존 파일을 덮어쓰지
 않고 경로에 씁니다.
 
@@ -300,16 +324,29 @@ CLI `--exclude`가 설정 목록을 대체), `include_hidden`(불리언),
 `warn`), 그리고 알려진 후보(`version`, `save_version`,
 `meta.version`, `resource.version` 등)가 모든 샘플에 정확히 하나만
 있을 때의 버전 필드입니다. `--version-field`로 직접 지정하거나
-`--no-version`으로 끌 수 있습니다. 범위·길이·패턴·enum은 추론하지
-않으므로 관찰된 저장 값은 복사되지 않습니다(버전 값 자체는 제외).
+`--no-version`으로 끌 수 있습니다. 범위·길이·패턴은 추론하지 않고
+enum은 명시적 opt-in인 `--infer-enums`를 줄 때만 추론하므로,
+기본값에서는 관찰된 저장 값이 복사되지 않습니다(버전 값 자체는
+제외). `--infer-enums`는 샘플이 3개 이상일 때만 동작하며, 서로 다른
+짧은 식별자형 문자열 값(영문자로 시작해 영숫자·`_`·`-`, 최대 32자)이
+2~8개인 문자열 필드에만 `enum`을 만듭니다. 경로 마지막 요소가
+신원·비밀 계열(`name`, `id`, `token`, `secret`, `password`,
+`email`, `path`, `url`, `locale`, `language`, `player`, `user`,
+`account` 및 `player_name`, `userId` 같은 형태)이면 항상 제외되고,
+숫자·boolean enum은 만들지 않습니다. enum이 추론되면 관찰값이
+스키마에 복사된 필드 수를 표준 오류로 경고합니다(값 자체는 출력하지
+않음). 공유 전에 검토하세요.
 동적 키 객체(자식 64개 초과 또는 식별자형 키가 대부분)는 부모
 필드로 축소되고, 점이 든 키는 점 경로로 표현할 수 없어 건너뜁니다.
-Variant 값은 `any`로 추론됩니다. 오류·경고가 있는 샘플(체크섬
+Variant 값은 `variant` 타입으로 추론되며, 모든 샘플에서 같은
+생성자면 이름까지 고정하고(예: `"variant": "Vector2"`) 생성자가
+다르면 이름 없이 둡니다. 일부 샘플에서만 Variant이고 나머지는
+일반 값인 필드는 `any`로 넓어집니다. 오류·경고가 있는 샘플(체크섬
 불일치 포함, `--checksum off` 제외)과 형식 혼합은 종료 코드 2로
 거부되며, 추론된 스키마는 쓰기 전에 모든 샘플로 자기 검증을
 거칩니다. 출력 경로는 기존 파일이나 샘플 중 하나일 수 없습니다.
 결과는 초안으로 보고 `required`를 검토한 뒤 게임 규칙에 맞는
-범위와 enum을 직접 추가하세요(샘플이 하나면 전부 required입니다).
+범위를 직접 추가하세요(샘플이 하나면 전부 required입니다).
 
 
 ### `completion`
@@ -328,7 +365,7 @@ Variant 값은 `any`로 추론됩니다. 오류·경고가 있는 샘플(체크�
 
 ## 검사 항목
 
-발견 항목에는 검사 코드(`GSD001`~`GSD038`, 아래 표. 0.2.0이라 표는
+발견 항목에는 검사 코드(`GSD001`~`GSD038`, 아래 표. 0.2.1이라 표는
 바뀔 수 있음)와 심각도(`error`, `warning`, `info`)가 붙습니다. 범주는
 다음과 같습니다.
 
@@ -405,6 +442,7 @@ summary: {files, errors, warnings, infos, suppressed}}`.
   "fields": {
     "player.name": {"type": "string", "required": true, "min_length": 1},
     "player.hp": {"type": "number", "min": 0, "max": 9999},
+    "player.position": {"type": "variant", "variant": "Vector2"},
     "mode": {"type": "string", "enum": ["story", "hard"]},
     "inventory": {"type": "array", "min_items": 0}
   },
@@ -418,7 +456,12 @@ summary: {files, errors, warnings, infos, suppressed}}`.
 - 필드 경로는 점 표기를 씁니다. ConfigFile 저장은 `section.key`,
   `.tres` 저장은 `resource.<속성>`입니다.
 - 타입은 `string`, `number`, `integer`, `boolean`, `array`, `object`,
-  `null`, `any`입니다. boolean은 number로 인정되지 않습니다.
+  `null`, `any`, `variant`입니다. boolean은 number로 인정되지 않습니다.
+  `variant`는 ConfigFile·`.tres` 저장의 `Vector2(12, 34)` 같은 Godot
+  Variant 생성자 값과 `ExtResource(...)`·`SubResource(...)` 참조에
+  맞습니다. `"variant": "Vector2"`를 넣으면 해당 생성자만 허용하고,
+  이름을 빼면 모든 Variant 값을 허용합니다. 호환성을 위해 `object`도
+  `variant` 타입이 생기기 전처럼 Variant 값을 계속 허용합니다.
 - `version`은 저장 형식 버전을 담은 필드를 지정합니다. 정확한 값
   하나는 `expected`, 허용 범위는 `min`/`max`로 지정하며, 벗어나면
   보고됩니다.

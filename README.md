@@ -55,8 +55,8 @@ godot-save-doctor check save.json
 godot-save-doctor check <path...> [options]
 godot-save-doctor migrate <file> [--rules FILE] [--output FILE] [--force] [--input-format auto|json|config|tres] [--format text|json] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE]
 godot-save-doctor triage <path...> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N] [--top N]
-godot-save-doctor diff <old> <new> [--format text|json] [--show-values] [--ignore PATH] [--max-changes N] [--stat] [--exit-zero] [--input-format auto|json|config|tres] [--input-format-old auto|json|config|tres] [--input-format-new auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--strict-number-types] [--config FILE]
-godot-save-doctor init-schema [path] [--from FILE ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--unknown-keys warn|error|ignore]
+godot-save-doctor diff <old> <new> [--format text|json] [--show-values] [--ignore PATH] [--max-changes N] [--stat] [--exit-zero] [--input-format auto|json|config|tres] [--input-format-old auto|json|config|tres] [--input-format-new auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--strict-number-types] [--array-mode index|sequence] [--config FILE]
+godot-save-doctor init-schema [path] [--from FILE ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--infer-enums] [--unknown-keys warn|error|ignore]
 godot-save-doctor init-rules [path]
 godot-save-doctor init-config [path]
 godot-save-doctor completion bash|zsh|fish
@@ -136,13 +136,40 @@ number spelling are not differences. Each change is `added`,
 `removed`, `changed`, or `type_changed`, reported at its key path
 (`player.hp`, `inventory[2]`); an added or removed subtree is folded
 into one entry at its root, with its container size. Arrays compare
-by index, so inserting in the middle shifts the following entries.
-`true` vs `1` is a type change; `1` vs `1.0` is no difference unless
+by index by default (`--array-mode index`), so inserting in the
+middle shifts the following entries. With `--array-mode sequence`,
+equal elements align in place instead: an insertion or deletion is
+one `added`/`removed` entry, a replaced block pairs its elements in
+order and recurses (so a modified object still reports its changed
+leaves), and paths use the new index for added/changed entries and
+the old index for removed ones. Very large arrays — over 100,000
+elements on either side, an old×new size product over 1,000,000, or
+the total sequence work budget of 4,000,000 exceeded — fall back to
+index comparison for that array and say so in a note (text `note:`
+line; JSON `notes` plus `summary.sequence_fallbacks`), never
+silently. Element fingerprints used for alignment are internal only
+and are never printed. `true` vs `1` is a type change; `1` vs `1.0`
+is no difference unless
 `--strict-number-types` is given. ConfigFile sections align with
 JSON objects (`[player] hp=80` is `player.hp`), `.tres` properties
 keep their `resource.` prefix, and Variant values such as
 `Vector2(12, 34)` compare argument by argument
-(`player.position[1]`).
+(`player.position[1]`). `.tres` `[ext_resource]` and
+`[sub_resource]` sections compare too, as
+`ext_resource.<id>.<attribute>` and
+`sub_resource.<id>.<attribute>` (header attributes such as `type`
+and `path`, plus the section's property lines; the `id` itself is
+the path segment, and a section without an `id` — a `GSD032`
+warning — compares under a positional `"#0"`-style key). This is a
+diff-only view: check schemas, schema inference, and migrate keep
+the `resource.`-only model. Note that Godot may renumber resource
+ids when it re-saves a file, so an unchanged file can still show
+one `removed` plus one `added` section (and a changed
+`resource.script[0]`-style reference argument); if that churn is
+noise for you, ignore it with `--ignore ext_resource
+--ignore sub_resource` (plus the reference property, for example
+`--ignore resource.script`), or narrow it per attribute, for
+example `--ignore 'ext_resource.*.path'`.
 
 **Values are not printed by default** — only paths, change kinds, and
 types (plus container sizes), so a diff report can be shared like
@@ -160,7 +187,8 @@ reported), `--max-changes N` (display limit, default `1000`, `0`
 shows all; the summary always counts every change), `--stat`
 (summary line only), `--exit-zero` (exit 0 despite differences),
 `--input-format` for both files or `--input-format-old` /
-`--input-format-new` per side, and the usual `--max-file-mb`,
+`--input-format-new` per side, `--array-mode index|sequence`
+(default `index`), and the usual `--max-file-mb`,
 `--project-root`, `--checksum`, and `--config`. Directories are not
 accepted (exit code 2). If either file does not parse, both files'
 findings are reported with `comparable: false` and exit code 1
@@ -294,7 +322,8 @@ Keys: common `input_format`, `format`, `checksum`, `max_file_mb`,
 `triage` adds `schema`; `migrate` adds `rules` (so `--rules` may be
 omitted when the config provides it); `diff` adds
 `input_format_old`, `input_format_new`, `ignore` (list of paths),
-`max_changes`, `stat`, `exit_zero`, and `strict_number_types`. Values use the same choices as
+`max_changes`, `stat`, `exit_zero`, `strict_number_types`, and
+`array_mode`. Values use the same choices as
 the matching options. `init-config` prints a template with the common
 keys, or writes it to a path without overwriting an existing file.
 
@@ -317,19 +346,34 @@ sample, top-level `known_keys`, `unknown_keys` (`warn` by default), and
 a version field when exactly one known candidate (`version`,
 `save_version`, `meta.version`, `resource.version`, and similar) is
 present in every sample — or the path given with `--version-field`;
-`--no-version` disables detection. Ranges, lengths, patterns, and
-enums are never inferred, so observed save values are not copied (the
-version value itself is). Dynamic-key objects (more than 64 children,
+`--no-version` disables detection. Ranges, lengths, and patterns are
+never inferred, and enums only with the explicit `--infer-enums`
+opt-in, so by default observed save values are not copied (the
+version value itself is). `--infer-enums` needs at least 3 samples
+and infers an `enum` only for string fields with 2-8 distinct short
+identifier values (a letter, then letters, digits, `_`, or `-`, at
+most 32 characters); fields whose last path segment names identity
+or secret-ish data (`name`, `id`, `token`, `secret`, `password`,
+`email`, `path`, `url`, `locale`, `language`, `player`, `user`,
+`account`, including forms like `player_name` or `userId`) are
+always excluded, and numeric or boolean enums are never inferred.
+When enums are inferred, a warning on standard error reports how
+many fields copied observed values into the schema (never the
+values themselves); review them before sharing the schema. Dynamic-key objects (more than 64 children,
 or mostly identifier-like keys) collapse to their parent field, and
 keys containing a dot are skipped because they cannot appear in a
-dotted path. Variant values infer as `any`. Samples with errors or
+dotted path. Variant values infer as type `variant`, pinning the
+constructor name (for example `"variant": "Vector2"`) when every
+sample uses the same one and leaving it unnamed when constructors
+differ; a field that is a Variant in some samples and a plain value
+in others widens to `any`. Samples with errors or
 warnings (including a checksum mismatch, unless `--checksum off`) are
 rejected with exit code 2, as are mixed formats; the inferred schema
 is self-validated against every sample before anything is written,
 and the output path must not be an existing file or one of the
 samples. Treat the result as a draft: review `required` fields (a
-single sample marks everything required) and add ranges and enums
-from your game rules.
+single sample marks everything required) and add ranges from your
+game rules.
 
 
 ### `completion`
@@ -348,7 +392,7 @@ according to your shell's conventions.
 
 ## What it checks
 
-Findings carry a check code (`GSD001`–`GSD038`, table below; at 0.2.0
+Findings carry a check code (`GSD001`–`GSD038`, table below; at 0.2.1
 the table may still change) and a severity of `error`, `warning`, or
 `info`. Categories include:
 
@@ -429,6 +473,7 @@ A schema is a JSON file describing the save layout you expect:
   "fields": {
     "player.name": {"type": "string", "required": true, "min_length": 1},
     "player.hp": {"type": "number", "min": 0, "max": 9999},
+    "player.position": {"type": "variant", "variant": "Vector2"},
     "mode": {"type": "string", "enum": ["story", "hard"]},
     "inventory": {"type": "array", "min_items": 0}
   },
@@ -442,7 +487,13 @@ A schema is a JSON file describing the save layout you expect:
 - Field paths use dot notation. For ConfigFile saves the path is
   `section.key`; for `.tres` saves it is `resource.<property>`.
 - Types are `string`, `number`, `integer`, `boolean`, `array`, `object`,
-  `null`, and `any`. A boolean is not accepted as a number.
+  `null`, `any`, and `variant`. A boolean is not accepted as a number.
+  `variant` matches Godot Variant constructor values such as
+  `Vector2(12, 34)` in ConfigFile and `.tres` saves, including
+  `ExtResource(...)` and `SubResource(...)` references; add
+  `"variant": "Vector2"` to require one constructor, or omit the name
+  to accept any Variant value. For compatibility, `object` also still
+  accepts Variant values, as it did before the `variant` type existed.
 - `version` names the field holding the save-format version. Use
   `expected` for one exact value, or `min`/`max` to accept a version
   range; a value outside is reported.

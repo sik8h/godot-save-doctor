@@ -59,8 +59,8 @@ godot-save-doctor check save.json
 godot-save-doctor check <path...> [options]
 godot-save-doctor migrate <file> [--rules FILE] [--output FILE] [--force] [--input-format auto|json|config|tres] [--format text|json] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE]
 godot-save-doctor triage <path...> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N] [--top N]
-godot-save-doctor diff <old> <new> [--format text|json] [--show-values] [--ignore PATH] [--max-changes N] [--stat] [--exit-zero] [--input-format auto|json|config|tres] [--input-format-old auto|json|config|tres] [--input-format-new auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--strict-number-types] [--config FILE]
-godot-save-doctor init-schema [path] [--from FILE ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--unknown-keys warn|error|ignore]
+godot-save-doctor diff <old> <new> [--format text|json] [--show-values] [--ignore PATH] [--max-changes N] [--stat] [--exit-zero] [--input-format auto|json|config|tres] [--input-format-old auto|json|config|tres] [--input-format-new auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--strict-number-types] [--array-mode index|sequence] [--config FILE]
+godot-save-doctor init-schema [path] [--from FILE ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--infer-enums] [--unknown-keys warn|error|ignore]
 godot-save-doctor init-rules [path]
 godot-save-doctor init-config [path]
 godot-save-doctor completion bash|zsh|fish
@@ -143,14 +143,42 @@ las claves y la escritura de los números no son diferencias. Cada
 cambio es `added`, `removed`, `changed` o `type_changed`, informado
 en su ruta de clave (`player.hp`, `inventory[2]`); un subárbol
 añadido o eliminado se pliega en una sola entrada en su raíz, con el
-tamaño del contenedor. Los arrays se comparan por índice, así que
-insertar en el medio desplaza las entradas siguientes. `true` frente
-a `1` es un cambio de tipo; `1` frente a `1.0` no es diferencia
+tamaño del contenedor. Los arrays se comparan por índice por
+defecto (`--array-mode index`), así que insertar en el medio
+desplaza las entradas siguientes. Con `--array-mode sequence`, los
+elementos iguales se alinean en su sitio: una inserción o borrado
+es una sola entrada `added`/`removed`, un bloque reemplazado empareja
+sus elementos en orden y recurre (así un objeto modificado sigue
+informando sus hojas cambiadas), y las rutas usan el índice nuevo
+para añadidos/cambiados y el antiguo para borrados. Los arrays muy
+grandes —más de 100.000 elementos en un lado, un producto de
+tamaños antiguo×nuevo mayor que 1.000.000, o superado el presupuesto
+total de trabajo sequence de 4.000.000— vuelven a la comparación
+por índice solo para ese array y lo indican con una nota (línea
+`note:` en texto; `notes` y `summary.sequence_fallbacks` en JSON),
+nunca en silencio. Las huellas de elemento usadas para alinear son
+internas y nunca se imprimen. `true` frente a `1` es un cambio de
+tipo; `1` frente a `1.0` no es diferencia
 salvo con `--strict-number-types`. Las secciones de ConfigFile se
 alinean con los objetos JSON (`[player] hp=80` es `player.hp`), las
 propiedades `.tres` conservan su prefijo `resource.` y los valores
 Variant como `Vector2(12, 34)` se comparan argumento a argumento
-(`player.position[1]`).
+(`player.position[1]`). Las secciones `[ext_resource]` y
+`[sub_resource]` de `.tres` también se comparan, como
+`ext_resource.<id>.<atributo>` y `sub_resource.<id>.<atributo>`
+(atributos de cabecera como `type` y `path`, más las líneas de
+propiedad de la sección; el propio `id` es el segmento de ruta, y
+una sección sin `id` —aviso `GSD032`— se compara con una clave
+posicional estilo `"#0"`). Es una vista solo para diff: los
+esquemas de check, la inferencia de esquemas y migrate mantienen
+el modelo solo `resource.`. Tenga en cuenta que Godot puede
+renumerar los id de recurso al volver a guardar, así que un
+archivo sin cambios puede mostrar una sección `removed` y otra
+`added` (y un argumento de referencia cambiado, estilo
+`resource.script[0]`); si ese ruido no le interesa, ignórelo con
+`--ignore ext_resource --ignore sub_resource` (más la propiedad
+de referencia, por ejemplo `--ignore resource.script`), o acótelo
+por atributo, por ejemplo `--ignore 'ext_resource.*.path'`.
 
 **Los valores no se imprimen por defecto**: solo rutas, tipos de
 cambio y tipos (más tamaños de contenedor), así que un informe diff
@@ -170,7 +198,8 @@ de visualización, por defecto `1000`, `0` muestra todo; el resumen
 siempre cuenta todos los cambios), `--stat` (solo la línea de
 resumen), `--exit-zero` (salir con 0 aunque haya diferencias),
 `--input-format` para ambos archivos o `--input-format-old` /
-`--input-format-new` por lado, y los comunes `--max-file-mb`,
+`--input-format-new` por lado, `--array-mode index|sequence`
+(por defecto `index`), y los comunes `--max-file-mb`,
 `--project-root`, `--checksum` y `--config`. No se aceptan
 directorios (código de salida 2). Si un archivo no se puede analizar,
 se informan los hallazgos de ambos con `comparable: false` y código
@@ -318,7 +347,8 @@ Claves: comunes `input_format`, `format`, `checksum`, `max_file_mb`,
 `triage` añade `schema`; `migrate` añade `rules` (así `--rules`
 puede omitirse si la configuración lo aporta); `diff` añade
 `input_format_old`, `input_format_new`, `ignore` (lista de rutas),
-`max_changes`, `stat`, `exit_zero` y `strict_number_types`. Los valores usan las
+`max_changes`, `stat`, `exit_zero`, `strict_number_types` y
+`array_mode`. Los valores usan las
 mismas opciones que la opción correspondiente. `init-config` imprime
 una plantilla con las claves comunes o la escribe en una ruta sin
 sobrescribir un archivo existente.
@@ -345,19 +375,35 @@ y un campo de versión cuando exactamente un candidato conocido
 (`version`, `save_version`, `meta.version`, `resource.version`, etc.)
 está presente en todas las muestras; `--version-field` lo indica
 explícitamente y `--no-version` desactiva la detección. Nunca se
-infieren rangos, longitudes, patrones ni enums, así que los valores
-observados no se copian (salvo el propio valor de versión). Los
+infieren rangos, longitudes ni patrones, y los enums solo con el
+opt-in explícito `--infer-enums`, así que por defecto los valores
+observados no se copian (salvo el propio valor de versión).
+`--infer-enums` necesita al menos 3 muestras e infiere un `enum`
+solo para campos de texto con 2-8 valores distintos cortos tipo
+identificador (una letra y luego letras, dígitos, `_` o `-`, máximo
+32 caracteres); los campos cuyo último segmento de ruta nombra datos
+de identidad o secretos (`name`, `id`, `token`, `secret`,
+`password`, `email`, `path`, `url`, `locale`, `language`,
+`player`, `user`, `account`, incluidas formas como `player_name` o
+`userId`) se excluyen siempre, y nunca se infieren enums numéricos o
+booleanos. Cuando se infieren enums, un aviso en el error estándar
+indica cuántos campos copiaron valores observados al esquema (nunca
+los valores); revísalos antes de compartir el esquema. Los
 objetos con claves dinámicas (más de 64 hijos, o mayoría de claves
 tipo identificador) se pliegan a su campo padre, y las claves con
 punto se omiten porque no caben en una ruta con puntos. Los valores
-Variant se infieren como `any`. Las muestras con errores o avisos
+Variant se infieren como tipo `variant`, fijando el nombre del
+constructor (por ejemplo `"variant": "Vector2"`) cuando todas las
+muestras usan el mismo y dejándolo sin nombre cuando los
+constructores difieren; un campo que es Variant en unas muestras y
+un valor normal en otras se amplía a `any`. Las muestras con errores o avisos
 (incluida una suma de verificación que no coincide, salvo con
 `--checksum off`) y los formatos mezclados se rechazan con código 2;
 el esquema inferido se autovalida contra cada muestra antes de
 escribir nada, y la salida no puede ser un archivo existente ni una
 de las muestras. Trata el resultado como un borrador: revisa los
 `required` (una sola muestra marca todo como required) y añade
-rangos y enums según las reglas de tu juego.
+rangos según las reglas de tu juego.
 
 
 ### `completion`
@@ -377,7 +423,7 @@ salida según las convenciones de tu shell.
 ## Qué comprueba
 
 Los hallazgos llevan un código de comprobación (`GSD001`–`GSD038`,
-tabla siguiente; en 0.2.0 la tabla aún puede cambiar) y una severidad
+tabla siguiente; en 0.2.1 la tabla aún puede cambiar) y una severidad
 `error`, `warning` o `info`. Las categorías incluyen:
 
 - Archivos vacíos, contenido binario / bytes NUL, UTF-8 no válido, un
@@ -461,6 +507,7 @@ esperas:
   "fields": {
     "player.name": {"type": "string", "required": true, "min_length": 1},
     "player.hp": {"type": "number", "min": 0, "max": 9999},
+    "player.position": {"type": "variant", "variant": "Vector2"},
     "mode": {"type": "string", "enum": ["story", "hard"]},
     "inventory": {"type": "array", "min_items": 0}
   },
@@ -476,7 +523,14 @@ esperas:
   la ruta es `section.key`; en guardados `.tres` es
   `resource.<propiedad>`.
 - Los tipos son `string`, `number`, `integer`, `boolean`, `array`,
-  `object`, `null` y `any`. Un booleano no se acepta como número.
+  `object`, `null`, `any` y `variant`. Un booleano no se acepta como
+  número. `variant` coincide con valores de constructor Variant de
+  Godot como `Vector2(12, 34)` en guardados ConfigFile y `.tres`,
+  incluidas las referencias `ExtResource(...)` y `SubResource(...)`;
+  añade `"variant": "Vector2"` para exigir un constructor u omite el
+  nombre para aceptar cualquier valor Variant. Por compatibilidad,
+  `object` sigue aceptando valores Variant, como antes de que
+  existiera el tipo `variant`.
 - `version` nombra el campo que contiene la versión del formato de
   guardado. Usa `expected` para un valor exacto o `min`/`max` para
   aceptar un rango de versiones; un valor fuera se reporta.

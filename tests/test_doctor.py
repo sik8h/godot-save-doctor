@@ -147,7 +147,7 @@ class TestMeta(DoctorTestCase):
     def test_version(self):
         proc = run_cli("--version")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("0.2.0", proc.stdout)
+        self.assertIn("0.2.1", proc.stdout)
 
     def test_help_lists_commands(self):
         proc = run_cli("--help")
@@ -614,6 +614,86 @@ class TestSchema(DoctorTestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertTrue(self.findings(report))
 
+    def check_variant_field(self, spec, cfg_text):
+        schema_path = self.write_json(
+            "variant-schema.json",
+            {"fields": {"player.position": spec}})
+        path = self.write("settings.cfg", cfg_text)
+        return self.check_json("--schema", schema_path, path)
+
+    def test_variant_type_named_constructor(self):
+        spec = {"type": "variant", "variant": "Vector2"}
+        proc, _ = self.check_variant_field(
+            spec, "[player]\nposition=Vector2(12, 34)\n")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        proc, report = self.check_variant_field(
+            spec, "[player]\nposition=Vector3(1, 2, 3)\n")
+        self.assertEqual(proc.returncode, 1)
+        findings = self.findings(report)
+        self.assertEqual([f["code"] for f in findings], ["GSD021"])
+        self.assertIn("variant:Vector3", findings[0]["message"])
+        self.assertIn("variant:Vector2", findings[0]["message"])
+        proc, report = self.check_variant_field(
+            spec, '[player]\nposition="here"\n')
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("field is string",
+                      self.findings(report)[0]["message"])
+
+    def test_variant_type_without_name_accepts_any_variant(self):
+        spec = {"type": "variant"}
+        for text in ("[player]\nposition=Vector2(1, 2)\n",
+                     "[player]\nposition=Color(1, 0, 0)\n"):
+            proc, _ = self.check_variant_field(spec, text)
+            self.assertEqual(proc.returncode, 0,
+                             proc.stdout + proc.stderr)
+        proc, report = self.check_variant_field(
+            spec, "[player]\nposition=[1, 2]\n")
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual([f["code"] for f in self.findings(report)],
+                         ["GSD021"])
+
+    def test_variant_ext_and_sub_resource(self):
+        for name in ("ExtResource", "SubResource"):
+            schema_path = self.write_json(
+                "tres-variant-schema.json",
+                {"fields": {"resource.script":
+                            {"type": "variant", "variant": name}}})
+            proc, _ = self.check_json(
+                "--schema", schema_path,
+                self.write("player.tres", VALID_TRES))
+            if name == "ExtResource":
+                self.assertEqual(proc.returncode, 0,
+                                 proc.stdout + proc.stderr)
+            else:
+                self.assertEqual(proc.returncode, 1)
+
+    def test_object_type_still_accepts_variant(self):
+        # Schemas written before the variant type existed matched
+        # Variant values as "object"; that keeps working.
+        proc, _ = self.check_variant_field(
+            {"type": "object"}, "[player]\nposition=Vector2(1, 2)\n")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_variant_schema_shape_rejected(self):
+        bad_specs = [
+            {"type": "variant", "variant": "Vector 2"},
+            {"type": "variant", "variant": ""},
+            {"type": "variant", "variant": 2},
+            {"type": "variant", "variant": None},
+            {"type": "string", "variant": "Vector2"},
+            {"variant": "Vector2"},
+        ]
+        for spec in bad_specs:
+            with self.subTest(spec=spec):
+                schema_path = self.write_json(
+                    "bad-variant-schema.json",
+                    {"fields": {"player.position": spec}})
+                path = self.write(
+                    "settings.cfg",
+                    "[player]\nposition=Vector2(1, 2)\n")
+                proc = run_cli("check", "--schema", schema_path, path)
+                self.assertEqual(proc.returncode, 2, proc.stdout)
+
 
 class TestMigrate(DoctorTestCase):
     def setUp(self):
@@ -895,15 +975,16 @@ class TestInitSchemaInference(DoctorTestCase):
         self.assertEqual(schema["fields"], {})
         self.assertIn("different root types", proc.stderr)
 
-    def test_config_and_tres_paths_and_variant_any(self):
+    def test_config_and_tres_paths_and_variant_type(self):
         cfg = self.write("settings.cfg", VALID_CFG)
         _proc, schema = self.infer("--from", cfg)
         self.assertEqual(schema["version"],
                          {"path": "meta.version", "expected": 2})
         self.assertEqual(schema["known_keys"],
                          ["meta", "player", "settings"])
-        self.assertEqual(schema["fields"]["player.position"]["type"],
-                         "any")
+        self.assertEqual(schema["fields"]["player.position"],
+                         {"type": "variant", "variant": "Vector2",
+                          "required": True})
         self.assertEqual(schema["fields"]["player.stats.wins"]["type"],
                          "integer")
         tres = self.write("player.tres", VALID_TRES)
@@ -912,9 +993,30 @@ class TestInitSchemaInference(DoctorTestCase):
                          {"path": "resource.version", "expected": 2})
         self.assertIn("player_name", schema["known_keys"])
         self.assertNotIn("resource", schema["known_keys"])
-        self.assertEqual(schema["fields"]["resource.script"]["type"],
-                         "any")
+        self.assertEqual(schema["fields"]["resource.script"],
+                         {"type": "variant", "variant": "ExtResource",
+                          "required": True})
         self.assertNotIn("1_abcd", json.dumps(schema))
+
+    def test_variant_inference_merge_rules(self):
+        first = self.write(
+            "a.cfg", "[player]\nposition=Vector2(1, 2)\n"
+                     "tint=Color(1, 0, 0)\nlabel=Vector2(0, 0)\n")
+        second = self.write(
+            "b.cfg", "[player]\nposition=Vector2(3, 4)\n"
+                     "tint=Vector3(0, 1, 0)\n"
+                     'label="origin"\n')
+        _proc, schema = self.infer("--from", first, "--from", second)
+        # Same constructor in every sample: the name is pinned.
+        self.assertEqual(schema["fields"]["player.position"],
+                         {"type": "variant", "variant": "Vector2",
+                          "required": True})
+        # Differing constructors: bare variant, any Variant accepted.
+        self.assertEqual(schema["fields"]["player.tint"],
+                         {"type": "variant", "required": True})
+        # Variant mixed with a plain type widens to any.
+        self.assertEqual(schema["fields"]["player.label"],
+                         {"type": "any", "required": True})
 
     def test_dynamic_keys_collapse_and_dot_keys_skipped(self):
         items = {"item-%03d-secret" % i: {"count": i}
@@ -1044,14 +1146,90 @@ class TestInitSchemaInference(DoctorTestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("too many fields", proc.stderr)
 
+    def _enum_samples(self, rows):
+        paths = []
+        for i, row in enumerate(rows):
+            paths.append(self.write_json("enum%d.json" % i, row))
+        args = []
+        for path in paths:
+            args += ["--from", path]
+        return args
+
+    def test_infer_enums_opt_in_only(self):
+        rows = [{"version": 1, "mode": m, "difficulty": d}
+                for m, d in (("story", "easy"), ("hard", "normal"),
+                             ("story", "hard"))]
+        args = self._enum_samples(rows)
+        _proc, schema = self.infer(*args)
+        self.assertNotIn("enum", json.dumps(schema))
+        self.assertNotIn("story", json.dumps(schema))
+        proc, schema = self.infer(*args, "--infer-enums")
+        self.assertEqual(schema["fields"]["mode"]["enum"],
+                         ["hard", "story"])
+        self.assertEqual(schema["fields"]["difficulty"]["enum"],
+                         ["easy", "hard", "normal"])
+        # The warning names the count, never the copied values.
+        self.assertIn("warning: --infer-enums copied", proc.stderr)
+        self.assertIn("2 field(s)", proc.stderr)
+        for value in ("story", "hard", "easy", "normal"):
+            self.assertNotIn(value, proc.stderr)
+
+    def test_infer_enums_limits_and_exclusions(self):
+        rows = []
+        for i in range(9):
+            rows.append({
+                "version": 1,
+                "single": "only",
+                "many": "value%d" % i,
+                "spaced": "has space" if i == 0 else "plain",
+                "long": "a" * 33 if i == 0 else "short",
+                "digit_start": "9lives" if i == 0 else "alive",
+                "player_name": "hero%d" % (i % 2),
+                "userId": "user%d" % (i % 2),
+                "account-id": "acct%d" % (i % 2),
+                "auth_token": "tok%d" % (i % 2),
+                "locale": "ko" if i % 2 else "en",
+                "level": i % 3,
+                "flag": bool(i % 2),
+                "mixed": "text" if i % 2 else i,
+                "nested": {"state": "open" if i % 2 else "closed"},
+            })
+        args = self._enum_samples(rows)
+        proc, schema = self.infer(*args, "--infer-enums")
+        fields = schema["fields"]
+        self.assertEqual(fields["nested.state"]["enum"],
+                         ["closed", "open"])
+        for path in ("single", "many", "spaced", "long",
+                     "digit_start", "player_name", "userId",
+                     "account-id", "auth_token", "locale", "level",
+                     "flag", "mixed"):
+            self.assertNotIn("enum", fields[path], path)
+        self.assertIn("1 field(s)", proc.stderr)
+        dumped = json.dumps(schema)
+        for leaked in ("hero0", "tok0", "has space", "9lives"):
+            self.assertNotIn(leaked, dumped)
+            self.assertNotIn(leaked, proc.stderr)
+
+    def test_infer_enums_needs_three_samples_and_from(self):
+        rows = [{"version": 1, "mode": "story"},
+                {"version": 1, "mode": "hard"}]
+        args = self._enum_samples(rows)
+        proc, schema = self.infer(*args, "--infer-enums")
+        self.assertNotIn("enum", schema["fields"]["mode"])
+        self.assertIn("at least 3 samples", proc.stderr)
+        self.assertNotIn("story", proc.stderr)
+        proc = run_cli("init-schema", "--infer-enums")
+        self.assertEqual(proc.returncode, 2)
+
     def test_completion_covers_inference_options(self):
         for shell in ("bash", "zsh", "fish"):
             proc = run_cli("completion", shell)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             words = ("-l from", "-l version-field", "-l no-version",
+                     "-l infer-enums",
                      "-l unknown-keys") if shell == "fish" else (
                          "--from", "--version-field", "--no-version",
-                         "--unknown-keys")
+                         "--infer-enums", "--unknown-keys")
             for word in words + ("warn error ignore",):
                 self.assertIn(word, proc.stdout, shell)
 
@@ -2479,6 +2657,190 @@ class TestDiff(DoctorTestCase):
                if c["path"] == "items[1].id"][0]
         self.assertEqual(seg["path_segments"], ["items", 1, "id"])
 
+    def test_array_mode_sequence_insert_delete(self):
+        old = self.write_json("old.json", {
+            "items": [{"id": 1}, {"id": 2}, {"id": 3}],
+            "tail": [1, 2, 3]})
+        new = self.write_json("new.json", {
+            "items": [{"id": 1}, {"id": 99}, {"id": 2}, {"id": 3}],
+            "tail": [1, 3]})
+        proc, report = self.diff_json("--array-mode", "sequence",
+                                      old, new)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(report["array_mode"], "sequence")
+        self.assertEqual(report["notes"], [])
+        kinds = {c["path"]: c["kind"] for c in report["changes"]}
+        # Insertion/deletion in place; nothing after them shifts.
+        self.assertEqual(kinds, {"items[1]": "added",
+                                 "tail[1]": "removed"})
+        self.assertEqual(report["summary"]["unchanged"], 5)
+        self.assertEqual(report["summary"]["sequence_fallbacks"], 0)
+        # Default stays index mode and reports the shift.
+        proc, report = self.diff_json(old, new)
+        self.assertEqual(report["array_mode"], "index")
+        kinds = {c["path"]: c["kind"] for c in report["changes"]}
+        self.assertEqual(kinds["items[1].id"], "changed")
+        self.assertEqual(kinds["items[3]"], "added")
+        proc = run_cli("diff", "--array-mode", "bogus", old, new)
+        self.assertEqual(proc.returncode, 2)
+
+    def test_array_mode_sequence_replace_pairs(self):
+        old = self.write_json("old.json", {
+            "items": [{"id": 1, "hp": 10}, {"id": 2}, {"id": 3}],
+            "gone": [1, 2, 3]})
+        new = self.write_json("new.json", {
+            "items": [{"id": 1, "hp": 7}, {"id": 2}, {"id": 3},
+                      {"id": 4}],
+            "gone": [9]})
+        proc, report = self.diff_json("--array-mode", "sequence",
+                                      old, new)
+        kinds = {c["path"]: c["kind"] for c in report["changes"]}
+        # Replaced block pairs in order and recurses to the leaf;
+        # excess elements of the longer side are added/removed.
+        self.assertEqual(kinds, {"items[0].hp": "changed",
+                                 "items[3]": "added",
+                                 "gone[0]": "changed",
+                                 "gone[1]": "removed",
+                                 "gone[2]": "removed"})
+        self.assertEqual(report["summary"]["unchanged"], 3)
+
+    def test_array_mode_sequence_duplicates_and_move(self):
+        old = self.write_json("old.json", {"a": [1, 1, 2],
+                                           "b": ["x", "y", "z"]})
+        new = self.write_json("new.json", {"a": [1, 1, 1, 2],
+                                           "b": ["y", "z", "x"]})
+        proc, report = self.diff_json("--array-mode", "sequence",
+                                      old, new)
+        kinds = [(c["path"], c["kind"]) for c in report["changes"]]
+        self.assertEqual(kinds, [("a[2]", "added"),
+                                 ("b[0]", "removed"),
+                                 ("b[2]", "added")])
+        self.assertEqual(report["summary"]["unchanged"], 5)
+        # Root arrays align the same way.
+        old = self.write_json("root-old.json", [1, 2, 3])
+        new = self.write_json("root-new.json", [0, 1, 2, 3])
+        proc, report = self.diff_json("--array-mode", "sequence",
+                                      old, new)
+        self.assertEqual([(c["path"], c["kind"])
+                          for c in report["changes"]],
+                         [("[0]", "added")])
+        self.assertEqual(report["summary"]["unchanged"], 3)
+
+    def test_array_mode_sequence_equality_rules(self):
+        # Key order, 1 vs 1.0: equal elements align as unchanged.
+        old = self.write_json("old.json",
+                              {"a": [{"x": 1, "y": 2}, 1, True]})
+        new = self.write_json("new.json",
+                              {"a": [0, {"y": 2, "x": 1}, 1.0, True]})
+        proc, report = self.diff_json("--array-mode", "sequence",
+                                      old, new)
+        self.assertEqual([(c["path"], c["kind"])
+                          for c in report["changes"]],
+                         [("a[0]", "added")])
+        self.assertEqual(report["summary"]["unchanged"], 4)
+        # Strict number types: 1 -> 1.0 no longer aligns as equal.
+        proc, report = self.diff_json("--array-mode", "sequence",
+                                      "--strict-number-types",
+                                      old, new)
+        kinds = {c["path"]: c["kind"] for c in report["changes"]}
+        self.assertEqual(kinds, {"a[0]": "added",
+                                 "a[2]": "type_changed"})
+        # true vs 1 stays a type change, never an equal match.
+        old = self.write_json("b-old.json", {"a": [True, 2]})
+        new = self.write_json("b-new.json", {"a": [1, 2]})
+        proc, report = self.diff_json("--array-mode", "sequence",
+                                      old, new)
+        self.assertEqual([(c["path"], c["kind"])
+                          for c in report["changes"]],
+                         [("a[0]", "type_changed")])
+        # Variant elements align by constructor and arguments.
+        old = self.write("v-old.cfg",
+                         "[p]\npoints=[Vector2(1, 2), Vector2(3, 4)]\n")
+        new = self.write(
+            "v-new.cfg",
+            "[p]\npoints=[Vector2(9, 9), Vector2(1, 2), "
+            "Vector2(3, 5)]\n")
+        proc, report = self.diff_json("--array-mode", "sequence",
+                                      old, new)
+        kinds = {c["path"]: c["kind"] for c in report["changes"]}
+        self.assertEqual(kinds, {"p.points[0]": "added",
+                                 "p.points[2][1]": "changed"})
+        self.assertEqual(report["summary"]["unchanged"], 3)
+
+    def test_array_mode_sequence_nested_and_ignore(self):
+        old = self.write_json("old.json", {
+            "grid": [[1, 2], [3, 4]],
+            "items": [{"id": 1, "seen": 1}, {"id": 2, "seen": 2}]})
+        new = self.write_json("new.json", {
+            "grid": [[1, 9, 2], [3, 4]],
+            "items": [{"id": 0, "seen": 0}, {"id": 1, "seen": 100},
+                      {"id": 2, "seen": 200}]})
+        proc, report = self.diff_json(
+            "--array-mode", "sequence",
+            "--ignore", "items[*].seen", old, new)
+        kinds = {c["path"]: c["kind"] for c in report["changes"]}
+        self.assertEqual(kinds, {"grid[0][1]": "added",
+                                 "items[0]": "added"})
+        # Ignored leaves inside aligned elements are counted, not
+        # silently treated as unchanged.
+        self.assertEqual(report["summary"]["ignored"], 2)
+        self.assertEqual(report["summary"]["unchanged"], 6)
+
+    def test_array_mode_sequence_values_hidden(self):
+        secret = "SECRET-TOKEN-9f27-do-not-print"
+        old = self.write_json("old.json", {"a": [secret, 1]})
+        new = self.write_json("new.json", {"a": [0, secret, 1]})
+        for fmt in ("text", "json"):
+            proc = run_cli("diff", "--array-mode", "sequence",
+                           "--format", fmt, old, new)
+            self.assertEqual(proc.returncode, 1)
+            self.assertNotIn(secret, proc.stdout + proc.stderr, fmt)
+            self.assertNotIn("fingerprint",
+                             proc.stdout.lower(), fmt)
+
+    def test_array_mode_sequence_fallback_note(self):
+        old = self.write_json("old.json",
+                              {"items": list(range(1001))})
+        new = self.write_json("new.json",
+                              {"items": [999999] + list(range(1001))})
+        proc, report = self.diff_json("--array-mode", "sequence",
+                                      old, new)
+        self.assertEqual(proc.returncode, 1)
+        # Product over the cap: index fallback, noted, not silent.
+        self.assertEqual(report["summary"]["sequence_fallbacks"], 1)
+        self.assertEqual(len(report["notes"]), 1)
+        note = report["notes"][0]
+        self.assertEqual(note["path"], "items")
+        self.assertEqual(note["path_segments"], ["items"])
+        self.assertEqual(note["kind"], "array_sequence_fallback")
+        self.assertIn("compared by index", note["message"])
+        self.assertEqual(report["summary"]["changed"], 1001)
+        self.assertEqual(report["summary"]["added"], 1)
+        proc = run_cli("diff", "--array-mode", "sequence", old, new)
+        self.assertIn("note: items: array too large for sequence "
+                      "comparison; compared by index", proc.stdout)
+        self.assertIn("1 array sequence fallback", proc.stdout)
+        proc = run_cli("diff", "--array-mode", "sequence",
+                       "--stat", old, new)
+        self.assertEqual(len(proc.stdout.strip().splitlines()), 1)
+        self.assertIn("1 array sequence fallback", proc.stdout)
+
+    def test_array_mode_sequence_work_budget(self):
+        old = self.write_json("old.json", {
+            "a%d" % i: list(range(999)) for i in range(5)})
+        new = self.write_json("new.json", {
+            "a%d" % i: [999999] + list(range(999)) for i in range(5)})
+        proc, report = self.diff_json("--array-mode", "sequence",
+                                      old, new)
+        self.assertEqual(proc.returncode, 1)
+        # Four arrays fit the total work budget; the fifth falls
+        # back to index with a note instead of running unbounded.
+        self.assertEqual(report["summary"]["sequence_fallbacks"], 1)
+        self.assertEqual(report["notes"][0]["path"], "a4")
+        self.assertIn("work budget", report["notes"][0]["message"])
+        self.assertEqual(report["summary"]["added"], 5)
+        self.assertEqual(report["summary"]["changed"], 999)
+
     def test_variant_values(self):
         old = self.write("old.cfg",
                          "[player]\nposition=Vector2(12, 34)\n")
@@ -2675,6 +3037,27 @@ class TestDiff(DoctorTestCase):
         bad = self.write_json("bad3.json", {"ignore": "playtime"})
         proc = run_cli("diff", "--config", bad, old, new)
         self.assertEqual(proc.returncode, 2)
+        # array_mode from config; CLI wins over it.
+        seq_old = self.write_json("seq-old.json", {"a": [1, 2]})
+        seq_new = self.write_json("seq-new.json", {"a": [0, 1, 2]})
+        config = self.write_json("seq-config.json",
+                                 {"array_mode": "sequence"})
+        proc = run_cli("diff", "--config", config,
+                       "--format", "json", seq_old, seq_new)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["array_mode"], "sequence")
+        self.assertEqual([(c["path"], c["kind"])
+                          for c in report["changes"]],
+                         [("a[0]", "added")])
+        proc = run_cli("diff", "--config", config,
+                       "--array-mode", "index", "--format", "json",
+                       seq_old, seq_new)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["array_mode"], "index")
+        self.assertEqual(report["summary"]["changed"], 2)
+        bad = self.write_json("bad4.json", {"array_mode": "bogus"})
+        proc = run_cli("diff", "--config", bad, seq_old, seq_new)
+        self.assertEqual(proc.returncode, 2)
 
     def test_input_format_overrides(self):
         old = self.write("old.dat", '{"a": 1}')
@@ -2728,16 +3111,184 @@ class TestDiff(DoctorTestCase):
                  hashlib.sha256(new.read_bytes()).hexdigest())
         self.assertEqual(before, after)
 
+    TRES_SECTIONS_OLD = """[gd_resource type="Resource" load_steps=3 format=3]
+
+[ext_resource type="Script" path="res://scripts/player_save.gd" id="1_abcd"]
+
+[sub_resource type="Resource" id="Resource_xyz"]
+hp = 80
+label = "secret-old-label"
+
+[resource]
+script = ExtResource("1_abcd")
+data = SubResource("Resource_xyz")
+version = 2
+"""
+
+    def test_tres_ext_sub_sections_compare(self):
+        old = self.write("old.tres", self.TRES_SECTIONS_OLD)
+        new = self.write("new.tres", """[gd_resource type="Resource" load_steps=4 format=3]
+
+[ext_resource type="Script" path="res://scripts/player_save_v2.gd" id="1_abcd"]
+
+[ext_resource type="Texture2D" path="res://icon.png" id="2_efgh"]
+
+[sub_resource type="Resource" id="Resource_xyz"]
+hp = 70
+label = "secret-new-label"
+
+[resource]
+script = ExtResource("1_abcd")
+data = SubResource("Resource_xyz")
+version = 2
+""")
+        proc, report = self.diff_json(old, new)
+        self.assertEqual(proc.returncode, 1)
+        kinds = {c["path"]: c["kind"] for c in report["changes"]}
+        self.assertEqual(kinds, {
+            "ext_resource.1_abcd.path": "changed",
+            "ext_resource.2_efgh": "added",
+            "sub_resource.Resource_xyz.hp": "changed",
+            "sub_resource.Resource_xyz.label": "changed",
+        })
+        seg = [c for c in report["changes"]
+               if c["path"] == "ext_resource.1_abcd.path"][0]
+        self.assertEqual(seg["path_segments"],
+                         ["ext_resource", "1_abcd", "path"])
+        # Values stay hidden by default, section attributes included.
+        for leaked in ("secret-old-label", "secret-new-label",
+                       "player_save.gd", "player_save_v2.gd",
+                       "icon.png"):
+            self.assertNotIn(leaked, proc.stdout)
+        proc = run_cli("diff", old, new)
+        self.assertIn("~ ext_resource.1_abcd.path (string)",
+                      proc.stdout)
+        self.assertNotIn("secret-old-label", proc.stdout)
+        proc, report = self.diff_json("--show-values", old, new)
+        shown = {c["path"]: c for c in report["changes"]}
+        self.assertEqual(
+            shown["sub_resource.Resource_xyz.label"]["old"],
+            "secret-old-label")
+        # --ignore can drop a whole kind or one attribute everywhere.
+        proc, report = self.diff_json(
+            "--ignore", "ext_resource", "--ignore", "sub_resource",
+            old, new)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertEqual(report["changes"], [])
+        self.assertEqual(report["summary"]["ignored"], 2)
+        proc, report = self.diff_json(
+            "--ignore", "ext_resource.*.path", old, new)
+        paths = {c["path"] for c in report["changes"]}
+        self.assertNotIn("ext_resource.1_abcd.path", paths)
+        self.assertIn("ext_resource.2_efgh", paths)
+
+    def test_tres_id_churn_and_identical(self):
+        old = self.write("old.tres", self.TRES_SECTIONS_OLD)
+        churned = self.write(
+            "churn.tres",
+            self.TRES_SECTIONS_OLD.replace("1_abcd", "9_zzzz"))
+        proc, report = self.diff_json(old, churned)
+        kinds = {c["path"]: c["kind"] for c in report["changes"]}
+        self.assertEqual(kinds, {
+            "ext_resource.1_abcd": "removed",
+            "ext_resource.9_zzzz": "added",
+            "resource.script[0]": "changed",
+        })
+        # The documented escape hatch for id churn.
+        proc, report = self.diff_json(
+            "--ignore", "ext_resource", "--ignore", "resource.script",
+            old, churned)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertTrue(report["identical"])
+        proc, report = self.diff_json(old, old)
+        self.assertEqual(proc.returncode, 0)
+        self.assertTrue(report["identical"])
+        self.assertEqual(report["changes"], [])
+
+    def test_tres_missing_id_and_cross_format(self):
+        old = self.write("old.tres", """[gd_resource type="Resource" load_steps=2 format=3]
+
+[sub_resource type="Resource"]
+hp = 80
+
+[resource]
+version = 2
+""")
+        new = self.write("new.tres", old.read_text(
+            encoding="utf-8").replace("hp = 80", "hp = 70"))
+        proc, report = self.diff_json(old, new)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual([c["path"] for c in report["changes"]],
+                         ['sub_resource["#0"].hp'])
+        self.assertTrue(any(
+            f["code"] == "GSD032"
+            for f in report["old"]["findings"]))
+        # Against another format only non-empty kinds appear: no
+        # empty ext_resource noise for an ext-free .tres.
+        plain = self.write_json("plain.json",
+                                {"resource": {"version": 2}})
+        proc, report = self.diff_json(plain, old)
+        self.assertEqual([c["path"] for c in report["changes"]],
+                         ["sub_resource"])
+
+    def test_tres_sections_do_not_leak_into_schema_infer_migrate(self):
+        source = self.write("player.tres", self.TRES_SECTIONS_OLD)
+        # Schema paths stay resource-only; ext/sub sections are not
+        # unknown keys even under unknown_keys=error.
+        schema = self.write_json("tres-schema.json", {
+            "root_type": "object",
+            "version": {"path": "resource.version", "expected": 2},
+            "fields": {"resource.version": {"type": "integer"}},
+            "unknown_keys": "error",
+            "known_keys": ["script", "data", "version"],
+        })
+        proc, report = self.check_json("--schema", schema, source)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertEqual(report["summary"]["errors"], 0)
+        self.assertEqual(report["summary"]["warnings"], 0)
+        # Inference likewise sees only resource.* fields.
+        proc = run_cli("init-schema", "--from", source)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        inferred = json.loads(proc.stdout)
+        self.assertFalse(any(
+            path.startswith(("ext_resource", "sub_resource"))
+            for path in inferred["fields"]))
+        self.assertNotIn("ext_resource", inferred["known_keys"])
+        self.assertNotIn("sub_resource", inferred["known_keys"])
+        # Migrate still rewrites only [resource] lines and preserves
+        # the ext/sub sections verbatim.
+        rules = self.write_json("rules.json", {
+            "from_version": 2, "to_version": 3,
+            "version_path": "resource.version",
+            "operations": [
+                {"op": "set", "path": "resource.coins", "value": 5},
+            ],
+        })
+        out = self.dir / "player_v3.tres"
+        proc = run_cli("migrate", source, "--rules", rules,
+                       "--output", out)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        text = out.read_text(encoding="utf-8")
+        self.assertIn('path="res://scripts/player_save.gd"', text)
+        self.assertIn('label = "secret-old-label"', text)
+        self.assertIn("coins = 5", text)
+
     def test_completion_diff(self):
         for shell in ("bash", "zsh"):
             proc = run_cli("completion", shell)
             for word in ("diff", "--show-values", "--ignore",
-                         "--max-changes", "--input-format-old"):
+                         "--max-changes", "--input-format-old",
+                         "--array-mode", "index sequence"):
                 self.assertIn(word, proc.stdout, (shell, word))
         proc = run_cli("completion", "fish")
         for word in ("-l show-values", "-l ignore", "-l max-changes",
-                     "-l input-format-old", "-l strict-number-types"):
+                     "-l input-format-old", "-l strict-number-types",
+                     "-l array-mode", "-a 'index sequence'"):
             self.assertIn(word, proc.stdout, word)
+        mode_lines = [line for line in proc.stdout.splitlines()
+                      if "-l array-mode" in line]
+        self.assertTrue(mode_lines)
+        self.assertTrue(all("diff" in line for line in mode_lines))
         show_lines = [line for line in proc.stdout.splitlines()
                       if "-l show-values" in line]
         self.assertTrue(show_lines)

@@ -50,8 +50,8 @@ godot-save-doctor check save.json
 godot-save-doctor check <path...> [options]
 godot-save-doctor migrate <file> [--rules FILE] [--output FILE] [--force] [--input-format auto|json|config|tres] [--format text|json] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE]
 godot-save-doctor triage <path...> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N] [--top N]
-godot-save-doctor diff <old> <new> [--format text|json] [--show-values] [--ignore PATH] [--max-changes N] [--stat] [--exit-zero] [--input-format auto|json|config|tres] [--input-format-old auto|json|config|tres] [--input-format-new auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--strict-number-types] [--config FILE]
-godot-save-doctor init-schema [path] [--from FILE ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--unknown-keys warn|error|ignore]
+godot-save-doctor diff <old> <new> [--format text|json] [--show-values] [--ignore PATH] [--max-changes N] [--stat] [--exit-zero] [--input-format auto|json|config|tres] [--input-format-old auto|json|config|tres] [--input-format-new auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--strict-number-types] [--array-mode index|sequence] [--config FILE]
+godot-save-doctor init-schema [path] [--from FILE ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--infer-enums] [--unknown-keys warn|error|ignore]
 godot-save-doctor init-rules [path]
 godot-save-doctor init-config [path]
 godot-save-doctor completion bash|zsh|fish
@@ -125,12 +125,32 @@ godot-save-doctor diff save.json.bak save.json
 比较是语义层面的：空白、注释、key顺序和数字写法不算差异。每处
 变化为 `added`、`removed`、`changed` 或 `type_changed`，按key路径
 （`player.hp`、`inventory[2]`）报告；新增或删除的子树折叠为根部
-一条，并显示容器大小。数组按索引比较，因此在中间插入会使后续
-条目移位。`true` 与 `1` 是类型变化；`1` 与 `1.0` 除非加
+一条，并显示容器大小。数组默认按索引比较（`--array-mode
+index`），因此在中间插入会使后续条目移位。使用
+`--array-mode sequence` 时，相等元素就地对齐：插入或删除只报告
+一条 `added`/`removed`，替换块按顺序配对并递归比较（因此被修改
+的对象仍报告其变化的叶子），路径对新增/变化使用新索引、对删除
+使用旧索引。非常大的数组——任一侧超过 100,000 个元素、旧×新
+大小乘积超过 1,000,000，或 sequence 总运算预算 4,000,000 被
+超过——该数组回退为索引比较并给出注释（文本 `note:` 行；JSON
+`notes` 与 `summary.sequence_fallbacks`），绝不静默切换。用于
+对齐的元素 fingerprint 仅供内部使用，永不打印。`true` 与 `1`
+是类型变化；`1` 与 `1.0` 除非加
 `--strict-number-types` 否则不算差异。ConfigFile 的段与 JSON 对象
 对齐（`[player] hp=80` 即 `player.hp`），`.tres` 属性保留
 `resource.` 前缀，`Vector2(12, 34)` 等 Variant 值逐参数比较
-（`player.position[1]`）。
+（`player.position[1]`）。`.tres` 的 `[ext_resource]` 和
+`[sub_resource]` 段也会比较，路径为
+`ext_resource.<id>.<属性>`、`sub_resource.<id>.<属性>`（包括
+`type`、`path` 等头部属性和段内的属性行；`id` 本身是路径段，
+没有 `id` 的段（`GSD032` 警告）以 `"#0"` 之类的位置键比较）。
+这是 diff 专用的视图：check 模式、模式推断和 migrate 仍只看
+`resource.`。注意 Godot 重新保存时可能重新编号资源 id，因此内容
+未变也可能出现一段 `removed` 加一段 `added`（以及
+`resource.script[0]` 之类引用参数的变化）；若这类噪声不需要，
+可用 `--ignore ext_resource --ignore sub_resource` 忽略（引用
+属性也要一并，如 `--ignore resource.script`），或按属性缩小，
+如 `--ignore 'ext_resource.*.path'`。
 
 **默认不打印值**——只显示路径、变化种类和类型（及容器大小），
 因此 diff 报告可以像其他报告一样分享。只有显式加 `--show-values`
@@ -144,7 +164,8 @@ godot-save-doctor diff save.json.bak save.json
 忽略数量始终报告）、`--max-changes N`（显示上限，默认 `1000`，
 `0` 显示全部；摘要始终统计全部变化）、`--stat`（只打印摘要行）、
 `--exit-zero`（有差异也以 0 退出）、两边共用的 `--input-format`
-或单侧的 `--input-format-old` / `--input-format-new`，以及通用的
+或单侧的 `--input-format-old` / `--input-format-new`、
+`--array-mode index|sequence`（默认 `index`），以及通用的
 `--max-file-mb`、`--project-root`、`--checksum`、`--config`。
 不接受目录（退出码 2）。任一文件解析失败时，报告两边发现并带
 `comparable: false`，退出码为 1（加 `--exit-zero` 也一样）；警告
@@ -254,7 +275,8 @@ godot-save-doctor triage save.json save.json.bak --format html > report.html
 `triage` 另有 `schema`；`migrate` 另有 `rules`（配置中提供时可
 省略 `--rules`）；`diff` 另有 `input_format_old`、
 `input_format_new`、`ignore`（路径列表）、`max_changes`、`stat`、
-`exit_zero`、`strict_number_types`。值与对应选项的选项相同。`init-config` 打印
+`exit_zero`、`strict_number_types`、`array_mode`。值与对应选项的
+选项相同。`init-config` 打印
 通用键模板，或写入路径且不覆盖已有文件。
 
 目录扫描键（`check`、`triage`）：`exclude`（glob 字符串列表；
@@ -273,15 +295,27 @@ CLI 的 `--exclude` 替换配置列表）、`include_hidden`（布尔值）、
 `known_keys`、`unknown_keys`（默认 `warn`），以及当已知候选
 （`version`、`save_version`、`meta.version`、`resource.version`
 等）在每个样本中恰好出现一个时的版本字段。可用 `--version-field`
-显式指定，或用 `--no-version` 禁用。不会推断范围、长度、模式或
-enum，因此不会复制观察到的存档值（版本值本身除外）。动态键对象
+显式指定，或用 `--no-version` 禁用。不会推断范围、长度或模式，
+enum 只在显式 opt-in `--infer-enums` 时推断，因此默认不会复制
+观察到的存档值（版本值本身除外）。`--infer-enums` 需要至少 3 个
+样本，只为具有 2-8 个不同短标识符式字符串值（以字母开头，后接
+字母、数字、`_` 或 `-`，最多 32 个字符）的字符串字段生成 `enum`。
+路径最后一段属于身份/秘密类（`name`、`id`、`token`、`secret`、
+`password`、`email`、`path`、`url`、`locale`、`language`、
+`player`、`user`、`account`，包括 `player_name`、`userId` 等
+形式）时始终排除；不会推断数字或 boolean enum。推断出 enum 时，
+会在标准错误警告有多少字段把观察值复制进了架构（不输出值本身）；
+分享前请复查。动态键对象
 （子键超过 64 个，或大多为标识符式键）会折叠到父字段；含点号的键
-无法用点路径表示，会被跳过。Variant 值推断为 `any`。带错误或警告
+无法用点路径表示，会被跳过。Variant 值推断为 `variant` 类型：
+每个样本都使用同一构造器时固定其名称（例如
+`"variant": "Vector2"`），构造器不同时不写名称；某些样本中是
+Variant、其他样本中是普通值的字段会放宽为 `any`。带错误或警告
 的样本（包括校验和不匹配，`--checksum off` 除外）和混合格式会以
 退出码 2 拒绝；推断出的架构在写入前会用每个样本自检。输出路径
 不能是已存在的文件，也不能是任一样本。结果应视为草案：请复查
 `required`（单个样本会把一切标为 required），并按游戏规则添加
-范围和 enum。
+范围。
 
 
 ### `completion`
@@ -300,7 +334,7 @@ enum，因此不会复制观察到的存档值（版本值本身除外）。动�
 
 ## 检查内容
 
-每条发现都带有检查代码（`GSD001`–`GSD038`，见下表；0.2.0 阶段
+每条发现都带有检查代码（`GSD001`–`GSD038`，见下表；0.2.1 阶段
 代码表仍可能变化）和严重程度（`error`、`warning` 或 `info`）。
 类别包括：
 
@@ -378,6 +412,7 @@ summary: {files, errors, warnings, infos, suppressed}}`。
   "fields": {
     "player.name": {"type": "string", "required": true, "min_length": 1},
     "player.hp": {"type": "number", "min": 0, "max": 9999},
+    "player.position": {"type": "variant", "variant": "Vector2"},
     "mode": {"type": "string", "enum": ["story", "hard"]},
     "inventory": {"type": "array", "min_items": 0}
   },
@@ -391,7 +426,12 @@ summary: {files, errors, warnings, infos, suppressed}}`。
 - 字段路径使用点号表示。ConfigFile 存档为 `section.key`，`.tres`
   存档为 `resource.<属性>`。
 - 类型有 `string`、`number`、`integer`、`boolean`、`array`、
-  `object`、`null` 和 `any`。boolean 不被当作 number。
+  `object`、`null`、`any` 和 `variant`。boolean 不被当作 number。
+  `variant` 匹配 ConfigFile 和 `.tres` 存档中 `Vector2(12, 34)` 等
+  Godot Variant 构造器值，包括 `ExtResource(...)` 和
+  `SubResource(...)` 引用；加上 `"variant": "Vector2"` 可只允许该
+  构造器，省略名称则接受任意 Variant 值。为保持兼容，`object`
+  仍像 `variant` 类型出现之前那样接受 Variant 值。
 - `version` 指定保存存档格式版本的字段。`expected` 指定一个确切值，
   `min`/`max` 指定可接受的版本范围；超出范围会被报告。
 - `fields` 中的每一项默认必填（`required` 默认为 `true`）；可选字段

@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 from array import array
+import difflib
 import copy
 import datetime
 import fnmatch
@@ -47,11 +48,12 @@ import math
 import os
 import re
 import stat
+import struct
 import sys
 import tempfile
 from urllib.parse import quote
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 TOOL = "godot-save-doctor"
 
 MAX_DEPTH = 100
@@ -71,12 +73,36 @@ MAX_SCAN_DEPTH = 64
 DEFAULT_MAX_FILES = {"check": 10000, "triage": 1000}
 DEFAULT_MAX_TOTAL_MB = 512.0
 DEFAULT_TRIAGE_TOP = 50
-# Schema inference (init-schema --from): structure only, never ranges,
-# lengths, or enums, so observed save values are not copied.
+# Schema inference (init-schema --from): structure only by default,
+# never ranges or lengths, so observed save values are not copied.
+# String enums are inferred only with the explicit --infer-enums
+# opt-in and only under the tight limits below.
 INFER_MAX_SAMPLES = 100
+INFER_ENUM_MIN_SAMPLES = 3
+INFER_ENUM_MIN_VALUES = 2
+INFER_ENUM_MAX_VALUES = 8
+INFER_ENUM_VALUE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+# Last path segments naming identity/secret-ish data never get an
+# inferred enum, even with --infer-enums: a repeated player name or
+# token is not a closed value set.  Matched per name token, so
+# player_name, userId, and account-id all count.
+INFER_ENUM_EXCLUDED_SEGMENTS = frozenset((
+    "name", "id", "token", "secret", "password", "email", "path",
+    "url", "locale", "language", "player", "user", "account",
+    "username", "userid", "playername", "accountid"))
 INFER_MAX_TOTAL_BYTES = 64 * 1024 * 1024
 INFER_MAX_FIELDS = 2000
 INFER_DYNAMIC_CHILD_LIMIT = 64
+# Diff array comparison.  Sequence mode is opt-in; the product cap
+# bounds one SequenceMatcher run and the work budget bounds all of
+# them in a single diff, so many medium arrays cannot add up to an
+# unbounded comparison.  Over-cap arrays fall back to index mode.
+DIFF_ARRAY_MODES = ("index", "sequence")
+DIFF_SEQUENCE_MAX_ELEMENTS = 100000
+DIFF_SEQUENCE_MAX_PRODUCT = 1000000
+DIFF_SEQUENCE_WORK_BUDGET = 4000000
+DIFF_FINGERPRINT_CACHE_LIMIT = 200000
+
 INFER_VERSION_CANDIDATES = {
     "json": ("version", "save_version", "schema_version",
              "format_version", "meta.version", "metadata.version",
@@ -942,7 +968,11 @@ def parse_tres_text(text, project_root=None):
     lines = text.splitlines()
     data = {"resource": {}}
     extra = {"lines": lines, "resource_spans": [],
-             "resource_end": None, "resource_start": None}
+             "resource_end": None, "resource_start": None,
+             # ext/sub section attributes by id, for diff only; the
+             # data model (schema, inference, migrate) stays
+             # resource-only.
+             "tres_sections": {"ext_resource": {}, "sub_resource": {}}}
     resource_ids = {}
     references = []
     ext_count = 0
@@ -951,6 +981,7 @@ def parse_tres_text(text, project_root=None):
     load_steps = None
     current = None          # section kind
     current_keys = set()
+    current_section = None  # ext/sub attribute dict being filled
     first_content = True
     i = 0
     while i < len(lines):
@@ -979,6 +1010,7 @@ def parse_tres_text(text, project_root=None):
             first_content = False
             current = kind
             current_keys = set()
+            current_section = None
             if kind == "gd_resource":
                 if header_seen:
                     findings.append(finding(
@@ -1013,16 +1045,29 @@ def parse_tres_text(text, project_root=None):
                 else:
                     sub_count += 1
                 rid = attrs.get("id")
+                # Header attributes (type/path/uid) minus the id,
+                # which becomes the path segment in diff.
+                current_section = {k: v for k, v in attrs.items()
+                                   if k != "id"}
                 if rid is None:
                     findings.append(finding(
                         "GSD032", "warning",
                         "[%s] has no id attribute" % kind, line=lineno))
+                    # No id to key on: compare under a positional
+                    # "#N" key so changes are not silently dropped.
+                    ordinal = (ext_count if kind == "ext_resource"
+                               else sub_count) - 1
+                    extra["tres_sections"][kind]["#%d" % ordinal] = \
+                        current_section
                 elif str(rid) in resource_ids:
                     findings.append(finding(
                         "GSD017", "error",
                         "duplicate resource id", line=lineno))
+                    current_section = None
                 else:
                     resource_ids[str(rid)] = kind
+                    extra["tres_sections"][kind][str(rid)] = \
+                        current_section
                 if kind == "ext_resource":
                     path = attrs.get("path")
                     if not isinstance(path, str):
@@ -1099,6 +1144,9 @@ def parse_tres_text(text, project_root=None):
             if isinstance(item, VariantValue) and item.name in (
                     "ExtResource", "SubResource") and item.args:
                 references.append((str(item.args[0]), lineno))
+        if current in ("ext_resource", "sub_resource") \
+                and current_section is not None:
+            current_section[key] = value
         if current == "resource":
             data["resource"][key] = value
             extra["resource_spans"].append(
@@ -1425,7 +1473,9 @@ def type_name(value):
 
 
 SCHEMA_TYPES = ("string", "number", "integer", "boolean", "array",
-                "object", "null", "any")
+                "object", "null", "any", "variant")
+
+_VARIANT_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def load_json_file(path, what):
@@ -1456,6 +1506,17 @@ def validate_schema_shape(schema):
         if ftype not in SCHEMA_TYPES:
             raise UsageError("schema field %r has unknown type %r"
                              % (path, ftype))
+        if "variant" in spec:
+            if ftype != "variant":
+                raise UsageError(
+                    "schema field %r has 'variant' but its type is %r; "
+                    "'variant' requires type 'variant'" % (path, ftype))
+            variant_name = spec["variant"]
+            if not isinstance(variant_name, str) \
+                    or not _VARIANT_NAME_RE.match(variant_name):
+                raise UsageError(
+                    "schema field %r has invalid variant constructor "
+                    "name %r" % (path, variant_name))
         if "pattern" in spec:
             try:
                 re.compile(spec["pattern"])
@@ -1473,9 +1534,31 @@ def validate_schema_shape(schema):
     return schema
 
 
-def _type_matches(value, ftype):
+def _schema_type_name(value):
+    """Type label for schema findings, naming Variant constructors."""
+    if isinstance(value, VariantValue):
+        return "variant:%s" % value.name
+    return type_name(value)
+
+
+def _schema_expected_name(ftype, variant_name=None):
+    if ftype == "variant" and variant_name:
+        return "variant:%s" % variant_name
+    return ftype
+
+
+def _type_matches(value, ftype, variant_name=None):
     if ftype == "any":
         return True
+    if ftype == "variant":
+        return isinstance(value, VariantValue) and (
+            variant_name is None or value.name == variant_name)
+    if ftype == "object":
+        # Compatibility: before the variant type existed, a Variant
+        # constructor value was reported (and matched) as "object",
+        # so existing schemas keep passing.  Use type "variant" to
+        # pin a field to Variant values specifically.
+        return isinstance(value, (dict, VariantValue))
     if ftype == "number":
         return (isinstance(value, (int, float))
                 and not isinstance(value, bool)
@@ -1497,7 +1580,7 @@ def apply_schema(data, schema, fmt):
         findings.append(finding(
             "GSD026", "error",
             "root value is %s, schema expects %s"
-            % (type_name(data), root_type)))
+            % (_schema_type_name(data), root_type)))
     version_spec = schema.get("version") or {}
     if version_spec:
         vpath = version_spec.get("path", "version")
@@ -1534,10 +1617,13 @@ def apply_schema(data, schema, fmt):
                     "GSD020", "error", "required field is missing", key=path))
             continue
         ftype = spec.get("type", "any")
-        if not _type_matches(value, ftype):
+        variant_name = spec.get("variant") if ftype == "variant" else None
+        if not _type_matches(value, ftype, variant_name):
             findings.append(finding(
                 "GSD021", "error",
-                "field is %s, schema expects %s" % (type_name(value), ftype),
+                "field is %s, schema expects %s"
+                % (_schema_type_name(value),
+                   _schema_expected_name(ftype, variant_name)),
                 key=path))
             continue
         if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -2716,7 +2802,8 @@ CONFIG_SPECS = {
                  stat=("stat", "bool", None),
                  exit_zero=("exit_zero", "bool", None),
                  strict_number_types=("strict_number_types", "bool",
-                                      None)),
+                                      None),
+                 array_mode=("array_mode", "enum", DIFF_ARRAY_MODES)),
 }
 _CONFIG_DEFAULTS = {"input_format": "auto", "format": "text",
                     "fail_on": "error", "max_file_mb": DEFAULT_MAX_MB,
@@ -2813,6 +2900,8 @@ def apply_config(args):
         for attr in ("stat", "exit_zero", "strict_number_types"):
             if getattr(args, attr, None) is None:
                 setattr(args, attr, False)
+        if getattr(args, "array_mode", None) is None:
+            args.array_mode = "index"
     if args.command == "migrate" and not args.rules:
         raise UsageError("--rules is required (or set 'rules' in "
                          "--config)")
@@ -3128,7 +3217,13 @@ def cmd_triage(args):
 # only the path, kind and types (plus container sizes); --show-values
 # is the explicit CLI-only opt-in and cannot be set from a config
 # file.  ConfigFile sections align with JSON objects (player.hp), and
-# .tres properties keep their resource. prefix.
+# .tres properties keep their resource. prefix, and ext/sub
+# resource sections compare as ext_resource.<id>.<attribute> /
+# sub_resource.<id>.<attribute>.  Arrays compare by
+# index by default; --array-mode sequence instead aligns equal
+# elements by an internal fingerprint (never printed) so insertions
+# and deletions are reported in place, with an index fallback note
+# when an array is too large for the sequence work caps.
 # ---------------------------------------------------------------------------
 
 _DIFF_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -3157,7 +3252,12 @@ def _diff_path_text(segments):
     for segment in segments:
         if isinstance(segment, int):
             parts.append("[%d]" % segment)
-        elif _DIFF_IDENT_RE.match(segment):
+        elif _DIFF_IDENT_RE.match(segment) or (
+                len(parts) == 1
+                and segments[0] in ("ext_resource", "sub_resource")
+                and re.match(r"^[A-Za-z0-9_]+$", segment)):
+            # .tres ids usually start with a digit (1_abcd); keep
+            # them dotted: ext_resource.1_abcd.path
             parts.append(("." if parts else "") + segment)
         else:
             parts.append("[%s]" % json.dumps(segment,
@@ -3262,6 +3362,354 @@ def _diff_record(changes, segments, kind, old=_MISSING, new=_MISSING):
     changes.append(entry)
 
 
+def _diff_ignore_may_apply_below(segments, patterns):
+    """True when an --ignore pattern could match below segments."""
+    for pattern in patterns:
+        if len(pattern) <= len(segments):
+            continue
+        if all(p == "*" or p == s
+               for p, s in zip(pattern, segments)):
+            return True
+    return False
+
+
+def _diff_number_token(value):
+    """Canonical bytes for a number under diff equality rules."""
+    if isinstance(value, float):
+        if math.isnan(value):
+            return b"nan"
+        if math.isinf(value):
+            return b"inf" if value > 0 else b"-inf"
+        if value.is_integer():
+            return b"i" + str(int(value)).encode("ascii")
+        return b"f" + struct.pack(">d", value)
+    return b"i" + str(value).encode("ascii")
+
+
+def _diff_fingerprint(value, options, segments=None):
+    """Internal element fingerprint for sequence array alignment.
+
+    Returns (digest, leaf_count).  The digest is a fixed-size hash of
+    a canonical encoding that follows diff equality: dict key order
+    does not matter, bool is distinct from int, int/float compare by
+    numeric value unless --strict-number-types, NaN equals NaN, and
+    Variant constructor/arguments are part of the value.  It is used
+    only to align array elements and is never printed (the same
+    no-value-digest rule as checksum sidecars).  leaf_count matches
+    the unchanged counter diff_values would produce for an equal
+    subtree with no --ignore patterns below it.
+    """
+    cacheable = isinstance(value, (dict, list, VariantValue))
+    cache = options.setdefault("_fingerprint_cache", {})
+    # Ignore patterns are path-based, so the same container at a
+    # different path can fingerprint differently.
+    cache_key = (id(value),
+                 tuple(segments) if segments is not None else None)
+    if cacheable and cache_key in cache:
+        return cache[cache_key]
+    hasher = hashlib.blake2b(digest_size=16)
+    if value is None:
+        hasher.update(b"0")
+        leaf_count = 1
+    elif isinstance(value, bool):
+        hasher.update(b"1\x01" if value else b"1\x00")
+        leaf_count = 1
+    elif isinstance(value, (int, float)):
+        if options["strict_number_types"]:
+            # 1 and 1.0 must differ; -0.0/0.0 and NaN/NaN must not.
+            if isinstance(value, float):
+                hasher.update(b"f")
+                if math.isnan(value):
+                    hasher.update(b"nan")
+                elif value == 0:
+                    hasher.update(struct.pack(">d", 0.0))
+                else:
+                    hasher.update(struct.pack(">d", value))
+            else:
+                hasher.update(b"i" + str(value).encode("ascii"))
+        else:
+            hasher.update(b"n" + _diff_number_token(value))
+        leaf_count = 1
+    elif isinstance(value, str):
+        raw = value.encode("utf-8", "surrogatepass")
+        hasher.update(b"s" + len(raw).to_bytes(8, "little") + raw)
+        leaf_count = 1
+    elif isinstance(value, dict):
+        pairs = []
+        leaf_count = 0
+        for key, item in value.items():
+            child = segments + [key] if segments is not None else None
+            if child is not None and \
+                    _diff_ignored(child, options["ignore"]):
+                continue
+            key_digest, _key_leaves = _diff_fingerprint(key, options)
+            item_digest, item_leaves = _diff_fingerprint(
+                item, options, child)
+            pairs.append((key_digest, item_digest))
+            leaf_count += item_leaves
+        hasher.update(b"d" + len(pairs).to_bytes(8, "little"))
+        for key_digest, item_digest in sorted(pairs):
+            hasher.update(key_digest)
+            hasher.update(item_digest)
+        if not value:
+            leaf_count = 1
+    elif isinstance(value, list):
+        digests = []
+        leaf_count = 0
+        for index, item in enumerate(value):
+            child = segments + [index] \
+                if segments is not None else None
+            if child is not None and \
+                    _diff_ignored(child, options["ignore"]):
+                continue
+            item_digest, item_leaves = _diff_fingerprint(
+                item, options, child)
+            digests.append(item_digest)
+            leaf_count += item_leaves
+        hasher.update(b"l" + len(digests).to_bytes(8, "little"))
+        for item_digest in digests:
+            hasher.update(item_digest)
+        if not value:
+            leaf_count = 1
+    elif isinstance(value, VariantValue):
+        raw = value.name.encode("utf-8", "surrogatepass")
+        hasher.update(b"v" + len(raw).to_bytes(8, "little") + raw)
+        digests = []
+        leaf_count = 0
+        for index, arg in enumerate(value.args):
+            child = segments + [index] \
+                if segments is not None else None
+            if child is not None and \
+                    _diff_ignored(child, options["ignore"]):
+                continue
+            arg_digest, arg_leaves = _diff_fingerprint(
+                arg, options, child)
+            digests.append(arg_digest)
+            leaf_count += arg_leaves
+        hasher.update(len(digests).to_bytes(8, "little"))
+        for arg_digest in digests:
+            hasher.update(arg_digest)
+        if not value.args:
+            leaf_count = 1
+    else:  # pragma: no cover - parsers produce only the types above
+        raw = repr(value).encode("utf-8", "surrogatepass")
+        hasher.update(b"u" + len(raw).to_bytes(8, "little") + raw)
+        leaf_count = 1
+    result = (hasher.digest(), leaf_count)
+    if cacheable and len(cache) < DIFF_FINGERPRINT_CACHE_LIMIT:
+        # Values stay reachable from the two parsed roots for the
+        # whole diff, so id() keys cannot be recycled mid-run.
+        cache[cache_key] = result
+    return result
+
+
+def _diff_count_unchanged(value, segments, options, counters):
+    """Count an equal subtree, honouring --ignore below it."""
+    if _diff_ignored(segments, options["ignore"]):
+        counters["ignored"] += 1
+        return
+    if isinstance(value, dict):
+        if not value:
+            counters["unchanged"] += 1
+            return
+        for key in sorted(value,
+                          key=lambda k: (str(k).casefold(), str(k))):
+            _diff_count_unchanged(value[key], segments + [key],
+                                  options, counters)
+        return
+    if isinstance(value, list):
+        if not value:
+            counters["unchanged"] += 1
+            return
+        for index, item in enumerate(value):
+            _diff_count_unchanged(item, segments + [index],
+                                  options, counters)
+        return
+    if isinstance(value, VariantValue):
+        if not value.args:
+            counters["unchanged"] += 1
+            return
+        for index, arg in enumerate(value.args):
+            _diff_count_unchanged(arg, segments + [index],
+                                  options, counters)
+        return
+    counters["unchanged"] += 1
+
+
+def _diff_array_index(old, new, segments, options, changes, counters):
+    for index in range(max(len(old), len(new))):
+        child = segments + [index]
+        if index >= len(old):
+            if _diff_ignored(child, options["ignore"]):
+                counters["ignored"] += 1
+            else:
+                _diff_record(changes, child, "added", new=new[index])
+        elif index >= len(new):
+            if _diff_ignored(child, options["ignore"]):
+                counters["ignored"] += 1
+            else:
+                _diff_record(changes, child, "removed", old=old[index])
+        else:
+            diff_values(old[index], new[index], child, options,
+                        changes, counters)
+
+
+def _diff_normalize_opcodes(opcodes, old_digests, new_digests):
+    """Slide insert/delete blocks forward over equal duplicates.
+
+    SequenceMatcher reports a duplicated element inserted into a run
+    at the start of the run; the end of the run is the position a
+    reader expects (one more copy appended to the run).  Sliding is
+    only over elements with the same fingerprint, so the alignment
+    stays exact.
+    """
+    ops = [list(op) for op in opcodes]
+    index = 0
+    while index < len(ops):
+        tag = ops[index][0]
+        if tag not in ("insert", "delete") \
+                or index + 1 >= len(ops) \
+                or ops[index + 1][0] != "equal":
+            index += 1
+            continue
+        while index + 1 < len(ops) and ops[index + 1][0] == "equal":
+            op = ops[index]
+            equal = ops[index + 1]
+            if tag == "insert":
+                slide = new_digests[op[3]] == old_digests[equal[1]]
+            else:
+                slide = old_digests[op[1]] == new_digests[equal[3]]
+            if not slide:
+                break
+            if index > 0 and ops[index - 1][0] == "equal":
+                ops[index - 1][2] += 1
+                ops[index - 1][4] += 1
+            else:
+                ops.insert(index, ["equal", op[1], op[1] + 1,
+                                   op[3], op[3] + 1])
+                index += 1
+                op = ops[index]
+                equal = ops[index + 1]
+            op[1] += 1
+            op[2] += 1
+            op[3] += 1
+            op[4] += 1
+            equal[1] += 1
+            equal[3] += 1
+            if equal[1] == equal[2]:
+                del ops[index + 1]
+        index += 1
+    return [tuple(op) for op in ops]
+
+
+def _diff_array_sequence(old, new, segments, options, changes,
+                         counters):
+    """Sequence-align one array; False means index fallback.
+
+    Equal elements (by internal fingerprint) align in place, so an
+    insertion or deletion is one added/removed entry instead of a
+    shift of everything after it.  A replaced block pairs its
+    elements in order and recurses, so a modified object inside the
+    array still reports its changed leaves; excess elements of the
+    longer side are added/removed.  Paths use the NEW index for
+    added/changed entries and the OLD index for removed ones.
+    """
+    if not old or not new:
+        _diff_array_index(old, new, segments, options, changes,
+                          counters)
+        return True
+    work = len(old) * len(new)
+    remaining = options.get("_sequence_work_remaining",
+                            DIFF_SEQUENCE_WORK_BUDGET)
+    if max(len(old), len(new)) > DIFF_SEQUENCE_MAX_ELEMENTS \
+            or work > DIFF_SEQUENCE_MAX_PRODUCT:
+        reason = ("array too large for sequence comparison; "
+                  "compared by index")
+    elif work > remaining:
+        reason = ("sequence comparison work budget exceeded; "
+                  "compared by index")
+    else:
+        reason = None
+    if reason is not None:
+        counters.setdefault("sequence_fallbacks", []).append({
+            "path": _diff_path_text(segments),
+            "path_segments": list(segments),
+            "kind": "array_sequence_fallback",
+            "message": reason,
+        })
+        return False
+    options["_sequence_work_remaining"] = remaining - work
+    # Path-aware fingerprints only when --ignore could filter inside
+    # an element (for example items[*].seen); otherwise the cache is
+    # shared across paths.
+    path_aware = bool(options["ignore"])
+    old_prints = [
+        _diff_fingerprint(item, options,
+                          segments + [index] if path_aware else None)
+        for index, item in enumerate(old)]
+    new_prints = [
+        _diff_fingerprint(item, options,
+                          segments + [index] if path_aware else None)
+        for index, item in enumerate(new)]
+    old_digests = [digest for digest, _leaves in old_prints]
+    new_digests = [digest for digest, _leaves in new_prints]
+    matcher = difflib.SequenceMatcher(None, old_digests, new_digests,
+                                      autojunk=False)
+    opcodes = _diff_normalize_opcodes(matcher.get_opcodes(),
+                                      old_digests, new_digests)
+    ignore_below = _diff_ignore_may_apply_below(segments,
+                                                options["ignore"])
+    for tag, old_lo, old_hi, new_lo, new_hi in opcodes:
+        if tag == "equal":
+            for offset in range(old_hi - old_lo):
+                new_index = new_lo + offset
+                if ignore_below:
+                    _diff_count_unchanged(new[new_index],
+                                          segments + [new_index],
+                                          options, counters)
+                else:
+                    counters["unchanged"] += \
+                        new_prints[new_index][1]
+        elif tag == "delete":
+            for old_index in range(old_lo, old_hi):
+                child = segments + [old_index]
+                if _diff_ignored(child, options["ignore"]):
+                    counters["ignored"] += 1
+                else:
+                    _diff_record(changes, child, "removed",
+                                 old=old[old_index])
+        elif tag == "insert":
+            for new_index in range(new_lo, new_hi):
+                child = segments + [new_index]
+                if _diff_ignored(child, options["ignore"]):
+                    counters["ignored"] += 1
+                else:
+                    _diff_record(changes, child, "added",
+                                 new=new[new_index])
+        else:  # replace: pair in order, excess added/removed
+            paired = min(old_hi - old_lo, new_hi - new_lo)
+            for offset in range(paired):
+                diff_values(old[old_lo + offset],
+                            new[new_lo + offset],
+                            segments + [new_lo + offset],
+                            options, changes, counters)
+            for old_index in range(old_lo + paired, old_hi):
+                child = segments + [old_index]
+                if _diff_ignored(child, options["ignore"]):
+                    counters["ignored"] += 1
+                else:
+                    _diff_record(changes, child, "removed",
+                                 old=old[old_index])
+            for new_index in range(new_lo + paired, new_hi):
+                child = segments + [new_index]
+                if _diff_ignored(child, options["ignore"]):
+                    counters["ignored"] += 1
+                else:
+                    _diff_record(changes, child, "added",
+                                 new=new[new_index])
+    return True
+
+
 def diff_values(old, new, segments, options, changes, counters):
     """Recursively compare old/new, appending change entries."""
     if _diff_ignored(segments, options["ignore"]):
@@ -3321,23 +3769,12 @@ def diff_values(old, new, segments, options, changes, counters):
         if not old and not new:
             counters["unchanged"] += 1
             return
-        for index in range(max(len(old), len(new))):
-            child = segments + [index]
-            if index >= len(old):
-                if _diff_ignored(child, options["ignore"]):
-                    counters["ignored"] += 1
-                else:
-                    _diff_record(changes, child, "added",
-                                 new=new[index])
-            elif index >= len(new):
-                if _diff_ignored(child, options["ignore"]):
-                    counters["ignored"] += 1
-                else:
-                    _diff_record(changes, child, "removed",
-                                 old=old[index])
-            else:
-                diff_values(old[index], new[index], child, options,
-                            changes, counters)
+        if options.get("array_mode") == "sequence" and \
+                _diff_array_sequence(old, new, segments, options,
+                                     changes, counters):
+            return
+        _diff_array_index(old, new, segments, options, changes,
+                          counters)
         return
     old_number = isinstance(old, (int, float)) \
         and not isinstance(old, bool)
@@ -3413,7 +3850,7 @@ def _diff_size_text(entry, side):
 
 
 def render_diff_text(old_result, new_result, shown, summary,
-                     comparable, show_values, stat):
+                     comparable, show_values, stat, notes=()):
     summary_line = (
         "summary: %d added, %d removed, %d changed, %d type-changed, "
         "%d unchanged" % (summary["added"], summary["removed"],
@@ -3421,6 +3858,10 @@ def render_diff_text(old_result, new_result, shown, summary,
                           summary["unchanged"]))
     if summary["ignored"]:
         summary_line += ", %d ignored" % summary["ignored"]
+    if summary.get("sequence_fallbacks"):
+        summary_line += ", %d array sequence fallback%s" % (
+            summary["sequence_fallbacks"],
+            "" if summary["sequence_fallbacks"] == 1 else "s")
     if not comparable:
         summary_line = "summary: not comparable (a file did not parse)"
     if stat:
@@ -3475,19 +3916,38 @@ def render_diff_text(old_result, new_result, shown, summary,
         lines.append("… %d more changes omitted "
                      "(--max-changes 0 shows all)"
                      % summary["omitted"])
+    for note in notes:
+        lines.append("note: %s: %s" % (note["path"], note["message"]))
     lines.append(summary_line)
     return "\n".join(lines) + "\n"
 
 
-def _diff_normalize(result):
+def _diff_normalize(result, tres_sections_always=False):
     """Data model for comparison.
 
     ConfigFile keys outside any section live in the "" bucket; they
     align with JSON root keys, so merge them into the root (a root
     key colliding with a section name stays under the "" key).
-    .tres data already carries its resource. prefix.
+    .tres data already carries its resource. prefix; ext/sub
+    resource sections join the comparison as
+    ext_resource.<id>.<attribute> / sub_resource.<id>.<attribute>
+    (header attributes plus property lines, id excluded).  When
+    both sides are .tres both kinds are always present (possibly
+    empty) so an added/removed section reports per id; against
+    another format only non-empty kinds appear, so an ext-free
+    .tres adds no noise.  This view is diff-only: check schemas,
+    inference and migrate keep the resource-only data model.
     """
     data = result["data"]
+    if result["format"] == "tres" and isinstance(data, dict):
+        sections = (result.get("extra") or {}).get("tres_sections") \
+            or {}
+        merged = dict(data)
+        for kind in ("ext_resource", "sub_resource"):
+            entries = sections.get(kind) or {}
+            if entries or tres_sections_always:
+                merged[kind] = entries
+        return merged
     if result["format"] == "config" and isinstance(data, dict) \
             and "" in data:
         merged = {k: v for k, v in data.items() if k != ""}
@@ -3515,13 +3975,20 @@ def cmd_diff(args):
                            args.project_root, checksum=args.checksum)
     comparable = old_result["parse_ok"] and new_result["parse_ok"]
     changes = []
-    counters = {"unchanged": 0, "ignored": 0}
+    counters = {"unchanged": 0, "ignored": 0,
+                "sequence_fallbacks": []}
     if comparable:
         options = {"ignore": patterns,
-                   "strict_number_types": args.strict_number_types}
-        diff_values(_diff_normalize(old_result),
-                    _diff_normalize(new_result), [], options,
-                    changes, counters)
+                   "strict_number_types": args.strict_number_types,
+                   "array_mode": args.array_mode,
+                   "_sequence_work_remaining":
+                       DIFF_SEQUENCE_WORK_BUDGET,
+                   "_fingerprint_cache": {}}
+        both_tres = old_result["format"] == "tres" \
+            and new_result["format"] == "tres"
+        diff_values(_diff_normalize(old_result, both_tres),
+                    _diff_normalize(new_result, both_tres), [],
+                    options, changes, counters)
     total = len(changes)
     shown = changes[:args.max_changes] if args.max_changes else changes
     summary = {
@@ -3535,6 +4002,7 @@ def cmd_diff(args):
         "shown": len(shown),
         "omitted": total - len(shown),
         "ignored": counters["ignored"],
+        "sequence_fallbacks": len(counters["sequence_fallbacks"]),
     }
     identical = comparable and total == 0
     if args.format == "json":
@@ -3551,15 +4019,18 @@ def cmd_diff(args):
         print(json.dumps({
             "tool": TOOL, "version": __version__, "command": "diff",
             "comparable": comparable, "identical": identical,
+            "array_mode": args.array_mode,
             "old": side(old_result), "new": side(new_result),
             "changes": [_diff_public_change(c, args.show_values)
                         for c in shown],
+            "notes": counters["sequence_fallbacks"],
             "summary": summary,
         }, ensure_ascii=False, indent=2))
     else:
         sys.stdout.write(render_diff_text(
             old_result, new_result, shown, summary, comparable,
-            args.show_values, args.stat))
+            args.show_values, args.stat,
+            counters["sequence_fallbacks"]))
     if not comparable:
         return 1
     if total and not args.exit_zero:
@@ -3576,11 +4047,8 @@ _LONG_TOKEN_KEY_RE = re.compile(r"^[A-Za-z0-9+/=_-]{24,}$")
 
 
 def _inferred_type(value):
-    # Conservative Variant handling: the schema language has no Variant
-    # type yet, so a Variant constructor value infers as "any" rather
-    # than pretending it is a plain object.
     if isinstance(value, VariantValue):
-        return "any"
+        return "variant"
     return type_name(value)
 
 
@@ -3626,15 +4094,28 @@ def _is_version_value(value):
         and isinstance(value, (int, float)) and math.isfinite(value)
 
 
+def _enum_segment_excluded(segment):
+    """True for identity/secret-ish last segments (player_name...)."""
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", segment)
+    spaced = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", spaced)
+    tokens = [tok.lower() for tok in re.split(r"[^A-Za-z0-9]+", spaced)
+              if tok]
+    return any(tok in INFER_ENUM_EXCLUDED_SEGMENTS for tok in tokens)
+
+
 def infer_schema(results, version_field=None, no_version=False,
-                 unknown_keys="warn"):
+                 unknown_keys="warn", infer_enums=False):
     """Infer a draft schema from clean sample results.
 
     Structure only: root/field types, required (present in every
     sample), top-level known keys, and a detected version field.
-    Ranges, lengths, patterns, and enums are never inferred, so
-    observed values are not copied (the version value itself is the
-    one exception, as in a hand-written schema).  Dynamic-key
+    Ranges, lengths, and patterns are never inferred, and enums
+    only with the explicit infer_enums opt-in (at least
+    INFER_ENUM_MIN_SAMPLES samples, 2-8 distinct short identifier
+    strings, identity/secret-ish field names excluded), so by
+    default observed values are not copied (the version value
+    itself is the one exception, as in a hand-written schema).
+    Dynamic-key
     objects collapse to their parent, and keys that cannot appear in
     a dotted path are skipped.  Returns (schema, notes); the schema
     is self-validated against every sample before it is returned.
@@ -3644,7 +4125,8 @@ def infer_schema(results, version_field=None, no_version=False,
     notes = []
     root_types = set()
     known = set()
-    observations = {}  # path -> {count, types, child_keys, overflow}
+    # path -> {count, types, variant_names, child_keys, overflow}
+    observations = {}
     collapsed = set()  # paths whose subtree is not expanded ("" = root)
     skipped = 0
 
@@ -3658,11 +4140,30 @@ def infer_schema(results, version_field=None, no_version=False,
                     "too many fields to infer a schema (limit %d); "
                     "write the schema by hand instead"
                     % INFER_MAX_FIELDS)
-            obs = {"count": 0, "types": set(), "child_keys": set(),
-                   "overflow": False}
+            obs = {"count": 0, "types": set(), "variant_names": set(),
+                   "child_keys": set(), "overflow": False,
+                   "enum_values": None}
             observations[path] = obs
         obs["count"] += 1
         obs["types"].add(_inferred_type(value))
+        if infer_enums and total >= INFER_ENUM_MIN_SAMPLES \
+                and segments \
+                and not _enum_segment_excluded(segments[-1]):
+            # Opt-in only: the default mode never collects values.
+            # The set is capped and dropped as soon as the field is
+            # disqualified, so memory stays bounded.
+            if not isinstance(value, str) \
+                    or not INFER_ENUM_VALUE_RE.match(value):
+                obs["enum_values"] = False
+            elif obs["enum_values"] is not False:
+                values = obs["enum_values"]
+                if values is None:
+                    values = obs["enum_values"] = set()
+                values.add(value)
+                if len(values) > INFER_ENUM_MAX_VALUES:
+                    obs["enum_values"] = False
+        if isinstance(value, VariantValue):
+            obs["variant_names"].add(value.name)
         if not isinstance(value, dict):
             return
         keys = list(value)
@@ -3733,6 +4234,7 @@ def infer_schema(results, version_field=None, no_version=False,
 
     root_type = _merge_inferred_types(root_types)
     fields = {}
+    enum_fields = 0
     if root_types == {"object"}:
         # A parent whose child-key union is dynamic collapses too,
         # even when each single sample stayed under the limit.
@@ -3757,8 +4259,20 @@ def infer_schema(results, version_field=None, no_version=False,
                         ".".join(segments[:i]), {}).get("types", ())
                     for i in range(1, len(segments))):
                 ftype = "any"
-            fields[path] = {"type": ftype,
-                            "required": obs["count"] == total}
+            spec = {"type": ftype}
+            if ftype == "variant" and len(obs["variant_names"]) == 1:
+                # Every sample used the same constructor: pin it.
+                # Differing constructors keep the bare "variant"
+                # type, which accepts any Variant value.
+                spec["variant"] = next(iter(obs["variant_names"]))
+            if ftype == "string" and obs["enum_values"] \
+                    and INFER_ENUM_MIN_VALUES \
+                    <= len(obs["enum_values"]) \
+                    <= INFER_ENUM_MAX_VALUES:
+                spec["enum"] = sorted(obs["enum_values"])
+                enum_fields += 1
+            spec["required"] = obs["count"] == total
+            fields[path] = spec
         if len(fields) > INFER_MAX_FIELDS:
             raise UsageError(
                 "too many fields to infer a schema (%d found, limit "
@@ -3804,6 +4318,15 @@ def infer_schema(results, version_field=None, no_version=False,
                 "inferred schema failed self-validation against %s "
                 "(%s); no schema was written"
                 % (result["path"], codes))
+    if infer_enums and total < INFER_ENUM_MIN_SAMPLES:
+        notes.append(
+            "note: --infer-enums needs at least %d samples; no "
+            "enums were inferred" % INFER_ENUM_MIN_SAMPLES)
+    if enum_fields:
+        notes.append(
+            "warning: --infer-enums copied observed string values "
+            "into enum lists for %d field(s); review them before "
+            "sharing the schema" % enum_fields)
     if collapsed:
         notes.append(
             "note: %d dynamic-key object(s) were collapsed to their "
@@ -3892,6 +4415,7 @@ def cmd_init_schema(args):
                 or args.checksum is not None \
                 or args.version_field is not None \
                 or args.no_version \
+                or args.infer_enums \
                 or args.unknown_keys is not None:
             raise UsageError(
                 "inference options require --from FILE; without "
@@ -3913,7 +4437,8 @@ def cmd_init_schema(args):
     schema, notes = infer_schema(
         results, version_field=args.version_field,
         no_version=args.no_version,
-        unknown_keys=args.unknown_keys or "warn")
+        unknown_keys=args.unknown_keys or "warn",
+        infer_enums=args.infer_enums)
     # ensure_ascii keeps unusual key names round-trippable.
     text = json.dumps(schema, ensure_ascii=True, indent=2) + "\n"
     status = _write_init_text(args.path, text,
@@ -3921,7 +4446,7 @@ def cmd_init_schema(args):
     for note in notes:
         print(note, file=sys.stderr)
     print("note: inferred schema is a draft; review required fields "
-          "and add ranges/enums from your game rules before relying "
+          "and add ranges from your game rules before relying "
           "on it", file=sys.stderr)
     return status
 
@@ -3954,10 +4479,12 @@ COMPLETION_OPTIONS = {
              "--max-changes", "--stat", "--exit-zero",
              "--input-format", "--input-format-old",
              "--input-format-new", "--max-file-mb", "--project-root",
-             "--checksum", "--strict-number-types", "--help", "-h"),
+             "--checksum", "--strict-number-types", "--array-mode",
+             "--help", "-h"),
     "init-schema": ("--from", "--input-format", "--max-file-mb",
                     "--project-root", "--checksum", "--version-field",
-                    "--no-version", "--unknown-keys", "--help", "-h"),
+                    "--no-version", "--infer-enums", "--unknown-keys",
+                    "--help", "-h"),
     "init-rules": ("--help", "-h"),
     "init-config": ("--help", "-h"),
     "completion": ("--help", "-h"),
@@ -3969,7 +4496,7 @@ COMPLETION_VALUE_OPTIONS = frozenset((
     "--exclude", "--max-files", "--max-total-mb", "--top",
     "--ignore", "--max-changes", "--input-format-old",
     "--input-format-new", "--from", "--version-field",
-    "--unknown-keys",
+    "--unknown-keys", "--array-mode",
 ))
 COMPLETION_PATH_OPTIONS = frozenset((
     "--schema", "--project-root", "--rules", "--output",
@@ -4027,6 +4554,10 @@ def render_completion(shell):
             "        --unknown-keys)",
             "            COMPREPLY=( $(compgen -W "
             "\"warn error ignore\" -- \"$cur\") )",
+            "            return 0 ;;",
+            "        --array-mode)",
+            "            COMPREPLY=( $(compgen -W "
+            "\"index sequence\" -- \"$cur\") )",
             "            return 0 ;;",
             "    esac",
             "    if [ \"$COMP_CWORD\" -eq 1 ]; then",
@@ -4090,6 +4621,7 @@ def render_completion(shell):
             "            compadd -- auto json config tres; return ;;",
             "        --checksum) compadd -- auto off; return ;;",
             "        --unknown-keys) compadd -- warn error ignore; return ;;",
+            "        --array-mode) compadd -- index sequence; return ;;",
             "    esac",
             "    if [[ \"${words[2]}\" == \"completion\" ]]; then",
             "        if (( CURRENT == 3 )); then",
@@ -4154,6 +4686,8 @@ def render_completion(shell):
                         line += " -a 'auto off'"
                     elif option == "--unknown-keys":
                         line += " -a 'warn error ignore'"
+                    elif option == "--array-mode":
+                        line += " -a 'index sequence'"
                 lines.append(line)
         return "\n".join(lines) + "\n"
     raise ValueError("unknown shell: %r" % (shell,))
@@ -4353,6 +4887,14 @@ def build_parser():
                         help="report 1 -> 1.0 as a type change "
                              "(default: integer and number are one "
                              "numeric category)")
+    p_diff.add_argument("--array-mode", default=None,
+                        choices=DIFF_ARRAY_MODES,
+                        help="array comparison: index (default; an "
+                             "insertion shifts later entries) or "
+                             "sequence (align equal elements so "
+                             "insertions/deletions are reported in "
+                             "place; very large arrays fall back to "
+                             "index with a note)")
     p_diff.set_defaults(func=cmd_diff)
 
     p_schema = sub.add_parser(
@@ -4385,6 +4927,13 @@ def build_parser():
     version_group.add_argument(
         "--no-version", action="store_true",
         help="do not infer a version field")
+    p_schema.add_argument(
+        "--infer-enums", action="store_true",
+        help="also infer string enums (opt-in: needs at least %d "
+             "samples and 2-%d distinct short identifier values; "
+             "identity/secret-ish field names are excluded; the "
+             "observed values are copied into the schema)"
+             % (INFER_ENUM_MIN_SAMPLES, INFER_ENUM_MAX_VALUES))
     p_schema.add_argument("--unknown-keys", default=None,
                           choices=("warn", "error", "ignore"),
                           help="unknown_keys mode for the inferred "
