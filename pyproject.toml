@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "godot-save-doctor"
-version = "0.3.0"
+version = "0.4.0"
 description = "Offline checks for Godot save files (JSON, ConfigFile, .tres text): schema validation, rule-based migration previews that never touch the original, and recovery-candidate triage ranking, key-path diffs between saves, and save-slot comparison reports."
 readme = "README.md"
 license = "MIT"

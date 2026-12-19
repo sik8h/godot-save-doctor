@@ -150,7 +150,7 @@ class TestMeta(DoctorTestCase):
     def test_version(self):
         proc = run_cli("--version")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("0.3.0", proc.stdout)
+        self.assertIn("0.4.0", proc.stdout)
 
     def test_help_lists_commands(self):
         proc = run_cli("--help")
@@ -250,6 +250,18 @@ class TestCheckJson(DoctorTestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertNotIn("GSD010",
                          [f["code"] for f in self.findings(report)])
+
+    def test_malformed_escape_before_non_ascii_keeps_string(self):
+        # A backslash escaping a non-ASCII character must not end up
+        # escaping the closing quote in the depth scan: the brackets
+        # are string content, so this is a syntax error, not depth.
+        path = self.write(
+            "save.json", '{"note": "\\\u00e9 ' + "[" * 200 + '"}')
+        proc, report = self.check_json(path)
+        self.assertEqual(proc.returncode, 1)
+        codes = [f["code"] for f in self.findings(report)]
+        self.assertIn("GSD007", codes)
+        self.assertNotIn("GSD010", codes)
 
     def test_unterminated_string_brackets_are_not_depth(self):
         # Truncated save: brackets after the opening quote are string
@@ -1013,6 +1025,247 @@ class TestSchema(DoctorTestCase):
                 proc = run_cli("check", "--schema", schema_path, path)
                 self.assertEqual(proc.returncode, 2, proc.stdout)
 
+    def test_items_object_elements_and_paths(self):
+        schema_path = self.write_json("items-schema.json", {
+            "fields": {"inventory": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "fields": {
+                        "id": {"type": "string", "required": True},
+                        "count": {"type": "integer", "min": 1,
+                                  "required": False},
+                        "tags": {"type": "array",
+                                 "items": {"type": "string"}},
+                    },
+                    "unknown_keys": "warn",
+                    "known_keys": ["id", "count", "tags"],
+                }}}})
+        good = self.write_json("good.json", {"inventory": [
+            {"id": "a", "count": 2, "tags": ["x"]},
+            {"id": "b", "tags": []}]})
+        proc, report = self.check_json("--schema", schema_path, good)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.findings(report), [])
+        secret = "s3cr3t-value"
+        bad = self.write_json("bad.json", {"inventory": [
+            {"id": "a", "count": 2, "tags": ["x"]},
+            {"count": 0, "tags": ["y", 3], "extra": secret}]})
+        proc, report = self.check_json("--schema", schema_path, bad)
+        self.assertEqual(proc.returncode, 1)
+        keys = {(f["code"], f["key"]) for f in self.findings(report)}
+        self.assertEqual(keys, {
+            ("GSD020", "inventory[1].id"),
+            ("GSD022", "inventory[1].count"),
+            ("GSD021", "inventory[1].tags[1]"),
+            ("GSD024", "inventory[1].extra"),
+        })
+        self.assertNotIn(secret, proc.stdout)
+
+    def test_items_scalar_constraints_and_root_items(self):
+        schema_path = self.write_json("scalar-items.json", {
+            "fields": {
+                "scores": {"type": "array",
+                           "items": {"type": "integer", "min": 0}},
+                "modes": {"type": "array",
+                          "items": {"type": "string",
+                                    "enum": ["story", "hard"]}},
+                "grid": {"type": "array",
+                         "items": {"type": "array",
+                                   "items": {"type": "number"}}},
+            }})
+        bad = self.write_json("bad.json", {
+            "scores": [1, -2], "modes": ["story", "nightmare"],
+            "grid": [[1.5], ["x"]]})
+        proc, report = self.check_json("--schema", schema_path, bad)
+        self.assertEqual(proc.returncode, 1)
+        keys = {(f["code"], f["key"]) for f in self.findings(report)}
+        self.assertEqual(keys, {
+            ("GSD022", "scores[1]"),
+            ("GSD023", "modes[1]"),
+            ("GSD021", "grid[1][0]"),
+        })
+        root_schema = self.write_json("root-items.json", {
+            "root_type": "array",
+            "items": {"type": "object",
+                      "fields": {"id": {"type": "string"}}}})
+        root_save = self.write_json("root.json",
+                                    [{"id": "a"}, {"id": 3}])
+        proc, report = self.check_json("--schema", root_schema,
+                                       root_save)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(
+            [(f["code"], f["key"]) for f in self.findings(report)],
+            [("GSD021", "$[1].id")])
+
+    def test_items_unknown_keys_error_and_derived_known(self):
+        schema_path = self.write_json("unknown-items.json", {
+            "fields": {"inventory": {
+                "type": "array",
+                "items": {"type": "object",
+                          "fields": {"id": {"type": "string"}},
+                          "unknown_keys": "error"}}}})
+        save = self.write_json("save.json", {"inventory": [
+            {"id": "a", "mystery": 1}]})
+        proc, report = self.check_json("--schema", schema_path, save)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(
+            [(f["code"], f["severity"], f["key"])
+             for f in self.findings(report)],
+            [("GSD024", "error", "inventory[0].mystery")])
+
+    def test_items_schema_shape_rejected(self):
+        save = self.write_json("save.json", {"inventory": []})
+        bad_schemas = [
+            {"fields": {"inventory": {"type": "string",
+                                      "items": {"type": "string"}}}},
+            {"fields": {"inventory": {"type": "array",
+                                      "items": {"type": "nope"}}}},
+            {"fields": {"inventory": {"type": "array",
+                                      "items": "string"}}},
+            {"fields": {"inventory": {
+                "type": "array",
+                "items": {"type": "string",
+                          "fields": {"id": {"type": "string"}}}}}},
+            {"fields": {"inventory": {
+                "type": "array",
+                "items": {"type": "object",
+                          "unknown_keys": "loud"}}}},
+            {"root_type": "object", "items": {"type": "string"}},
+        ]
+        for schema in bad_schemas:
+            with self.subTest(schema=schema):
+                schema_path = self.write_json("bad-items.json", schema)
+                proc = run_cli("check", "--schema", schema_path, save)
+                self.assertEqual(proc.returncode, 2,
+                                 proc.stdout + proc.stderr)
+        # Nesting deeper than the spec cap is a usage error, not
+        # a stack overflow.
+        spec = {"type": "string"}
+        for _ in range(40):
+            spec = {"type": "array", "items": spec}
+        schema_path = self.write_json(
+            "deep-items.json", {"fields": {"inventory": spec}})
+        proc = run_cli("check", "--schema", schema_path, save)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+
+    def test_values_object_scalar_nested_and_paths(self):
+        schema_path = self.write_json("values-schema.json", {
+            "fields": {
+                "slots": {"type": "object", "values": {
+                    "type": "object",
+                    "fields": {
+                        "count": {"type": "integer", "min": 1},
+                        "tags": {"type": "array",
+                                 "items": {"type": "string"},
+                                 "required": False}},
+                    "unknown_keys": "warn",
+                    "known_keys": ["count", "tags"]}},
+                "scores": {"type": "object",
+                           "values": {"type": "integer", "min": 0}},
+                "nested": {"type": "object", "values": {
+                    "type": "object",
+                    "values": {"type": "array",
+                               "items": {"type": "integer"}}}},
+            }})
+        good = self.write_json("good.json", {
+            "slots": {"alpha": {"count": 2, "tags": ["x"]},
+                      "beta": {"count": 1}},
+            "scores": {"a": 1, "b": 2},
+            "nested": {"x": {"y": [1, 2]}}})
+        proc, report = self.check_json("--schema", schema_path, good)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.findings(report), [])
+        secret = "s3cr3t-value"
+        bad = self.write_json("bad.json", {
+            "slots": {"alpha": {"count": 2, "tags": ["x"]},
+                      "beta": {"tags": ["y", 3], "extra": secret},
+                      "a.b": {"count": 0}},
+            "scores": {"a": -1, "b": "bad"},
+            "nested": {"x": {"y": [1, "s"]}}})
+        proc, report = self.check_json("--schema", schema_path, bad)
+        self.assertEqual(proc.returncode, 1)
+        keys = {(f["code"], f["key"]) for f in self.findings(report)}
+        self.assertEqual(keys, {
+            ("GSD020", "slots.beta.count"),
+            ("GSD021", "slots.beta.tags[1]"),
+            ("GSD024", "slots.beta.extra"),
+            ("GSD022", 'slots["a.b"].count'),
+            ("GSD022", "scores.a"),
+            ("GSD021", "scores.b"),
+            ("GSD021", "nested.x.y[1]"),
+        })
+        self.assertNotIn(secret, proc.stdout)
+        # Variant map values in a ConfigFile section.
+        cfg_schema = self.write_json("cfg-values.json", {
+            "fields": {"player": {"type": "object", "values": {
+                "type": "variant", "variant": "Vector2"}}}})
+        cfg = self.write(
+            "settings.cfg",
+            "[player]\na=Vector2(1, 2)\nb=Vector3(1, 2, 3)\n")
+        proc, report = self.check_json("--schema", cfg_schema, cfg)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(
+            [(f["code"], f["key"]) for f in self.findings(report)],
+            [("GSD021", "player.b")])
+
+    def test_values_root_cap_and_shape_rejected(self):
+        root_schema = self.write_json("root-values.json", {
+            "root_type": "object",
+            "values": {"type": "object",
+                       "fields": {"count": {"type": "integer"}}}})
+        root_save = self.write_json("root.json", {
+            "alpha": {"count": 1}, "beta": {"count": "bad"}})
+        proc, report = self.check_json("--schema", root_schema,
+                                       root_save)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(
+            [(f["code"], f["key"]) for f in self.findings(report)],
+            [("GSD021", "$.beta.count")])
+        # Findings from one map are capped with an omission note.
+        cap_schema = self.write_json("cap-values.json", {
+            "fields": {"scores": {"type": "object", "values": {
+                "type": "integer", "min": 0}}}})
+        cap_save = self.write_json("cap.json", {
+            "scores": {"k%04d" % i: -1 for i in range(1500)}})
+        proc, report = self.check_json("--schema", cap_schema,
+                                       cap_save)
+        self.assertEqual(proc.returncode, 1)
+        findings = self.findings(report)
+        self.assertEqual(len(findings), 1001)
+        self.assertIn("further map value violations omitted",
+                      findings[-1]["message"])
+        self.assertEqual(findings[-1]["key"], "scores")
+        save = self.write_json("save.json", {"slots": {}})
+        bad_schemas = [
+            {"fields": {"slots": {"type": "string",
+                                  "values": {"type": "string"}}}},
+            {"fields": {"slots": {"type": "array",
+                                  "values": {"type": "string"}}}},
+            {"fields": {"slots": {"type": "object",
+                                  "values": {"type": "nope"}}}},
+            {"fields": {"slots": {"type": "object",
+                                  "values": "string"}}},
+            {"fields": {"slots": {"type": "object", "values": {
+                "type": "string",
+                "fields": {"id": {"type": "string"}}}}}},
+            {"root_type": "array", "values": {"type": "string"}},
+        ]
+        for schema in bad_schemas:
+            with self.subTest(schema=schema):
+                schema_path = self.write_json("bad-values.json",
+                                              schema)
+                proc = run_cli("check", "--schema", schema_path, save)
+                self.assertEqual(proc.returncode, 2,
+                                 proc.stdout + proc.stderr)
+        spec = {"type": "string"}
+        for _ in range(40):
+            spec = {"type": "object", "values": spec}
+        schema_path = self.write_json(
+            "deep-values.json", {"fields": {"slots": spec}})
+        proc = run_cli("check", "--schema", schema_path, save)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+
 
 class TestMigrate(DoctorTestCase):
     def setUp(self):
@@ -1471,8 +1724,13 @@ class TestInitSchemaInference(DoctorTestCase):
         for leaked in (secret, "Ada", "story", "150", "potion"):
             self.assertNotIn(leaked, proc.stdout)
             self.assertNotIn(leaked, proc.stderr)
-        for spec in schema["fields"].values():
-            self.assertEqual(set(spec), {"type", "required"})
+        for path, spec in schema["fields"].items():
+            expected = {"type", "required"}
+            if path == "inventory":
+                expected.add("items")
+            self.assertEqual(set(spec), expected, path)
+        self.assertEqual(schema["fields"]["inventory"]["items"],
+                         {"type": "string"})
         self.assertIn("draft", proc.stderr)
 
     def test_multi_sample_merge_required_types_and_version_range(self):
@@ -1500,6 +1758,7 @@ class TestInitSchemaInference(DoctorTestCase):
         self.assertEqual(schema["root_type"], "array")
         self.assertEqual(schema["fields"], {})
         self.assertEqual(schema["known_keys"], [])
+        self.assertEqual(schema["items"], {"type": "integer"})
         obj = self.write_json("obj.json", {"version": 1})
         proc, schema = self.infer("--from", scalar, "--from", obj)
         self.assertEqual(schema["root_type"], "any")
@@ -1556,8 +1815,15 @@ class TestInitSchemaInference(DoctorTestCase):
                 "a.b": {"hidden": 1}, "plain": True}
         path = self.write_json("save.json", save)
         proc, schema = self.infer("--from", path)
-        self.assertEqual(schema["fields"]["items"],
-                         {"type": "object", "required": True})
+        self.assertEqual(schema["fields"]["items"], {
+            "type": "object",
+            "values": {
+                "type": "object",
+                "fields": {"count": {"type": "integer",
+                                     "required": True}},
+                "unknown_keys": "warn",
+                "known_keys": ["count"]},
+            "required": True})
         self.assertFalse(any(k.startswith("items.")
                              for k in schema["fields"]))
         self.assertNotIn("item-000-secret", proc.stdout)
@@ -1752,6 +2018,173 @@ class TestInitSchemaInference(DoctorTestCase):
         proc = run_cli("init-schema", "--infer-enums")
         self.assertEqual(proc.returncode, 2)
 
+
+    def test_infer_items_object_scalar_and_nested(self):
+        first = self.write_json("a.json", {
+            "version": 1,
+            "inventory": [{"id": "a", "count": 2, "tags": ["x"]}],
+            "nums": [1, 2.5], "empty": [], "mixed": [1, "s"]})
+        second = self.write_json("b.json", {
+            "version": 1,
+            "inventory": [{"id": "b", "tags": []}],
+            "nums": [], "empty": [], "mixed": [True]})
+        proc, schema = self.infer("--from", first, "--from", second)
+        fields = schema["fields"]
+        self.assertEqual(fields["inventory"]["items"], {
+            "type": "object",
+            "fields": {
+                "count": {"type": "integer", "required": False},
+                "id": {"type": "string", "required": True},
+                "tags": {"type": "array",
+                         "items": {"type": "string"},
+                         "required": True},
+            },
+            "unknown_keys": "warn",
+            "known_keys": ["count", "id", "tags"],
+        })
+        # integer + number elements widen to number; empty arrays
+        # and mixed-type elements get no items spec.
+        self.assertEqual(fields["nums"]["items"], {"type": "number"})
+        self.assertNotIn("items", fields["empty"])
+        self.assertNotIn("items", fields["mixed"])
+        for leaked in ('"a"', '"b"', '"x"'):
+            self.assertNotIn(leaked, proc.stdout)
+        # The inferred items spec actually gates later saves.
+        out = self.dir / "inferred.json"
+        proc = run_cli("init-schema", out, "--from", first,
+                       "--from", second)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        bad = self.write_json("bad.json", {
+            "version": 1, "inventory": [{"count": 1, "tags": []}],
+            "nums": [], "empty": [], "mixed": []})
+        proc = run_cli("check", "--schema", out, bad)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("inventory[0].id", proc.stdout)
+
+    def test_infer_items_dynamic_keys_collapse(self):
+        element = {"item-%03d-secret" % i: i for i in range(80)}
+        path = self.write_json("save.json", {
+            "version": 1, "slots": [element]})
+        proc, schema = self.infer("--from", path)
+        self.assertEqual(schema["fields"]["slots"]["items"],
+                         {"type": "object",
+                          "values": {"type": "integer"}})
+        self.assertNotIn("item-000-secret", proc.stdout)
+
+    def test_infer_items_variant_and_enum_opt_in(self):
+        rows = []
+        for i, mode in enumerate(("story", "hard", "story")):
+            rows.append(self.write(
+                "s%d.cfg" % i,
+                "[meta]\nversion=2\n[player]\n"
+                "points=[Vector2(1, 2), Vector2(3, 4)]\n"
+                'modes=["%s"]\n' % mode))
+        args = []
+        for path in rows:
+            args += ["--from", path]
+        _proc, schema = self.infer(*args)
+        self.assertEqual(schema["fields"]["player.points"]["items"],
+                         {"type": "variant", "variant": "Vector2"})
+        self.assertEqual(schema["fields"]["player.modes"]["items"],
+                         {"type": "string"})
+        proc, schema = self.infer(*args, "--infer-enums")
+        self.assertEqual(schema["fields"]["player.modes"]["items"],
+                         {"type": "string",
+                          "enum": ["hard", "story"]})
+        self.assertIn("1 field(s)", proc.stderr)
+        self.assertNotIn("story", proc.stderr)
+
+    def test_infer_values_dynamic_map_scalar_mixed_and_gate(self):
+        def dynamic(values):
+            return {"item-%03d-secret" % i: value
+                    for i, value in enumerate(values)}
+        first = self.write_json("a.json", {
+            "version": 1,
+            "slots": dynamic([{"count": i} for i in range(80)]),
+            "scores": dynamic(list(range(80))),
+            "mixed": dynamic([1, "s"] * 40),
+            "empty": {}})
+        second = self.write_json("b.json", {
+            "version": 1,
+            "slots": dynamic(
+                [{"count": i, "tags": ["x"]} if i % 2
+                 else {"count": i} for i in range(80)]),
+            "scores": dynamic([i + 0.5 for i in range(80)]),
+            "mixed": dynamic([True] * 80),
+            "empty": {}})
+        proc, schema = self.infer("--from", first, "--from", second)
+        fields = schema["fields"]
+        self.assertEqual(fields["slots"]["values"], {
+            "type": "object",
+            "fields": {
+                "count": {"type": "integer", "required": True},
+                "tags": {"type": "array",
+                         "items": {"type": "string"},
+                         "required": False}},
+            "unknown_keys": "warn",
+            "known_keys": ["count", "tags"]})
+        # integer + number map values widen to number; mixed-type
+        # values and empty maps get no values spec.
+        self.assertEqual(fields["scores"]["values"],
+                         {"type": "number"})
+        self.assertNotIn("values", fields["mixed"])
+        self.assertNotIn("values", fields["empty"])
+        self.assertNotIn("item-000-secret", proc.stdout)
+        self.assertNotIn("item-000-secret", proc.stderr)
+        self.assertIn("collapsed", proc.stderr)
+        # The inferred values spec actually gates later saves,
+        # including keys never seen in the samples.
+        out = self.dir / "inferred.json"
+        proc = run_cli("init-schema", out, "--from", first,
+                       "--from", second)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        bad = self.write_json("bad.json", {
+            "version": 1,
+            "slots": {"brand-new": {"tags": []}},
+            "scores": {}, "mixed": {}, "empty": {}})
+        proc = run_cli("check", "--schema", out, bad)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn('slots["brand-new"].count', proc.stdout)
+
+    def test_infer_values_root_dynamic_and_enum_opt_in(self):
+        root = {"slot-%03d-secret" % i: {"count": i}
+                for i in range(80)}
+        root["version"] = 1
+        path = self.write_json("root.json", root)
+        proc, schema = self.infer("--from", path)
+        self.assertEqual(schema["root_type"], "object")
+        self.assertEqual(schema["values"], {
+            "type": "object",
+            "fields": {"count": {"type": "integer",
+                                 "required": True}},
+            "unknown_keys": "warn",
+            "known_keys": ["count"]})
+        # Dynamic root keys are not copied into known_keys, and
+        # unknown-key warnings are off for the map.
+        self.assertEqual(schema["known_keys"], [])
+        self.assertEqual(schema["unknown_keys"], "ignore")
+        self.assertNotIn("slot-000-secret", proc.stdout)
+        self.assertNotIn("slot-000-secret", proc.stderr)
+        # Map string values get an enum only with the opt-in.
+        rows = []
+        for index, mode in enumerate(("story", "hard", "story")):
+            rows.append(self.write_json("m%d.json" % index, {
+                "version": 1,
+                "modes": {"slot-%03d" % i: mode
+                          for i in range(80)}}))
+        args = []
+        for row in rows:
+            args += ["--from", row]
+        _proc, schema = self.infer(*args)
+        self.assertEqual(schema["fields"]["modes"]["values"],
+                         {"type": "string"})
+        proc, schema = self.infer(*args, "--infer-enums")
+        self.assertEqual(schema["fields"]["modes"]["values"],
+                         {"type": "string",
+                          "enum": ["hard", "story"]})
+        self.assertIn("1 field(s)", proc.stderr)
+        self.assertNotIn("story", proc.stderr)
+
     def test_completion_covers_inference_options(self):
         for shell in ("bash", "zsh", "fish"):
             proc = run_cli("completion", shell)
@@ -1763,6 +2196,214 @@ class TestInitSchemaInference(DoctorTestCase):
                          "--infer-enums", "--unknown-keys")
             for word in words + ("warn error ignore",):
                 self.assertIn(word, proc.stdout, shell)
+
+
+class TestInitRulesInference(DoctorTestCase):
+    def infer(self, *args):
+        proc = run_cli("init-rules", *args)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return proc, json.loads(proc.stdout)
+
+    def pair(self, old, new, stem="save"):
+        return (self.write_json(stem + "_old.json", old),
+                self.write_json(stem + "_new.json", new))
+
+    def test_example_pair_infers_draft_operations(self):
+        proc, rules = self.infer(
+            "--from-diff", EXAMPLE / "save_v1.json",
+            EXAMPLE / "save_v2.json")
+        self.assertIs(rules["draft"], True)
+        self.assertEqual(rules["from_version"], 1)
+        self.assertEqual(rules["to_version"], 2)
+        self.assertEqual(rules["version_path"], "version")
+        self.assertEqual(rules["operations"], [
+            {"op": "rename", "from": "gold", "to": "coins"},
+            {"op": "coerce", "path": "level", "to": "integer"},
+            {"op": "set_default", "path": "settings.volume",
+             "value": None},
+            {"op": "remove", "path": "legacy_flag"},
+        ])
+        # player.hp changed 12000 -> 80: play data, never a clamp.
+        self.assertIn("player.hp", proc.stderr)
+        self.assertIn("placeholder", proc.stderr)
+        self.assertIn("draft", proc.stderr)
+        self.assertNotIn("12000", proc.stdout + proc.stderr)
+        self.assertNotIn("Ada", proc.stdout + proc.stderr)
+
+    def test_copy_values_opt_in_and_warning(self):
+        proc, rules = self.infer(
+            "--from-diff", EXAMPLE / "save_v1.json",
+            EXAMPLE / "save_v2.json", "--copy-values")
+        set_default = [op for op in rules["operations"]
+                       if op["op"] == "set_default"]
+        self.assertEqual(set_default, [{
+            "op": "set_default", "path": "settings.volume",
+            "value": 0.8}])
+        self.assertIn("--copy-values copied", proc.stderr)
+        proc = run_cli("init-rules", "--copy-values")
+        self.assertEqual(proc.returncode, 2)
+
+    def test_draft_rules_refused_until_reviewed(self):
+        old, new = self.pair(
+            {"version": 1, "gold": 10},
+            {"version": 2, "coins": 10, "volume": 0.5})
+        out = self.dir / "rules.json"
+        proc = run_cli("init-rules", out, "--from-diff", old, new)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        original = old.read_bytes()
+        proc = run_cli("migrate", old, "--rules", out)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("draft", proc.stderr)
+        self.assertEqual(old.read_bytes(), original)
+        rules = json.loads(out.read_text(encoding="utf-8"))
+        del rules["draft"]
+        for op in rules["operations"]:
+            if op["op"] == "set_default":
+                op["value"] = 0.5
+        reviewed = self.write_json("reviewed.json", rules)
+        migrated = self.dir / "migrated.json"
+        proc = run_cli("migrate", old, "--rules", reviewed,
+                       "--output", migrated)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(json.loads(
+            migrated.read_text(encoding="utf-8")),
+            {"version": 2, "coins": 10, "volume": 0.5})
+        self.assertEqual(old.read_bytes(), original)
+        # A draft chain step is refused too.
+        chain = self.write_json("chain.json", {
+            "version_path": "version",
+            "steps": [{"from": 1, "to": 2, "draft": True,
+                       "operations": []}]})
+        proc = run_cli("migrate", old, "--rules", chain)
+        self.assertEqual(proc.returncode, 2)
+
+    def test_unequal_rename_single_pair_not_adopted(self):
+        old, new = self.pair({"version": 1, "gold": 10},
+                             {"version": 2, "coins": 99})
+        proc, rules = self.infer("--from-diff", old, new)
+        self.assertEqual([op["op"] for op in rules["operations"]],
+                         ["set_default", "remove"])
+        self.assertIn("gold -> coins", proc.stderr)
+        self.assertIn("not adopted", proc.stderr)
+
+    def test_unequal_rename_consistent_pairs_adopted(self):
+        old1, new1 = self.pair({"version": 1, "gold": 10},
+                               {"version": 2, "coins": 99}, "a")
+        old2, new2 = self.pair({"version": 1, "gold": 20},
+                               {"version": 2, "coins": 88}, "b")
+        _proc, rules = self.infer("--from-diff", old1, new1,
+                                  "--from-diff", old2, new2)
+        self.assertEqual(rules["operations"], [
+            {"op": "rename", "from": "gold", "to": "coins"}])
+
+    def test_ambiguous_rename_not_adopted(self):
+        old, new = self.pair({"version": 1, "a": 1, "b": 1},
+                             {"version": 2, "c": 1, "d": 1})
+        proc, rules = self.infer("--from-diff", old, new)
+        self.assertNotIn("rename",
+                         [op["op"] for op in rules["operations"]])
+        self.assertIn("4 possible rename candidate(s)", proc.stderr)
+
+    def test_coerce_only_when_result_matches(self):
+        old, new = self.pair({"version": 1, "level": "3"},
+                             {"version": 2, "level": 4})
+        proc, rules = self.infer("--from-diff", old, new)
+        self.assertEqual(rules["operations"], [])
+        self.assertIn("not inferred as coerce", proc.stderr)
+
+    def test_copy_values_differing_pairs_placeholder(self):
+        old1, new1 = self.pair({"version": 1},
+                               {"version": 2, "volume": 0.5}, "a")
+        old2, new2 = self.pair({"version": 1},
+                               {"version": 2, "volume": 0.9}, "b")
+        proc, rules = self.infer("--from-diff", old1, new1,
+                                  "--from-diff", old2, new2,
+                                  "--copy-values")
+        self.assertEqual(rules["operations"], [{
+            "op": "set_default", "path": "volume", "value": None}])
+        self.assertIn("could not be copied", proc.stderr)
+        self.assertNotIn("0.5", proc.stderr)
+        self.assertNotIn("0.9", proc.stderr)
+
+    def test_version_reversed_and_mixed_steps_rejected(self):
+        old, new = self.pair({"version": 2, "coins": 1},
+                             {"version": 1, "gold": 1})
+        proc = run_cli("init-rules", "--from-diff", old, new)
+        self.assertEqual(proc.returncode, 2)
+        old1, new1 = self.pair({"version": 1}, {"version": 2}, "a")
+        old2, new2 = self.pair({"version": 2}, {"version": 3}, "b")
+        proc = run_cli("init-rules", "--from-diff", old1, new1,
+                       "--from-diff", old2, new2)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("one version step", proc.stderr)
+
+    def test_array_and_dotted_keys_excluded(self):
+        old, new = self.pair(
+            {"version": 1, "items": [1, 2], "a.b": 1},
+            {"version": 2, "items": [1, 3], "a.b": 2, "new.key": 5})
+        proc, rules = self.infer("--from-diff", old, new)
+        self.assertEqual(rules["operations"], [])
+        self.assertIn("3 change(s)", proc.stderr)
+        self.assertIn("excluded", proc.stderr)
+
+    def test_dirty_mixed_and_output_input_rejected(self):
+        dirty = self.write("dirty.json", '{"version": 1, "version": 1}')
+        _old, new = self.pair({"version": 1}, {"version": 2})
+        proc = run_cli("init-rules", "--from-diff", dirty, new)
+        self.assertEqual(proc.returncode, 2)
+        cfg = self.write("new.cfg", "[meta]\nversion=2\n")
+        old, _new = self.pair({"version": 1}, {"version": 2}, "x")
+        proc = run_cli("init-rules", "--from-diff", old, cfg)
+        self.assertEqual(proc.returncode, 2)
+        proc = run_cli("init-rules", old, "--from-diff", old, new)
+        self.assertEqual(proc.returncode, 2)
+        existing = self.write("rules.json", "keep me")
+        proc = run_cli("init-rules", existing, "--from-diff", old, new)
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(existing.read_text(encoding="utf-8"), "keep me")
+
+    def test_config_and_tres_paths(self):
+        old = self.write("old.cfg",
+                         "[meta]\nversion=1\n\n[player]\ngold=150\n")
+        new = self.write(
+            "new.cfg",
+            "[meta]\nversion=2\n\n[player]\ncoins=150\n\n"
+            "[settings]\nvolume=0.8\n")
+        _proc, rules = self.infer("--from-diff", old, new)
+        self.assertEqual(rules["version_path"], "meta.version")
+        self.assertEqual(rules["operations"][0], {
+            "op": "rename", "from": "player.gold",
+            "to": "player.coins"})
+        old_tres = self.write("old.tres", VALID_TRES.replace(
+            "version = 2", "version = 1").replace(
+            "hp = 80", "gold = 150"))
+        new_tres = self.write("new.tres", VALID_TRES.replace(
+            "hp = 80", "coins = 150"))
+        _proc, rules = self.infer("--from-diff", old_tres, new_tres)
+        self.assertEqual(rules["version_path"], "resource.version")
+        self.assertIn({"op": "rename", "from": "resource.gold",
+                       "to": "resource.coins"}, rules["operations"])
+
+    def test_deterministic_and_originals_unchanged(self):
+        old, new = self.pair(
+            {"version": 1, "gold": 10, "legacy": True},
+            {"version": 2, "coins": 10})
+        before = (old.read_bytes(), new.read_bytes())
+        first = run_cli("init-rules", "--from-diff", old, new)
+        second = run_cli("init-rules", "--from-diff", old, new)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(first.stdout, second.stdout)
+        self.assertEqual((old.read_bytes(), new.read_bytes()), before)
+
+    def test_completion_covers_rules_inference_options(self):
+        for shell in ("bash", "zsh", "fish"):
+            proc = run_cli("completion", shell)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            words = ("-l from-diff", "-l copy-values") \
+                if shell == "fish" else ("--from-diff", "--copy-values")
+            for word in words:
+                self.assertIn(word, proc.stdout, shell)
+
 
 
 class TestExamples(DoctorTestCase):

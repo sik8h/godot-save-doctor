@@ -72,7 +72,7 @@ godot-save-doctor triage <path...> [--schema FILE] [--input-format auto|json|con
 godot-save-doctor report <path...> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N]
 godot-save-doctor diff <old> <new> [--format text|json] [--show-values] [--ignore PATH] [--max-changes N] [--stat] [--exit-zero] [--input-format auto|json|config|tres] [--input-format-old auto|json|config|tres] [--input-format-new auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--strict-number-types] [--array-mode index|sequence] [--config FILE]
 godot-save-doctor init-schema [path] [--from FILE ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--infer-enums] [--unknown-keys warn|error|ignore]
-godot-save-doctor init-rules [path]
+godot-save-doctor init-rules [path] [--from-diff OLD NEW ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--copy-values]
 godot-save-doctor init-config [path]
 godot-save-doctor completion bash|zsh|fish
 godot-save-doctor --version
@@ -386,8 +386,10 @@ enum은 명시적 opt-in인 `--infer-enums`를 줄 때만 추론하므로,
 숫자·boolean enum은 만들지 않습니다. enum이 추론되면 관찰값이
 스키마에 복사된 필드 수를 표준 오류로 경고합니다(값 자체는 출력하지
 않음). 공유 전에 검토하세요.
-동적 키 객체(자식 64개 초과 또는 식별자형 키가 대부분)는 부모
-필드로 축소되고, 점이 든 키는 점 경로로 표현할 수 없어 건너뜁니다.
+배열 원소는 관찰된 모든 원소의 구조가 일관될 때만 추론된 `items` 스펙을 받으며(원소 타입이 섞이면 없음), 객체 원소는 상대 경로 `fields`를 추론하고 `required`는 모든 원소에 있다는 뜻입니다. 동적 키 객체(자식 64개 초과 또는 식별자형 키가 대부분)는 부모
+필드로 축소되며 키는 복사되지 않지만, 관찰된 모든 맵 값의 구조가
+일관되면 추론된 `values` 스펙을 받습니다(값 타입이 섞이면 없음).
+점이 든 키는 점 경로로 표현할 수 없어 건너뜁니다.
 Variant 값은 `variant` 타입으로 추론되며, 모든 샘플에서 같은
 생성자면 이름까지 고정하고(예: `"variant": "Vector2"`) 생성자가
 다르면 이름 없이 둡니다. 일부 샘플에서만 Variant이고 나머지는
@@ -398,6 +400,26 @@ Variant 값은 `variant` 타입으로 추론되며, 모든 샘플에서 같은
 결과는 초안으로 보고 `required`를 검토한 뒤 게임 규칙에 맞는
 범위를 직접 추가하세요(샘플이 하나면 전부 required입니다).
 
+`--from-diff OLD NEW`(같은 버전 단계의 쌍을 반복 지정 가능)를 쓰면
+`init-rules`가 정상인 구/신 저장 파일 쌍에서 마이그레이션 규칙
+초안을 추론합니다. 구조 변경만 연산이 됩니다. `rename`은 엄격한
+기준(같은 부모·타입 범주, 값 동등과 유일한 대응인 단일 쌍, 또는
+모든 쌍에서 같은 삭제/추가 대응)을満た할 때만 만들고, 추가된
+잎은 검토 때 채울 null 자리표시자를 가진 `set_default`가 되며
+(관찰값은 명시적 `--copy-values`를 지정할 때만 복사되고 복사
+건수를 경고합니다), 삭제된 경로는 `remove`, 타입 변경은 구 값을
+변환한 결과가 신 값과 일치할 때만 `coerce`가 됩니다. 같은
+타입의 변경은 플레이 데이터로 보고 무시하며 `set`과 `clamp`는
+추론하지 않습니다. 배열 인덱스 아래 변경, 점 포함 키, `.tres`
+ext/sub 리소스 섹션 변경은 제외하고 표준 오류에 건수를 알리며,
+채택하지 않은 rename/coerce 후보도 알립니다. 버전 단계는 스키마
+추론과 같은 방식으로 탐지하고(`--version-field`/`--no-version`으로
+조정), 역전된 버전·단계 혼합·오염된 샘플·형식 혼합은 종료
+코드 2로 거부합니다. 결과는 모든 구 저장 파일로 자기 검증을
+거치고 `"draft": true`로 표시됩니다. `migrate`는 초안 규칙을
+종료 코드 2로 거부하므로(우회 플래그 없음) 모든 연산을 검토하고
+자리표시자를 채운 뒤 draft 필드를 지워야 합니다. 자동
+마이그레이션이 아니라 검토용 초안입니다.
 
 ### `completion`
 
@@ -415,7 +437,7 @@ Variant 값은 `variant` 타입으로 추론되며, 모든 샘플에서 같은
 
 ## 검사 항목
 
-발견 항목에는 검사 코드(`GSD001`~`GSD041`, 아래 표. 0.3.0이라 표는
+발견 항목에는 검사 코드(`GSD001`~`GSD041`, 아래 표. 0.4.0이라 표는
 바뀔 수 있음)와 심각도(`error`, `warning`, `info`)가 붙습니다. 범주는
 다음과 같습니다.
 
@@ -498,10 +520,21 @@ summary: {files, errors, warnings, infos, suppressed}}`.
     "player.hp": {"type": "number", "min": 0, "max": 9999},
     "player.position": {"type": "variant", "variant": "Vector2"},
     "mode": {"type": "string", "enum": ["story", "hard"]},
-    "inventory": {"type": "array", "min_items": 0}
+    "inventory": {"type": "array", "min_items": 0,
+                  "items": {"type": "object",
+                            "fields": {
+                              "id": {"type": "string"},
+                              "count": {"type": "integer", "min": 1,
+                                        "required": false}},
+                            "unknown_keys": "warn",
+                            "known_keys": ["id", "count"]}},
+    "slots": {"type": "object",
+              "values": {"type": "object",
+                         "fields": {
+                           "count": {"type": "integer", "min": 0}}}}
   },
   "unknown_keys": "warn",
-  "known_keys": ["version", "player", "mode", "inventory"]
+  "known_keys": ["version", "player", "mode", "inventory", "slots"]
 }
 ```
 
@@ -530,6 +563,26 @@ summary: {files, errors, warnings, infos, suppressed}}`.
 - `unknown_keys`는 `"warn"`(경고), `"error"`, `"ignore"`(생략 시
   기본값) 중 하나입니다. `known_keys`와 함께 쓰면 목록에 없는 최상위
   키가 보고됩니다.
+- `array` 필드는 모든 원소를 검사하는 `items` 하위 스펙을 가질 수
+  있으며, 필드와 같은 타입·제약을 씁니다. 객체 원소는 상대 경로
+  `fields`(각각 `required`, 기본값 `true`)와 최상위와 같은 의미의
+  `unknown_keys`/`known_keys`를 가지며, 중첩 배열은 `items`를 다시
+  중첩합니다. `root_type`이 `array`인 스키마는 루트 원소용 최상위
+  `items`를 가질 수 있습니다. 위반 경로는 `inventory[2].id`처럼
+  표기됩니다. `items`는 타입 `array`, `fields`는 타입 `object`가
+  필요하며, 그 외의 조합과 32단계보다 깊은 중첩은 스키마 사용법
+  오류(종료 코드 2)입니다.
+- `object` 필드는 동적 키 맵의 모든 값을 검사하는 `values` 하위
+  스펙을 가질 수 있으며, 필드와 같은 타입·제약을 씁니다. 스칼라
+  제약, 객체 `fields`, 중첩 `items`/`values`가 모두 재귀합니다.
+  `root_type`이 `object`인 스키마는 루트 맵용 최상위 `values`를
+  가질 수 있습니다. 위반 경로는 `slots.alpha.count`처럼 표기되고
+  (점 경로로 표현할 수 없는 키는 `slots["a.b"].count`처럼 인용),
+  한 맵의 발견 항목은 1000건에서 생략 안내와 함께 상한이 걸리며,
+  값 자체는 출력되지 않습니다. 맵 안의 버전 항목은 `values`
+  검사에서 제외됩니다. `values`는 타입 `object`가 필요하며, 그 외의
+  조합과 32단계보다 깊은 중첩은 스키마 사용법 오류(종료 코드
+  2)입니다.
 
 시작 템플릿은 `godot-save-doctor init-schema`로 받을 수 있습니다.
 
@@ -558,6 +611,8 @@ summary: {files, errors, warnings, infos, suppressed}}`.
 `coerce`(값 타입 변환. `to`는 `integer`, `number`, `string`,
 `boolean` 중 하나). 경로는 스키마와 같은 점 표기를 씁니다. 시작
 템플릿은 `godot-save-doctor init-rules`로 받을 수 있습니다.
+`"draft": true`로 표시된 규칙(추론 초안)은 검토 후 필드를
+지울 때까지 `migrate`가 거부합니다.
 
 예 — 먼저 미리 보고, 그다음 새 파일에 씁니다.
 
@@ -591,8 +646,9 @@ godot-save-doctor check save-v2.json --schema schema-v2.json
   데이터를 합치지 않습니다.
 - 스키마와 규칙 파일은 게임의 저장 구조를 나타냅니다.
   `init-schema --from`은 정상 샘플 저장 파일에서 스키마 초안을
-  추론할 수 있지만(사용 전 검토 필요), 마이그레이션 규칙은 저장
-  파일에서 추론할 수 없습니다.
+  추론할 수 있지만(사용 전 검토 필요), `init-rules --from-diff`는 구/신 쌍에서 마이그레이션 규칙
+  초안을 추론할 수 있습니다(`"draft": true`로 표시되며 검토
+  전까지 `migrate`가 거부합니다).
 - 모든 검사를 통과해도 게임 의미상 틀린 파일일 수 있습니다(예: 불가능한
   게임 상태에 있는 정상 범위 숫자). 스키마가 이 위험을 줄이지만
   없애지는 못합니다.

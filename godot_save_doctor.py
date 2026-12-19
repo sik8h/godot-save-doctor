@@ -58,7 +58,7 @@ import tempfile
 import time
 from urllib.parse import quote
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 TOOL = "godot-save-doctor"
 
 MAX_DEPTH = 100
@@ -108,6 +108,23 @@ INFER_ENUM_EXCLUDED_SEGMENTS = frozenset((
 INFER_MAX_TOTAL_BYTES = 64 * 1024 * 1024
 INFER_MAX_FIELDS = 2000
 INFER_DYNAMIC_CHILD_LIMIT = 64
+# Array-element observations during inference are budgeted across
+# all samples; over-budget arrays simply get no inferred "items"
+# spec instead of unbounded work on element-heavy saves.  Map
+# values held for a possible inferred "values" spec (dynamic-key
+# objects only) are budgeted the same way; over-budget maps get
+# no inferred "values" spec.  Only references are held, and the
+# map keys themselves are never copied into the schema.
+INFER_MAX_ITEM_OBSERVATIONS = 200000
+INFER_MAX_VALUE_OBSERVATIONS = 200000
+# Schema "items"/"values"/"fields" sub-specs nest recursively;
+# cap the nesting so a hostile schema cannot exhaust the stack,
+# and cap findings from one array's items or one map's values so
+# a huge corrupt container cannot flood the report (the exit
+# code is unaffected).
+SCHEMA_MAX_SPEC_DEPTH = 32
+SCHEMA_MAX_ITEM_FINDINGS = 1000
+SCHEMA_MAX_VALUE_FINDINGS = 1000
 # Diff array comparison.  Sequence mode is opt-in; the product cap
 # bounds one SequenceMatcher run and the work budget bounds all of
 # them in a single diff, so many medium arrays cannot add up to an
@@ -816,9 +833,6 @@ def check_nonfinite(data, findings):
 # Format parsers. Each returns (data or None, findings, extra dict).
 # ---------------------------------------------------------------------------
 
-# A JSON string literal, including an unterminated one running to the end
-# of the text (a truncated save). Brackets inside must not count as depth.
-_JSON_STRING_RE = re.compile(r'"(?:\\[\s\S]|[^"\\])*(?:"|\\?\Z)')
 # Byte translation for the depth scan: opening brackets become +1, closing
 # brackets become 255 (read back as -1 through array('b')), and every
 # other byte is deleted.
@@ -827,6 +841,16 @@ _BRACKET_TABLE = bytes(
     for byte in range(256))
 _NON_BRACKET_BYTES = bytes(
     byte for byte in range(256) if byte not in b"{}[]")
+# Everything except string delimiters and brackets is deleted before the
+# depth scan splits the text into outside-string segments.
+_NON_DELIMITER_BYTES = bytes(
+    byte for byte in range(256) if byte not in b'"{}[]')
+# A backslash run directly before a quote: the only quotes whose
+# delimiter status is in doubt. The string-literal regex is the
+# fallback for escape-dense text where resolving these one by one
+# would cost more than removing every string at once.
+_ESCAPED_QUOTE_CANDIDATE_RE = re.compile(r'\\+"')
+_JSON_STRING_RE = re.compile(r'"(?:\\[\s\S]|[^"\\])*(?:"|\\?\Z)')
 
 
 def _json_depth(text):
@@ -834,12 +858,57 @@ def _json_depth(text):
 
     Equivalent to a character-by-character scan (including malformed
     input: unterminated strings swallow the rest, stray closing brackets
-    drive the depth negative without raising the maximum), but the string
-    removal, byte filtering and prefix sums all run in C, which keeps
-    large saves fast.
+    drive the depth negative without raising the maximum), but every
+    step runs in C, which keeps large saves fast: a regex that removes
+    each string literal costs far more than the byte filtering below
+    when a save holds many small strings.
+
+    Only unescaped quotes delimit strings. A quote preceded by a
+    backslash run is string content only inside a string and only
+    when the run is odd (outside a string a backslash is an ordinary
+    character and the quote still opens one), so those candidate
+    quotes are resolved in order, tracking the in-string state across
+    the plain quotes between them, and the escaped ones are
+    neutralized. Escape-dense text falls back to removing string
+    literals with a regex. Non-ASCII characters become "?" rather
+    than being dropped, keeping byte offsets aligned with the text
+    and preventing a backslash that escapes one from ending up
+    escaping the closing quote instead. After deleting every byte
+    that is not a quote or a bracket, the even segments of a split
+    on quotes are exactly the text outside strings (an unterminated
+    string leaves its tail in an odd segment).
     """
-    stripped = _JSON_STRING_RE.sub("", text)
-    steps = stripped.encode("ascii", "ignore").translate(
+    data = text.encode("ascii", "replace")
+    if b'\\"' in data:
+        # Resolving candidates one by one only pays while they are
+        # sparse relative to the text; abort to the regex fallback
+        # as soon as they turn out dense instead of listing them all.
+        limit = max(256, len(text) // 512)
+        candidates = []
+        for match in _ESCAPED_QUOTE_CANDIDATE_RE.finditer(text):
+            candidates.append(match)
+            if len(candidates) > limit:
+                stripped = _JSON_STRING_RE.sub("", text)
+                steps = stripped.encode("ascii", "ignore").translate(
+                    _BRACKET_TABLE, delete=_NON_BRACKET_BYTES)
+                return max(
+                    0, max(accumulate(array("b", steps)), default=0))
+        mutable = bytearray(data)
+        in_string = False
+        pos = 0
+        for match in candidates:
+            if text.count('"', pos, match.start()) % 2:
+                in_string = not in_string
+            run = match.end() - match.start() - 1
+            if in_string and run % 2:
+                mutable[match.end() - 1] = 0
+            else:
+                in_string = not in_string
+            pos = match.end()
+        data = bytes(mutable)
+    reduced = data.translate(None, delete=_NON_DELIMITER_BYTES)
+    outside = b"".join(reduced.split(b'"')[0::2])
+    steps = outside.translate(
         _BRACKET_TABLE, delete=_NON_BRACKET_BYTES)
     return max(0, max(accumulate(array("b", steps)), default=0))
 
@@ -2286,6 +2355,116 @@ def _check_schema_pattern(pattern):
         return
 
 
+def _validate_schema_spec(spec, label, depth=0):
+    """Validate one field/items/values sub-spec, recursing.
+
+    A spec is the same shape everywhere it appears: a top-level
+    field, an array's "items", a map's "values", or an object
+    element's "fields" entry.  "items" requires type "array";
+    "values", "fields", "unknown_keys" and "known_keys" require
+    type "object".
+    """
+    if depth > SCHEMA_MAX_SPEC_DEPTH:
+        raise UsageError(
+            "schema field %r nests items/values/fields deeper "
+            "than %d levels" % (label, SCHEMA_MAX_SPEC_DEPTH))
+    if not isinstance(spec, dict):
+        raise UsageError("schema field %r must be an object" % label)
+    ftype = spec.get("type", "any")
+    if ftype not in SCHEMA_TYPES:
+        raise UsageError("schema field %r has unknown type %r"
+                         % (label, ftype))
+    if "required" in spec and not isinstance(spec["required"], bool):
+        raise UsageError(
+            "schema field %r 'required' must be true or false" % label)
+    if "variant" in spec:
+        if ftype != "variant":
+            raise UsageError(
+                "schema field %r has 'variant' but its type is %r; "
+                "'variant' requires type 'variant'" % (label, ftype))
+        variant_name = spec["variant"]
+        if not isinstance(variant_name, str) \
+                or not _VARIANT_NAME_RE.match(variant_name):
+            raise UsageError(
+                "schema field %r has invalid variant constructor "
+                "name %r" % (label, variant_name))
+    for bound in ("min", "max"):
+        if bound in spec and (isinstance(spec[bound], bool)
+                              or not isinstance(spec[bound],
+                                                (int, float))):
+            raise UsageError(
+                "schema field %r %r must be a number" % (label, bound))
+    for bound in ("min_length", "max_length", "min_items",
+                  "max_items"):
+        if bound in spec and (isinstance(spec[bound], bool)
+                              or not isinstance(spec[bound], int)
+                              or spec[bound] < 0):
+            raise UsageError(
+                "schema field %r %r must be a non-negative integer"
+                % (label, bound))
+    if "enum" in spec and not isinstance(spec["enum"], list):
+        raise UsageError(
+            "schema field %r 'enum' must be an array" % label)
+    if "pattern" in spec:
+        if isinstance(spec["pattern"], str) and len(
+                spec["pattern"]) > SCHEMA_PATTERN_MAX_LENGTH:
+            raise UsageError(
+                "schema field %r has an unsafe pattern (pattern "
+                "is longer than %d characters); patterns prone "
+                "to catastrophic backtracking are refused, "
+                "simplify it" % (label, SCHEMA_PATTERN_MAX_LENGTH))
+        try:
+            re.compile(spec["pattern"])
+        except (re.error, TypeError) as exc:
+            raise UsageError("schema field %r has invalid pattern: %s"
+                             % (label, exc))
+        try:
+            _check_schema_pattern(spec["pattern"])
+        except _UnsafePattern as exc:
+            raise UsageError(
+                "schema field %r has an unsafe pattern (%s); "
+                "patterns prone to catastrophic backtracking are "
+                "refused, simplify it" % (label, exc))
+    if "items" in spec:
+        if ftype != "array":
+            raise UsageError(
+                "schema field %r has 'items' but its type is %r; "
+                "'items' requires type 'array'" % (label, ftype))
+        _validate_schema_spec(spec["items"], label + "[]", depth + 1)
+    if "values" in spec:
+        if ftype != "object":
+            raise UsageError(
+                "schema field %r has 'values' but its type is %r; "
+                "'values' requires type 'object'" % (label, ftype))
+        _validate_schema_spec(spec["values"], label + ".*", depth + 1)
+    if "fields" in spec or "unknown_keys" in spec \
+            or "known_keys" in spec:
+        if ftype != "object":
+            raise UsageError(
+                "schema field %r has 'fields'/'unknown_keys'/"
+                "'known_keys' but its type is %r; they require "
+                "type 'object'" % (label, ftype))
+        if spec.get("unknown_keys", "ignore") not in (
+                "warn", "warning", "error", "ignore"):
+            raise UsageError(
+                "schema field %r 'unknown_keys' must be warn, "
+                "error or ignore" % label)
+        known = spec.get("known_keys")
+        if known is not None and (not isinstance(known, list)
+                                  or not all(isinstance(k, str)
+                                             for k in known)):
+            raise UsageError(
+                "schema field %r 'known_keys' must be an array "
+                "of strings" % label)
+        subfields = spec.get("fields", {})
+        if not isinstance(subfields, dict):
+            raise UsageError(
+                "schema field %r 'fields' must be an object" % label)
+        for subpath, subspec in subfields.items():
+            _validate_schema_spec(
+                subspec, "%s.%s" % (label, subpath), depth + 1)
+
+
 def validate_schema_shape(schema):
     if not isinstance(schema, dict):
         raise UsageError("schema must be a JSON object")
@@ -2293,45 +2472,19 @@ def validate_schema_shape(schema):
     if not isinstance(fields, dict):
         raise UsageError("schema 'fields' must be an object")
     for path, spec in fields.items():
-        if not isinstance(spec, dict):
-            raise UsageError("schema field %r must be an object" % path)
-        ftype = spec.get("type", "any")
-        if ftype not in SCHEMA_TYPES:
-            raise UsageError("schema field %r has unknown type %r"
-                             % (path, ftype))
-        if "variant" in spec:
-            if ftype != "variant":
-                raise UsageError(
-                    "schema field %r has 'variant' but its type is %r; "
-                    "'variant' requires type 'variant'" % (path, ftype))
-            variant_name = spec["variant"]
-            if not isinstance(variant_name, str) \
-                    or not _VARIANT_NAME_RE.match(variant_name):
-                raise UsageError(
-                    "schema field %r has invalid variant constructor "
-                    "name %r" % (path, variant_name))
-        if "pattern" in spec:
-            if isinstance(spec["pattern"], str) and len(
-                    spec["pattern"]) > SCHEMA_PATTERN_MAX_LENGTH:
-                raise UsageError(
-                    "schema field %r has an unsafe pattern (pattern "
-                    "is longer than %d characters); patterns prone "
-                    "to catastrophic backtracking are refused, "
-                    "simplify it" % (path, SCHEMA_PATTERN_MAX_LENGTH))
-            try:
-                re.compile(spec["pattern"])
-            except (re.error, TypeError) as exc:
-                raise UsageError("schema field %r has invalid pattern: %s"
-                                 % (path, exc))
-            try:
-                _check_schema_pattern(spec["pattern"])
-            except _UnsafePattern as exc:
-                raise UsageError(
-                    "schema field %r has an unsafe pattern (%s); "
-                    "patterns prone to catastrophic backtracking are "
-                    "refused, simplify it" % (path, exc))
+        _validate_schema_spec(spec, path)
     if schema.get("root_type", "object") not in SCHEMA_TYPES:
         raise UsageError("schema 'root_type' is not a known type")
+    if "items" in schema:
+        if schema.get("root_type") != "array":
+            raise UsageError(
+                "schema 'items' requires 'root_type' to be 'array'")
+        _validate_schema_spec(schema["items"], "$[]")
+    if "values" in schema:
+        if schema.get("root_type") != "object":
+            raise UsageError(
+                "schema 'values' requires 'root_type' to be 'object'")
+        _validate_schema_spec(schema["values"], "$.*")
     unknown = schema.get("unknown_keys", "ignore")
     if unknown not in ("warn", "warning", "error", "ignore"):
         raise UsageError("schema 'unknown_keys' must be warn, error or ignore")
@@ -2380,6 +2533,144 @@ def _type_matches(value, ftype, variant_name=None):
     return type_name(value) == ftype
 
 
+_SCHEMA_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _schema_child_path(path, key):
+    """Path for a map entry, quoting keys a dot path cannot hold."""
+    if isinstance(key, str) and _SCHEMA_IDENT_RE.match(key):
+        return "%s.%s" % (path, key)
+    return "%s[%s]" % (path, json.dumps(str(key),
+                                         ensure_ascii=False))
+
+
+def _check_schema_spec(value, spec, path, findings,
+                       skip_value_key=None):
+    """Check one value against a field/items/values sub-spec.
+
+    Violation keys use the same path language as diff: array
+    elements are "inventory[2]", object-element fields are
+    "inventory[2].id", and map values are "slots.alpha.count"
+    (keys a dot path cannot hold are quoted: 'slots["a.b"]').
+    Values themselves are never reported.
+    """
+    ftype = spec.get("type", "any")
+    variant_name = spec.get("variant") if ftype == "variant" else None
+    if not _type_matches(value, ftype, variant_name) or (
+            ("fields" in spec or "values" in spec)
+            and not isinstance(value, dict)):
+        # An object spec with "fields"/"values" needs a real
+        # object even though bare "object" also accepts Variant
+        # values for compatibility; a Variant has no entries
+        # to check.
+        findings.append(finding(
+            "GSD021", "error",
+            "field is %s, schema expects %s"
+            % (_schema_type_name(value),
+               _schema_expected_name(ftype, variant_name)),
+            key=path))
+        return
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if spec.get("min") is not None and value < spec["min"]:
+            findings.append(finding(
+                "GSD022", "error", "field is below its minimum",
+                key=path))
+        if spec.get("max") is not None and value > spec["max"]:
+            findings.append(finding(
+                "GSD022", "error", "field is above its maximum",
+                key=path))
+    if isinstance(value, str):
+        if spec.get("min_length") is not None \
+                and len(value) < spec["min_length"]:
+            findings.append(finding(
+                "GSD022", "error", "string is shorter than min_length",
+                key=path))
+        if spec.get("max_length") is not None \
+                and len(value) > spec["max_length"]:
+            findings.append(finding(
+                "GSD022", "error", "string is longer than max_length",
+                key=path))
+        if spec.get("pattern") and len(value) <= 10000 \
+                and not re.search(spec["pattern"], value):
+            findings.append(finding(
+                "GSD022", "error", "string does not match the pattern",
+                key=path))
+    if isinstance(value, list):
+        if spec.get("min_items") is not None \
+                and len(value) < spec["min_items"]:
+            findings.append(finding(
+                "GSD022", "error", "array has fewer than min_items",
+                key=path))
+        if spec.get("max_items") is not None \
+                and len(value) > spec["max_items"]:
+            findings.append(finding(
+                "GSD022", "error", "array has more than max_items",
+                key=path))
+        items = spec.get("items")
+        if items is not None:
+            start = len(findings)
+            for index, element in enumerate(value):
+                _check_schema_spec(
+                    element, items, "%s[%d]" % (path, index), findings)
+                if len(findings) - start >= SCHEMA_MAX_ITEM_FINDINGS \
+                        and index + 1 < len(value):
+                    findings.append(finding(
+                        "GSD022", "error",
+                        "further array item violations omitted "
+                        "(%d shown)" % SCHEMA_MAX_ITEM_FINDINGS,
+                        key=path))
+                    break
+    if isinstance(value, dict) and "fields" in spec:
+        for subpath, subspec in (spec.get("fields") or {}).items():
+            subvalue = get_path(value, subpath)
+            key = "%s.%s" % (path, subpath)
+            if subvalue is _MISSING:
+                if subspec.get("required", True):
+                    findings.append(finding(
+                        "GSD020", "error",
+                        "required field is missing", key=key))
+                continue
+            _check_schema_spec(subvalue, subspec, key, findings)
+        unknown_mode = spec.get("unknown_keys", "ignore")
+        if unknown_mode in ("warn", "warning", "error"):
+            known = spec.get("known_keys")
+            if known is None:
+                known = {split_path(subpath)[0]
+                         for subpath in (spec.get("fields") or {})}
+            else:
+                known = set(known)
+            severity = "error" if unknown_mode == "error" \
+                else "warning"
+            for key in value:
+                if key not in known:
+                    findings.append(finding(
+                        "GSD024", severity, "unknown key",
+                        key=_schema_child_path(path, key)))
+    if isinstance(value, dict):
+        values = spec.get("values")
+        if values is not None:
+            start = len(findings)
+            entries = [(key, entry) for key, entry
+                       in value.items() if key != skip_value_key]
+            for index, (key, entry) in enumerate(entries):
+                _check_schema_spec(
+                    entry, values, _schema_child_path(path, key),
+                    findings)
+                if len(findings) - start \
+                        >= SCHEMA_MAX_VALUE_FINDINGS \
+                        and index + 1 < len(entries):
+                    findings.append(finding(
+                        "GSD022", "error",
+                        "further map value violations omitted "
+                        "(%d shown)" % SCHEMA_MAX_VALUE_FINDINGS,
+                        key=path))
+                    break
+    if "enum" in spec and value not in spec["enum"]:
+        findings.append(finding(
+            "GSD023", "error", "field is not one of the allowed values",
+            key=path))
+
+
 def apply_schema(data, schema, fmt):
     findings = []
     root_type = schema.get("root_type")
@@ -2388,7 +2679,22 @@ def apply_schema(data, schema, fmt):
             "GSD026", "error",
             "root value is %s, schema expects %s"
             % (_schema_type_name(data), root_type)))
+    if isinstance(data, list) and schema.get("items") is not None:
+        _check_schema_spec(data, {"type": "array",
+                                  "items": schema["items"]},
+                           "$", findings)
     version_spec = schema.get("version") or {}
+    version_segments = split_path(
+        version_spec.get("path", "version")) if version_spec else []
+    if isinstance(data, dict) and schema.get("values") is not None:
+        # The version entry is metadata, not a map value: a
+        # root map carrying "version": 1 beside object values
+        # must not fail its own values spec.
+        _check_schema_spec(
+            data, {"type": "object", "values": schema["values"]},
+            "$", findings,
+            skip_value_key=version_segments[0]
+            if len(version_segments) == 1 else None)
     if version_spec:
         vpath = version_spec.get("path", "version")
         value = get_path(data, vpath)
@@ -2423,56 +2729,14 @@ def apply_schema(data, schema, fmt):
                 findings.append(finding(
                     "GSD020", "error", "required field is missing", key=path))
             continue
-        ftype = spec.get("type", "any")
-        variant_name = spec.get("variant") if ftype == "variant" else None
-        if not _type_matches(value, ftype, variant_name):
-            findings.append(finding(
-                "GSD021", "error",
-                "field is %s, schema expects %s"
-                % (_schema_type_name(value),
-                   _schema_expected_name(ftype, variant_name)),
-                key=path))
-            continue
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            if spec.get("min") is not None and value < spec["min"]:
-                findings.append(finding(
-                    "GSD022", "error", "field is below its minimum",
-                    key=path))
-            if spec.get("max") is not None and value > spec["max"]:
-                findings.append(finding(
-                    "GSD022", "error", "field is above its maximum",
-                    key=path))
-        if isinstance(value, str):
-            if spec.get("min_length") is not None \
-                    and len(value) < spec["min_length"]:
-                findings.append(finding(
-                    "GSD022", "error", "string is shorter than min_length",
-                    key=path))
-            if spec.get("max_length") is not None \
-                    and len(value) > spec["max_length"]:
-                findings.append(finding(
-                    "GSD022", "error", "string is longer than max_length",
-                    key=path))
-            if spec.get("pattern") and len(value) <= 10000 \
-                    and not re.search(spec["pattern"], value):
-                findings.append(finding(
-                    "GSD022", "error", "string does not match the pattern",
-                    key=path))
-        if isinstance(value, list):
-            if spec.get("min_items") is not None \
-                    and len(value) < spec["min_items"]:
-                findings.append(finding(
-                    "GSD022", "error", "array has fewer than min_items",
-                    key=path))
-            if spec.get("max_items") is not None \
-                    and len(value) > spec["max_items"]:
-                findings.append(finding(
-                    "GSD022", "error", "array has more than max_items",
-                    key=path))
-        if "enum" in spec and value not in spec["enum"]:
-            findings.append(finding(
-                "GSD023", "error", "field is not one of the allowed values",
-                key=path))
+        # Same version-entry exemption when the version field
+        # lives directly inside a map field.
+        field_segments = split_path(path)
+        skip_key = version_segments[-1] if (
+            len(version_segments) == len(field_segments) + 1
+            and version_segments[:-1] == field_segments) else None
+        _check_schema_spec(value, spec, path, findings,
+                           skip_value_key=skip_key)
     unknown_mode = schema.get("unknown_keys", "ignore")
     if unknown_mode in ("warn", "warning", "error"):
         known = schema.get("known_keys")
@@ -2527,6 +2791,7 @@ def validate_chain_shape(rules):
             "chain rules must not also carry 'operations', "
             "'from_version' or 'to_version'; put operations inside "
             "each step")
+    _reject_draft_rules(rules)
     steps = rules.get("steps")
     if not isinstance(steps, list) or not steps:
         raise UsageError("chain rules 'steps' must be a non-empty array")
@@ -2550,14 +2815,35 @@ def validate_chain_shape(rules):
                 "#%d); the migration path would be ambiguous"
                 % (step["from"], seen_from[step["from"]], idx))
         seen_from[step["from"]] = idx
+        _reject_draft_rules(step)
         # Reuse the single-step operation validation.
         validate_rules_shape({"operations": step.get("operations", [])})
     return steps
 
 
+def _reject_draft_rules(rules):
+    """Refuse inferred draft rules until a human reviews them.
+
+    ``init-rules --from-diff`` marks its output ``"draft": true``;
+    removing that field after review is the approval act, so there
+    is deliberately no flag to bypass this.
+    """
+    if "draft" not in rules:
+        return
+    if rules["draft"] is True:
+        raise UsageError(
+            "rules are marked \"draft\": true (inferred by "
+            "init-rules --from-diff); review every operation, fill "
+            "in placeholder values, then remove the draft field "
+            "before migrating")
+    if rules["draft"] is not False:
+        raise UsageError("rules 'draft' must be true or false")
+
+
 def validate_rules_shape(rules):
     if not isinstance(rules, dict):
         raise UsageError("rules must be a JSON object")
+    _reject_draft_rules(rules)
     if "steps" in rules:
         validate_chain_shape(rules)
         return rules
@@ -5737,12 +6023,25 @@ def infer_schema(results, version_field=None, no_version=False,
     default observed values are not copied (the version value
     itself is the one exception, as in a hand-written schema).
     Dynamic-key
-    objects collapse to their parent, and keys that cannot appear in
-    a dotted path are skipped.  Returns (schema, notes); the schema
+    objects collapse to their parent field (their keys are never
+    copied), but get a "values" spec when the structure of every
+    observed map value is consistent (mixed value types get
+    none), and keys that cannot appear in a dotted path are
+    skipped.  Array elements get an "items" spec
+    only when their structure is consistent across every observed
+    element (mixed element types get none); object elements infer
+    relative "fields" with required meaning present in every
+    element, under the same dynamic-key collapse rule (a
+    dynamic-key element object likewise gets "values" instead of
+    "fields").  Returns
+    (schema, notes); the schema
     is self-validated against every sample before it is returned.
     """
     fmt = results[0]["format"]
     total = len(results)
+    # unknown_keys may be forced to "ignore" for a dynamic-key
+    # top level; nested object specs keep the requested mode.
+    spec_unknown_keys = unknown_keys
     notes = []
     root_types = set()
     known = set()
@@ -5750,6 +6049,173 @@ def infer_schema(results, version_field=None, no_version=False,
     observations = {}
     collapsed = set()  # paths whose subtree is not expanded ("" = root)
     skipped = 0
+    enum_fields = 0
+    item_budget = [INFER_MAX_ITEM_OBSERVATIONS]
+    item_overflow = [False]
+    item_collapsed = [0]
+    item_spec_nodes = [0]
+    value_budget = [INFER_MAX_VALUE_OBSERVATIONS]
+    value_overflow = [False]
+    root_holder = {"item_node": None, "items_overflow": False,
+                   "value_refs": [], "values_overflow": False}
+
+    def collect_enum(obs, value, segment):
+        if not infer_enums or total < INFER_ENUM_MIN_SAMPLES \
+                or not segment or _enum_segment_excluded(segment):
+            return
+        # Opt-in only: the default mode never collects values.
+        # The set is capped and dropped as soon as the field is
+        # disqualified, so memory stays bounded.
+        if not isinstance(value, str) \
+                or not INFER_ENUM_VALUE_RE.match(value):
+            obs["enum_values"] = False
+        elif obs["enum_values"] is not False:
+            values = obs["enum_values"]
+            if values is None:
+                values = obs["enum_values"] = set()
+            values.add(value)
+            if len(values) > INFER_ENUM_MAX_VALUES:
+                obs["enum_values"] = False
+
+    def new_item_node():
+        return {"count": 0, "types": set(), "variant_names": set(),
+                "enum_values": None, "children": {},
+                "all_keys": set(), "overflow": False,
+                "collapsed": False, "item_node": None,
+                "items_overflow": False,
+                "value_refs": [], "values_overflow": False}
+
+    def hold_map_values(holder, mapping):
+        # Keep references so a dynamic-key object can later
+        # infer a "values" spec from every observed map value.
+        # Keys ride along only to exempt a version entry inside
+        # the map; they are never copied into the schema.
+        # Budgeted: an over-budget holder simply gets no
+        # values spec.
+        for key, entry in mapping.items():
+            if value_budget[0] <= 0:
+                holder["values_overflow"] = True
+                value_overflow[0] = True
+                return
+            value_budget[0] -= 1
+            holder["value_refs"].append((key, entry))
+
+    def observe_array_elements(values, holder, segment):
+        for element in values:
+            if item_budget[0] <= 0:
+                holder["items_overflow"] = True
+                item_overflow[0] = True
+                return
+            item_budget[0] -= 1
+            if holder["item_node"] is None:
+                holder["item_node"] = new_item_node()
+            observe_item(element, holder["item_node"], segment)
+
+    def observe_item(value, node, segment):
+        nonlocal skipped
+        node["count"] += 1
+        node["types"].add(_inferred_type(value))
+        collect_enum(node, value, segment)
+        if isinstance(value, VariantValue):
+            node["variant_names"].add(value.name)
+        if isinstance(value, list):
+            observe_array_elements(value, node, segment)
+            return
+        if not isinstance(value, dict):
+            return
+        hold_map_values(node, value)
+        keys = list(value)
+        for key in keys:
+            if isinstance(key, str):
+                if len(node["all_keys"]) > INFER_DYNAMIC_CHILD_LIMIT:
+                    node["overflow"] = True
+                else:
+                    node["all_keys"].add(key)
+        if _is_dynamic_key_set(keys):
+            node["collapsed"] = True
+            return
+        for key, child in value.items():
+            if not _is_representable_key(key):
+                skipped += 1
+                continue
+            child_node = node["children"].get(key)
+            if child_node is None:
+                child_node = node["children"][key] = new_item_node()
+            observe_item(child, child_node, key)
+
+    def build_values_spec(holder, segment, depth=0, skip_key=None):
+        """Infer a "values" spec from held map values, or None.
+
+        None when there are no observed values, the observation
+        budget ran out, or value structure is inconsistent
+        (mixed types): a spec that checks nothing is worse than
+        no spec.  Map keys are never copied; skip_key only
+        exempts a version entry living inside the map, matching
+        the check-time exemption.
+        """
+        entries = [entry for key, entry in holder["value_refs"]
+                   if key != skip_key]
+        if not entries or holder["values_overflow"]:
+            return None
+        node = new_item_node()
+        for entry in entries:
+            observe_item(entry, node, segment)
+        return build_item_spec(node, segment, depth)
+
+    def build_item_spec(node, segment, depth=0):
+        nonlocal enum_fields
+        if depth > SCHEMA_MAX_SPEC_DEPTH:
+            return None
+        ftype = _merge_inferred_types(node["types"])
+        if ftype == "any":
+            # Inconsistent element structure: no items spec at
+            # all, rather than a spec that checks nothing.
+            return None
+        item_spec_nodes[0] += 1
+        if item_spec_nodes[0] > INFER_MAX_FIELDS:
+            raise UsageError(
+                "too many fields to infer a schema (limit %d); "
+                "write the schema by hand instead" % INFER_MAX_FIELDS)
+        spec = {"type": ftype}
+        if ftype == "variant" and len(node["variant_names"]) == 1:
+            spec["variant"] = next(iter(node["variant_names"]))
+        if ftype == "string" and node["enum_values"] \
+                and INFER_ENUM_MIN_VALUES \
+                <= len(node["enum_values"]) \
+                <= INFER_ENUM_MAX_VALUES:
+            spec["enum"] = sorted(node["enum_values"])
+            enum_fields += 1
+        if ftype == "array" and node["item_node"] is not None \
+                and not node["items_overflow"]:
+            sub = build_item_spec(node["item_node"], segment,
+                                  depth + 1)
+            if sub is not None:
+                spec["items"] = sub
+        if ftype == "object":
+            if node["collapsed"] or node["overflow"] \
+                    or _is_dynamic_key_set(node["all_keys"]):
+                # Dynamic-key element object: keys are not
+                # copied, but consistent map values still get
+                # a "values" spec.
+                values_spec = build_values_spec(
+                    node, segment, depth + 1)
+                if values_spec is not None:
+                    spec["values"] = values_spec
+                else:
+                    item_collapsed[0] += 1
+            else:
+                subfields = {}
+                for key in sorted(node["children"]):
+                    child = node["children"][key]
+                    cspec = build_item_spec(child, key, depth + 1)
+                    if cspec is None:
+                        cspec = {"type": "any"}
+                    cspec["required"] = child["count"] == node["count"]
+                    subfields[key] = cspec
+                spec["fields"] = subfields
+                spec["unknown_keys"] = spec_unknown_keys
+                spec["known_keys"] = sorted(node["all_keys"])
+        return spec
 
     def observe(value, segments):
         nonlocal skipped
@@ -5763,30 +6229,22 @@ def infer_schema(results, version_field=None, no_version=False,
                     % INFER_MAX_FIELDS)
             obs = {"count": 0, "types": set(), "variant_names": set(),
                    "child_keys": set(), "overflow": False,
-                   "enum_values": None}
+                   "enum_values": None, "item_node": None,
+                   "items_overflow": False,
+                   "value_refs": [], "values_overflow": False}
             observations[path] = obs
         obs["count"] += 1
         obs["types"].add(_inferred_type(value))
-        if infer_enums and total >= INFER_ENUM_MIN_SAMPLES \
-                and segments \
-                and not _enum_segment_excluded(segments[-1]):
-            # Opt-in only: the default mode never collects values.
-            # The set is capped and dropped as soon as the field is
-            # disqualified, so memory stays bounded.
-            if not isinstance(value, str) \
-                    or not INFER_ENUM_VALUE_RE.match(value):
-                obs["enum_values"] = False
-            elif obs["enum_values"] is not False:
-                values = obs["enum_values"]
-                if values is None:
-                    values = obs["enum_values"] = set()
-                values.add(value)
-                if len(values) > INFER_ENUM_MAX_VALUES:
-                    obs["enum_values"] = False
+        collect_enum(obs, value, segments[-1] if segments else "")
         if isinstance(value, VariantValue):
             obs["variant_names"].add(value.name)
+        if isinstance(value, list):
+            observe_array_elements(
+                value, obs, segments[-1] if segments else "")
+            return
         if not isinstance(value, dict):
             return
+        hold_map_values(obs, value)
         keys = list(value)
         for key in keys:
             if _is_representable_key(key):
@@ -5806,6 +6264,9 @@ def infer_schema(results, version_field=None, no_version=False,
     for result in results:
         data = result["data"]
         root_types.add(_inferred_type(data))
+        if isinstance(data, list):
+            observe_array_elements(data, root_holder, "")
+            continue
         if not isinstance(data, dict):
             continue
         if fmt == "tres":
@@ -5815,6 +6276,7 @@ def infer_schema(results, version_field=None, no_version=False,
             observe(resource, ("resource",))
             continue
         known.update(k for k in data if isinstance(k, str))
+        hold_map_values(root_holder, data)
         if _is_dynamic_key_set(list(data)):
             collapsed.add("")
             continue
@@ -5855,7 +6317,6 @@ def infer_schema(results, version_field=None, no_version=False,
 
     root_type = _merge_inferred_types(root_types)
     fields = {}
-    enum_fields = 0
     if root_types == {"object"}:
         # A parent whose child-key union is dynamic collapses too,
         # even when each single sample stayed under the limit.
@@ -5892,6 +6353,24 @@ def infer_schema(results, version_field=None, no_version=False,
                     <= INFER_ENUM_MAX_VALUES:
                 spec["enum"] = sorted(obs["enum_values"])
                 enum_fields += 1
+            if ftype == "array" and obs["item_node"] is not None \
+                    and not obs["items_overflow"]:
+                items_spec = build_item_spec(
+                    obs["item_node"], segments[-1])
+                if items_spec is not None:
+                    spec["items"] = items_spec
+            if ftype == "object" and path in collapsed:
+                # Dynamic-key map: keys are not copied, but
+                # consistent map values get a "values" spec.
+                version_segments = split_path(version_path) \
+                    if version_path else []
+                skip_key = version_segments[-1] if (
+                    len(version_segments) == len(segments) + 1
+                    and version_segments[:-1] == segments) else None
+                values_spec = build_values_spec(
+                    obs, segments[-1], depth=1, skip_key=skip_key)
+                if values_spec is not None:
+                    spec["values"] = values_spec
             spec["required"] = obs["count"] == total
             fields[path] = spec
         if len(fields) > INFER_MAX_FIELDS:
@@ -5899,12 +6378,26 @@ def infer_schema(results, version_field=None, no_version=False,
                 "too many fields to infer a schema (%d found, limit "
                 "%d); write the schema by hand instead"
                 % (len(fields), INFER_MAX_FIELDS))
-        if len(known) > INFER_MAX_FIELDS:
+        # A dynamic-key root (or .tres resource) must not copy
+        # its keys into known_keys, and unknown-key warnings
+        # would fire on every new key: drop both.
+        dynamic_top = "" in collapsed or (
+            fmt == "tres" and "resource" in collapsed)
+        if dynamic_top:
+            known_keys = []
+            if unknown_keys != "ignore":
+                unknown_keys = "ignore"
+                notes.append(
+                    "note: unknown_keys was set to ignore because "
+                    "the top level is a dynamic-key map; its keys "
+                    "were not copied")
+        elif len(known) > INFER_MAX_FIELDS:
             raise UsageError(
                 "too many top-level keys to infer a schema (%d found, "
                 "limit %d); write the schema by hand instead"
                 % (len(known), INFER_MAX_FIELDS))
-        known_keys = sorted(known)
+        else:
+            known_keys = sorted(known)
     else:
         if len(root_types) > 1:
             notes.append(
@@ -5929,6 +6422,21 @@ def infer_schema(results, version_field=None, no_version=False,
     schema["fields"] = fields
     schema["unknown_keys"] = unknown_keys
     schema["known_keys"] = known_keys
+    if root_types == {"array"} and root_holder["item_node"] is not None \
+            and not root_holder["items_overflow"]:
+        items_spec = build_item_spec(root_holder["item_node"], "")
+        if items_spec is not None:
+            schema["items"] = items_spec
+    if root_types == {"object"} and "" in collapsed \
+            and fmt != "tres":
+        version_segments = split_path(version_path) \
+            if version_path else []
+        values_spec = build_values_spec(
+            root_holder, "", depth=1,
+            skip_key=version_segments[0]
+            if len(version_segments) == 1 else None)
+        if values_spec is not None:
+            schema["values"] = values_spec
 
     validate_schema_shape(schema)
     for result in results:
@@ -5951,7 +6459,24 @@ def infer_schema(results, version_field=None, no_version=False,
     if collapsed:
         notes.append(
             "note: %d dynamic-key object(s) were collapsed to their "
-            "parent field; their keys were not copied" % len(collapsed))
+            "parent field (with a values spec when map value "
+            "structure was consistent); their keys were not "
+            "copied" % len(collapsed))
+    if item_collapsed[0]:
+        notes.append(
+            "note: %d dynamic-key object(s) inside arrays were "
+            "collapsed to their element type; their keys were "
+            "not copied" % item_collapsed[0])
+    if item_overflow[0]:
+        notes.append(
+            "note: the array-element observation budget (%d) was "
+            "exceeded; some arrays got no inferred items spec"
+            % INFER_MAX_ITEM_OBSERVATIONS)
+    if value_overflow[0]:
+        notes.append(
+            "note: the map-value observation budget (%d) was "
+            "exceeded; some dynamic-key objects got no inferred "
+            "values spec" % INFER_MAX_VALUE_OBSERVATIONS)
     if skipped:
         notes.append(
             "note: %d field(s) with keys that cannot appear in a "
@@ -5959,8 +6484,560 @@ def infer_schema(results, version_field=None, no_version=False,
     return schema, notes
 
 
-def _load_inference_samples(args):
-    paths = args.from_files
+def _rules_path_text(segments):
+    return ".".join(segments)
+
+
+def _get_segments(data, segments):
+    current = data
+    for segment in segments:
+        if not isinstance(current, dict) or segment not in current:
+            return _MISSING
+        current = current[segment]
+    return current
+
+
+def _representable_segments(segments):
+    return bool(segments) and all(
+        _is_representable_key(segment) for segment in segments)
+
+
+def _rename_category(value):
+    if isinstance(value, VariantValue):
+        return "variant:%s" % value.name
+    if isinstance(value, (int, float)) \
+            and not isinstance(value, bool):
+        return "number"
+    return type_name(value)
+
+
+def _copyable_value(value):
+    """True when a value can be copied into a rules JSON file."""
+    if value is None or isinstance(value, (bool, int, str)):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, list):
+        return all(_copyable_value(item) for item in value)
+    if isinstance(value, dict):
+        return all(isinstance(key, str) and _copyable_value(item)
+                   for key, item in value.items())
+    return False
+
+
+def _expand_added_leaves(value, segments, leaves, excluded):
+    """Flatten an added subtree to set_default leaf paths.
+
+    Non-empty objects recurse; arrays, scalars, Variants and empty
+    containers are leaves.  Keys that cannot appear in a dotted
+    path are counted as excluded instead of guessed at.
+    """
+    if isinstance(value, dict) and value:
+        for key in sorted(value, key=lambda k: (str(k).casefold(),
+                                                str(k))):
+            if not _is_representable_key(key):
+                excluded[0] += 1
+                continue
+            _expand_added_leaves(value[key], segments + (key,),
+                                 leaves, excluded)
+        return
+    leaves.append((segments, value))
+
+
+def _note_path_list(paths, cap=20):
+    texts = sorted(_diff_path_text(path) for path in paths)
+    if len(texts) > cap:
+        return "%s, and %d more" % (", ".join(texts[:cap]),
+                                    len(texts) - cap)
+    return ", ".join(texts)
+
+
+def _segments_overlap(first, second):
+    shorter = min(len(first), len(second))
+    return first[:shorter] == second[:shorter]
+
+
+def infer_rules(pairs, version_field=None, no_version=False,
+                copy_values=False):
+    """Infer draft migration rules from old/new save pairs.
+
+    ``pairs`` is a list of (old_result, new_result) clean load_save
+    results of one format, all describing the same version step.
+    Only structural changes become operations: strict renames
+    (same parent and type category, equal values and a unique
+    match in one pair, or the same correspondence in every pair),
+    added leaves as set_default with a null placeholder (observed
+    values are copied only with copy_values), removed paths as
+    remove, and type changes as coerce when coercing the old value
+    reproduces the new one.  Same-type changes are play data and
+    are ignored; set and clamp are never inferred.  The result is
+    marked ``"draft": true``, which migrate refuses until a human
+    reviews it and removes the field.  Returns (rules, notes);
+    save values never appear in the notes.
+    """
+    fmt = pairs[0][0]["format"]
+    total = len(pairs)
+    notes = []
+
+    # --- version step -------------------------------------------------
+    version_segments = None
+    from_version = to_version = None
+
+    def version_values(segments):
+        olds = [_get_segments(old["data"], segments)
+                for old, _new in pairs]
+        news = [_get_segments(new["data"], segments)
+                for _old, new in pairs]
+        if all(_is_version_value(value) for value in olds + news):
+            return olds, news
+        return None
+
+    def adopt_version(segments, olds, news):
+        nonlocal version_segments, from_version, to_version
+        if len(set(olds)) != 1 or len(set(news)) != 1:
+            raise UsageError(
+                "pairs do not describe one version step (old "
+                "versions %s, new versions %s); infer one step at "
+                "a time" % (", ".join(str(v) for v in sorted(set(olds))),
+                            ", ".join(str(v) for v in sorted(set(news)))))
+        if olds[0] >= news[0]:
+            raise UsageError(
+                "version does not move forward (%s -> %s); "
+                "downgrade and same-version pairs cannot infer "
+                "migration rules" % (olds[0], news[0]))
+        version_segments = segments
+        from_version, to_version = olds[0], news[0]
+
+    if version_field is not None:
+        segments = tuple(split_path(version_field))
+        if not segments or ".".join(segments) != version_field \
+                or not _representable_segments(segments):
+            raise UsageError(
+                "invalid --version-field path: %r" % version_field)
+        if fmt == "tres" and segments[0] != "resource":
+            segments = ("resource",) + segments
+        values = version_values(segments)
+        if values is None:
+            raise UsageError(
+                "--version-field %s is missing or not a number in "
+                "every old and new save" % version_field)
+        adopt_version(segments, values[0], values[1])
+    elif not no_version:
+        candidates = []
+        for candidate in INFER_VERSION_CANDIDATES[fmt]:
+            segments = tuple(split_path(candidate))
+            values = version_values(segments)
+            if values is not None:
+                candidates.append((segments, values))
+        if len(candidates) == 1:
+            segments, values = candidates[0]
+            adopt_version(segments, values[0], values[1])
+        elif len(candidates) > 1:
+            notes.append(
+                "note: several version-field candidates found (%s); "
+                "none was adopted, pass --version-field to choose"
+                % ", ".join(_rules_path_text(c[0])
+                            for c in candidates))
+        else:
+            notes.append(
+                "note: no version field was detected; from_version "
+                "and to_version were omitted")
+
+    # --- per-pair diffs ------------------------------------------------
+    excluded = 0
+    tres_excluded = 0
+    changed_count = 0
+    changed_paths = set()
+    pair_entries = []  # per pair: list of representable entries
+    for old_result, new_result in pairs:
+        changes = []
+        counters = {"added": 0, "removed": 0, "changed": 0,
+                    "type_changed": 0, "unchanged": 0, "ignored": 0,
+                    "sequence_fallbacks": []}
+        options = {"ignore": [], "strict_number_types": False,
+                   "array_mode": "index",
+                   "_sequence_work_remaining":
+                       DIFF_SEQUENCE_WORK_BUDGET,
+                   "_fingerprint_cache": {}}
+        both_tres = fmt == "tres"
+        diff_values(_diff_normalize(old_result, both_tres),
+                    _diff_normalize(new_result, both_tres), [],
+                    options, changes, counters)
+        entries = []
+        for entry in changes:
+            segments = tuple(entry["path_segments"])
+            if fmt == "tres" and segments and segments[0] in (
+                    "ext_resource", "sub_resource"):
+                tres_excluded += 1
+                continue
+            if version_segments is not None \
+                    and segments == version_segments:
+                continue
+            if not _representable_segments(segments):
+                excluded += 1
+                continue
+            if entry["kind"] == "changed":
+                changed_count += 1
+                changed_paths.add(segments)
+                continue
+            entries.append((segments, entry))
+        pair_entries.append(entries)
+
+    # --- rename candidates ---------------------------------------------
+    edges = {}
+    for pair_index, entries in enumerate(pair_entries):
+        removed = [(seg, entry) for seg, entry in entries
+                   if entry["kind"] == "removed"]
+        added = [(seg, entry) for seg, entry in entries
+                 if entry["kind"] == "added"]
+        candidates = []
+        for rseg, rentry in removed:
+            for aseg, aentry in added:
+                if rseg[:-1] != aseg[:-1]:
+                    continue
+                if _rename_category(rentry["_old"]) \
+                        != _rename_category(aentry["_new"]):
+                    continue
+                equal = _diff_equal_leaf_count(
+                    rentry["_old"], aentry["_new"], False) is not None
+                candidates.append((rseg, aseg, equal))
+        for rseg, aseg, equal in candidates:
+            edge = edges.setdefault((rseg, aseg), {
+                "present": set(), "equal_unique": set(),
+                "candidate_unique": set()})
+            edge["present"].add(pair_index)
+            if sum(1 for c in candidates if c[0] == rseg) == 1 \
+                    and sum(1 for c in candidates if c[1] == aseg) == 1:
+                edge["candidate_unique"].add(pair_index)
+            if equal and sum(
+                    1 for c in candidates if c[2] and c[0] == rseg) == 1 \
+                    and sum(
+                        1 for c in candidates
+                        if c[2] and c[1] == aseg) == 1:
+                edge["equal_unique"].add(pair_index)
+    adopted_renames = []
+    for (rseg, aseg), edge in sorted(edges.items()):
+        if len(edge["present"]) != total:
+            continue
+        if total == 1 and edge["equal_unique"]:
+            adopted_renames.append((rseg, aseg))
+        elif total >= 2 and (len(edge["candidate_unique"]) == total
+                             or len(edge["equal_unique"]) == total):
+            adopted_renames.append((rseg, aseg))
+    # Defensive: never adopt two renames sharing an endpoint.
+    endpoint_counts = {}
+    for rseg, aseg in adopted_renames:
+        endpoint_counts[rseg] = endpoint_counts.get(rseg, 0) + 1
+        endpoint_counts[aseg] = endpoint_counts.get(aseg, 0) + 1
+    adopted_renames = [
+        (rseg, aseg) for rseg, aseg in adopted_renames
+        if endpoint_counts[rseg] == 1 and endpoint_counts[aseg] == 1]
+    rename_sources = {rseg for rseg, _a in adopted_renames}
+    rename_destinations = {aseg for _r, aseg in adopted_renames}
+    unadopted_renames = [
+        edge for edge in sorted(edges)
+        if edge not in adopted_renames
+        and edge[0] not in rename_sources
+        and edge[1] not in rename_destinations]
+
+    # --- remaining added / removed / type-changed ----------------------
+    added_leaves = {}   # segments -> [(pair_index, value)]
+    removed_paths = {}  # segments -> set(pair_index)
+    type_changed_paths = {}
+    leaf_excluded = [0]
+    for pair_index, entries in enumerate(pair_entries):
+        for segments, entry in entries:
+            if entry["kind"] == "added" \
+                    and segments not in rename_destinations:
+                leaves = []
+                _expand_added_leaves(entry["_new"], segments, leaves,
+                                     leaf_excluded)
+                for leaf_segments, value in leaves:
+                    added_leaves.setdefault(leaf_segments, []).append(
+                        (pair_index, value))
+            elif entry["kind"] == "removed" \
+                    and segments not in rename_sources:
+                removed_paths.setdefault(segments, set()).add(pair_index)
+            elif entry["kind"] == "type_changed":
+                type_changed_paths.setdefault(segments, set()).add(
+                    pair_index)
+    excluded += leaf_excluded[0]
+
+    reserved = list(rename_sources | rename_destinations)
+    conflicts = 0
+
+    # --- coerce ---------------------------------------------------------
+    coerce_ops = []
+    unadopted_coerce = []
+    for segments in sorted(type_changed_paths):
+        if any(_segments_overlap(segments, other)
+               for other in reserved):
+            conflicts += 1
+            unadopted_coerce.append(segments)
+            continue
+        targets = set()
+        evidence = False
+        ok = True
+        for old_result, new_result in pairs:
+            old_value = _get_segments(old_result["data"], segments)
+            new_value = _get_segments(new_result["data"], segments)
+            if old_value is _MISSING or new_value is _MISSING:
+                ok = False
+                break
+            target = _diff_type(new_value)
+            targets.add(target)
+            if target not in ("integer", "number", "string",
+                              "boolean"):
+                ok = False
+                break
+            if _diff_type(old_value) == target:
+                continue
+            try:
+                coerced = _coerce(old_value, target)
+            except (ValueError, TypeError):
+                ok = False
+                break
+            if _diff_equal_leaf_count(coerced, new_value,
+                                      False) is None:
+                ok = False
+                break
+            evidence = True
+        if ok and evidence and len(targets) == 1:
+            coerce_ops.append({"op": "coerce",
+                               "path": _rules_path_text(segments),
+                               "to": next(iter(targets))})
+            reserved.append(segments)
+        else:
+            unadopted_coerce.append(segments)
+
+    # --- set_default ------------------------------------------------------
+    set_default_ops = []  # (segments, op, placeholder, copied)
+    optional_added = []
+    copy_skipped = 0
+    for segments in sorted(added_leaves):
+        new_values = [_get_segments(new["data"], segments)
+                      for _old, new in pairs]
+        if any(value is _MISSING for value in new_values):
+            optional_added.append(segments)
+            continue
+        if any(_segments_overlap(segments, other)
+               for other in reserved):
+            conflicts += 1
+            optional_added.append(segments)
+            continue
+        first = new_values[0]
+        placeholder = False
+        copied = False
+        if (isinstance(first, (dict, list)) and not first
+                and all(type(value) is type(first) and not value
+                        for value in new_values)):
+            # Empty containers are structure, not observed data.
+            value = copy.deepcopy(first)
+        elif copy_values and _copyable_value(first) and all(
+                _diff_equal_leaf_count(first, value, False) is not None
+                for value in new_values[1:]):
+            value = copy.deepcopy(first)
+            copied = True
+        else:
+            value = None
+            placeholder = True
+            if copy_values:
+                copy_skipped += 1
+        set_default_ops.append((segments, {
+            "op": "set_default", "path": _rules_path_text(segments),
+            "value": value}, placeholder, copied))
+    # A placeholder ancestor would block its descendant leaves when
+    # applied (null is not a container); drop the ancestor.
+    kept_set_defaults = []
+    for item in set_default_ops:
+        segments, _op, placeholder, _copied = item
+        if placeholder and any(
+                other != segments and len(other) > len(segments)
+                and other[:len(segments)] == segments
+                for other, _o, _p, _c in set_default_ops):
+            conflicts += 1
+            continue
+        kept_set_defaults.append(item)
+    set_default_ops = kept_set_defaults
+
+    # --- remove -----------------------------------------------------------
+    remove_ops = []
+    unadopted_remove = []
+    set_default_paths = [segments for segments, _o, _p, _c
+                         in set_default_ops]
+    for segments in sorted(removed_paths,
+                           key=lambda s: (len(s), s)):
+        if any(_get_segments(new["data"], segments) is not _MISSING
+               for _old, new in pairs):
+            unadopted_remove.append(segments)
+            continue
+        if any(_segments_overlap(segments, other)
+               for other in reserved + set_default_paths):
+            conflicts += 1
+            unadopted_remove.append(segments)
+            continue
+        if any(len(kept) < len(segments)
+               and segments[:len(kept)] == kept
+               for kept, _op in remove_ops):
+            continue  # ancestor remove already covers it
+        remove_ops.append((segments, {
+            "op": "remove", "path": _rules_path_text(segments)}))
+
+    operations = (
+        [{"op": "rename", "from": _rules_path_text(rseg),
+          "to": _rules_path_text(aseg)}
+         for rseg, aseg in adopted_renames]
+        + coerce_ops
+        + [op for _seg, op, _p, _c in set_default_ops]
+        + [op for _seg, op in remove_ops])
+
+    rules = {"draft": True}
+    if version_segments is not None:
+        rules["from_version"] = from_version
+        rules["to_version"] = to_version
+        rules["version_path"] = _rules_path_text(version_segments)
+    rules["operations"] = operations
+
+    # --- self-validation --------------------------------------------------
+    # Apply the draft (without the draft marker) to every old save;
+    # an operation that fails is dropped with a note rather than
+    # shipped broken, like schema inference self-validation.
+    dropped = []
+    while True:
+        trial = {key: value for key, value in rules.items()
+                 if key != "draft"}
+        trial["operations"] = operations
+        validate_rules_shape(trial)
+        failure = None
+        migrated = []
+        for old_result, _new in pairs:
+            new_data, changes, findings, fatal = apply_migration(
+                old_result["data"], trial, fmt)
+            migrated.append(new_data)
+            if fatal:
+                failure = (changes, findings)
+                break
+        if failure is None:
+            break
+        changes, findings = failure
+        if len(changes) >= len(operations):
+            codes = ", ".join(sorted({f["code"] for f in findings}))
+            raise UsageError(
+                "inferred rules failed self-validation (%s); no "
+                "rules were written" % codes)
+        dropped.append(operations.pop(len(changes)))
+    residual = {"added": 0, "removed": 0, "changed": 0,
+                "type_changed": 0}
+    for (old_result, new_result), new_data in zip(pairs, migrated):
+        changes = []
+        counters = {"added": 0, "removed": 0, "changed": 0,
+                    "type_changed": 0, "unchanged": 0, "ignored": 0,
+                    "sequence_fallbacks": []}
+        options = {"ignore": [], "strict_number_types": False,
+                   "array_mode": "index",
+                   "_sequence_work_remaining":
+                       DIFF_SEQUENCE_WORK_BUDGET,
+                   "_fingerprint_cache": {}}
+        diff_values(new_data, new_result["data"], [], options,
+                    changes, counters)
+        for entry in changes:
+            residual[entry["kind"]] += 1
+
+    # --- notes (paths and counts only, never values) ----------------------
+    if unadopted_renames:
+        texts = ["%s -> %s" % (_diff_path_text(rseg),
+                               _diff_path_text(aseg))
+                 for rseg, aseg in unadopted_renames]
+        shown = ", ".join(texts[:20])
+        if len(texts) > 20:
+            shown += ", and %d more" % (len(texts) - 20)
+        notes.append(
+            "note: %d possible rename candidate(s) were not adopted "
+            "(not equal-valued and unique, or not consistent across "
+            "every pair): %s" % (len(texts), shown))
+    placeholder_paths = [segments for segments, op, placeholder, _c
+                         in set_default_ops
+                         if placeholder and op in operations]
+    copied_count = sum(1 for _seg, op, _p, copied in set_default_ops
+                       if copied and op in operations)
+    if placeholder_paths:
+        notes.append(
+            "note: %d set_default operation(s) carry a null "
+            "placeholder value to fill in during review: %s"
+            % (len(placeholder_paths),
+               _note_path_list(placeholder_paths)))
+    if copied_count:
+        notes.append(
+            "warning: --copy-values copied observed values into %d "
+            "set_default operation(s); review them before sharing "
+            "the rules" % copied_count)
+    if copy_skipped:
+        notes.append(
+            "note: %d added value(s) could not be copied (they "
+            "differ between pairs or are not plain JSON values) "
+            "and carry a null placeholder instead" % copy_skipped)
+    if unadopted_coerce:
+        notes.append(
+            "note: %d type change(s) were not inferred as coerce "
+            "(coercing the old value does not reproduce the new "
+            "one): %s" % (len(unadopted_coerce),
+                          _note_path_list(unadopted_coerce)))
+    if optional_added:
+        notes.append(
+            "note: %d added path(s) were not inferred as "
+            "set_default (absent from some new saves, or "
+            "conflicting with another operation): %s"
+            % (len(optional_added), _note_path_list(optional_added)))
+    if unadopted_remove:
+        notes.append(
+            "note: %d removed path(s) were not inferred as remove "
+            "(still present in some new saves, or conflicting "
+            "with another operation): %s"
+            % (len(unadopted_remove),
+               _note_path_list(unadopted_remove)))
+    if changed_count:
+        notes.append(
+            "note: %d changed path(s) were ignored as play data "
+            "(set and clamp are never inferred): %s"
+            % (changed_count, _note_path_list(changed_paths)))
+    if excluded:
+        notes.append(
+            "note: %d change(s) under array indexes or keys that "
+            "cannot appear in a dotted path were excluded"
+            % excluded)
+    if tres_excluded:
+        notes.append(
+            "note: %d ext_resource/sub_resource change(s) were "
+            "excluded; rules only cover resource properties"
+            % tres_excluded)
+    if conflicts:
+        notes.append(
+            "note: %d candidate operation(s) conflicted with "
+            "another inferred operation and were dropped" % conflicts)
+    if dropped:
+        notes.append(
+            "note: %d operation(s) failed self-validation against "
+            "the old saves and were dropped: %s"
+            % (len(dropped), ", ".join(
+                "%s %s" % (op["op"],
+                           op.get("path") or op.get("from"))
+                for op in dropped)))
+    residual_total = sum(residual.values())
+    if residual_total:
+        notes.append(
+            "note: self-validation residual differences across %d "
+            "pair(s): %d added, %d removed, %d changed, %d "
+            "type-changed (play data, placeholders and unadopted "
+            "candidates remain for review)"
+            % (total, residual["added"], residual["removed"],
+               residual["changed"], residual["type_changed"]))
+    return rules, notes
+
+
+
+def _load_inference_samples(args, paths=None):
+    if paths is None:
+        paths = args.from_files
     if len(paths) > INFER_MAX_SAMPLES:
         raise UsageError(
             "too many samples: %d given, limit is %d"
@@ -5994,7 +7071,7 @@ def _load_inference_samples(args):
             codes = ", ".join(sorted(
                 {f["code"] for f in result["findings"]})) or "unparsed"
             raise UsageError(
-                "sample %s is not clean (%s); schema inference needs "
+                "sample %s is not clean (%s); inference needs "
                 "known-good samples without errors or warnings"
                 % (path, codes))
         results.append(result)
@@ -6072,6 +7149,51 @@ def cmd_init_schema(args):
     return status
 
 
+def cmd_init_rules(args):
+    if not args.from_diff:
+        if args.input_format is not None \
+                or args.max_file_mb is not None \
+                or args.project_root is not None \
+                or args.checksum is not None \
+                or args.version_field is not None \
+                or args.no_version \
+                or args.copy_values:
+            raise UsageError(
+                "inference options require --from-diff OLD NEW; "
+                "without it, init-rules prints the fixed template")
+        text = json.dumps(RULES_TEMPLATE, ensure_ascii=False,
+                          indent=2) + "\n"
+        return _write_init_text(args.path, text)
+    input_paths = [path for pair in args.from_diff for path in pair]
+    if args.path:
+        for sample in input_paths:
+            if _same_file(args.path, sample):
+                raise UsageError(
+                    "output is an input sample; originals are never "
+                    "modified, choose a different output path: %s"
+                    % args.path)
+        if os.path.exists(args.path):
+            raise UsageError("file already exists, not overwriting: %s"
+                             % args.path)
+    results = _load_inference_samples(args, paths=input_paths)
+    pairs = [(results[index], results[index + 1])
+             for index in range(0, len(results), 2)]
+    rules, notes = infer_rules(
+        pairs, version_field=args.version_field,
+        no_version=args.no_version, copy_values=args.copy_values)
+    # ensure_ascii keeps unusual key names round-trippable.
+    text = json.dumps(rules, ensure_ascii=True, indent=2) + "\n"
+    status = _write_init_text(args.path, text,
+                              protected_paths=input_paths)
+    for note in notes:
+        print(_text_safe(note), file=sys.stderr)
+    print("note: inferred rules are a draft (\"draft\": true); "
+          "migrate refuses draft rules, so review every operation, "
+          "fill in placeholder values, and remove the draft field "
+          "before relying on them", file=sys.stderr)
+    return status
+
+
 def cmd_init(template):
     def run(args):
         text = json.dumps(template, ensure_ascii=False, indent=2) + "\n"
@@ -6112,7 +7234,9 @@ COMPLETION_OPTIONS = {
                     "--project-root", "--checksum", "--version-field",
                     "--no-version", "--infer-enums", "--unknown-keys",
                     "--help", "-h"),
-    "init-rules": ("--help", "-h"),
+    "init-rules": ("--from-diff", "--input-format", "--max-file-mb",
+                   "--project-root", "--checksum", "--version-field",
+                   "--no-version", "--copy-values", "--help", "-h"),
     "init-config": ("--help", "-h"),
     "completion": ("--help", "-h"),
 }
@@ -6122,13 +7246,14 @@ COMPLETION_VALUE_OPTIONS = frozenset((
     "--checksum", "--baseline", "--write-baseline", "--config",
     "--exclude", "--max-files", "--max-total-mb", "--top",
     "--ignore", "--max-changes", "--input-format-old",
-    "--input-format-new", "--from", "--version-field",
+    "--input-format-new", "--from", "--from-diff", "--version-field",
     "--unknown-keys", "--array-mode", "--to-version",
     "--watch-interval", "--watch-max-runs",
 ))
 COMPLETION_PATH_OPTIONS = frozenset((
     "--schema", "--project-root", "--rules", "--output",
     "--baseline", "--write-baseline", "--config", "--from",
+    "--from-diff",
 ))
 # --format choices differ per command: only check has github/sarif;
 # migrate has neither github/sarif nor html.
@@ -6644,11 +7769,43 @@ def build_parser():
                                "schema (default warn)")
     p_schema.set_defaults(func=cmd_init_schema)
 
-    p_rules = sub.add_parser("init-rules",
-                             help="print or write a migration rules "
-                                  "template")
+    p_rules = sub.add_parser(
+        "init-rules",
+        help="print or write a migration rules template, or infer "
+             "draft rules from old/new save pairs with --from-diff")
     p_rules.add_argument("path", nargs="?")
-    p_rules.set_defaults(func=cmd_init(RULES_TEMPLATE))
+    p_rules.add_argument(
+        "--from-diff", dest="from_diff", action="append", nargs=2,
+        default=None, metavar=("OLD", "NEW"),
+        help="infer draft migration rules from this old/new save "
+             "pair (repeatable for pairs of the same version step; "
+             "the result is marked draft and migrate refuses it "
+             "until reviewed)")
+    p_rules.add_argument("--input-format", default=None,
+                         choices=("auto", "json", "config", "tres"))
+    p_rules.add_argument("--max-file-mb", type=float,
+                         default=None, metavar="N")
+    p_rules.add_argument("--project-root", metavar="DIR")
+    p_rules.add_argument("--checksum", default=None,
+                         choices=("auto", "off"),
+                         help="verify checksum sidecars of samples "
+                              "(default auto; a mismatch rejects "
+                              "the sample)")
+    rules_version_group = p_rules.add_mutually_exclusive_group()
+    rules_version_group.add_argument(
+        "--version-field", metavar="PATH",
+        help="version field path to adopt (default: adopt only "
+             "when exactly one known candidate is present in "
+             "every old and new save)")
+    rules_version_group.add_argument(
+        "--no-version", action="store_true",
+        help="do not infer a version step")
+    p_rules.add_argument(
+        "--copy-values", action="store_true",
+        help="copy observed values into set_default operations "
+             "(opt-in; by default they carry a null placeholder "
+             "to fill in during review)")
+    p_rules.set_defaults(func=cmd_init_rules)
 
     p_config = sub.add_parser("init-config",
                               help="print or write a config template")

@@ -71,7 +71,7 @@ godot-save-doctor triage <path...> [--schema FILE] [--input-format auto|json|con
 godot-save-doctor report <path...> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N]
 godot-save-doctor diff <old> <new> [--format text|json] [--show-values] [--ignore PATH] [--max-changes N] [--stat] [--exit-zero] [--input-format auto|json|config|tres] [--input-format-old auto|json|config|tres] [--input-format-new auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--strict-number-types] [--array-mode index|sequence] [--config FILE]
 godot-save-doctor init-schema [path] [--from FILE ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--infer-enums] [--unknown-keys warn|error|ignore]
-godot-save-doctor init-rules [path]
+godot-save-doctor init-rules [path] [--from-diff OLD NEW ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--copy-values]
 godot-save-doctor init-config [path]
 godot-save-doctor completion bash|zsh|fish
 godot-save-doctor --version
@@ -403,9 +403,12 @@ CSS のみ、`default-src 'none'` の Content-Security-Policy 付き）。
 `account` および `player_name`、`userId` のような形）なら常に
 除外され、数値・boolean の enum は作りません。enum を推論した
 場合は、観測値をスキーマにコピーしたフィールド数を標準エラーに
-警告します（値自体は出しません）。共有前に見直してください。動的キーオブジェクト
+警告します（値自体は出しません）。共有前に見直してください。配列要素は、観測された全要素の構造が一貫している場合にのみ推論された `items` スペックを持ちます（要素の型が混在する場合はなし）。オブジェクト要素は相対パスの `fields` を推論し、`required` は全要素に存在することを意味します。動的キーオブジェクト
 （子が 64 個超、または識別子らしいキーが大半）は親フィールドに
-畳まれ、ドットを含むキーはドットパスで表せないためスキップされます。
+畳まれ、キーはコピーされませんが、観測された全マップ値の構造が
+一貫していれば推論された `values` スペックを持ちます（値の型が
+混在する場合はなし）。ドットを含むキーはドットパスで表せないため
+スキップされます。
 Variant 値は `variant` 型と推論され、すべてのサンプルで同じ
 コンストラクタなら名前まで固定し（例: `"variant": "Vector2"`）、
 コンストラクタが異なれば名前なしにします。一部のサンプルだけ
@@ -418,6 +421,27 @@ Variant で他は通常の値のフィールドは `any` に広がります。
 見直してゲームルールに基づく範囲を追加してください
 （サンプルが 1 件だとすべて required になります）。
 
+`--from-diff OLD NEW`（同じバージョン段階のペアを繰り返し指定可能）
+を使うと、`init-rules` は正常な旧／新セーブのペアから
+マイグレーションルールの草案を推論します。構造の変更だけが操作に
+なります。`rename` は厳しい基準（同じ親と型カテゴリ、値が等しく
+一意な対応の単一ペア、またはすべてのペアで同じ削除／追加の対応）
+を満たす場合だけ作られ、追加された葉は確認時に埋める null の
+プレースホルダーを持つ `set_default` になり（観測値は明示的な
+`--copy-values` を指定したときだけコピーされ、件数が警告されます）、
+削除されたパスは `remove`、型の変更は旧値を変換した結果が新値と
+一致する場合だけ `coerce` になります。同じ型の変更はプレイデータ
+として無視し、`set` と `clamp` は推論しません。配列インデックス
+配下の変更、ドットを含むキー、`.tres` の ext/sub リソース
+セクションの変更は除外して標準エラーに件数を知らせ、採用しなかった
+rename/coerce 候補も知らせます。バージョン段階はスキーマ推論と
+同じ方法で検出し（`--version-field` / `--no-version` で調整）、
+逆転したバージョン・段階の混在・汚れたサンプル・形式の混在は
+終了コード 2 で拒否します。結果はすべての旧セーブで自己検証され、
+`"draft": true` と表示されます。`migrate` は草案ルールを終了
+コード 2 で拒否するため（回避フラグはありません）、すべての操作を
+確認し、プレースホルダーを埋めてから draft フィールドを削除して
+ください。自動マイグレーションではなく確認用の草案です。
 
 ### `completion`
 
@@ -435,7 +459,7 @@ Variant で他は通常の値のフィールドは `any` に広がります。
 
 ## チェック内容
 
-指摘にはチェックコード（`GSD001`〜`GSD041`、下表。0.3.0 のため表は
+指摘にはチェックコード（`GSD001`〜`GSD041`、下表。0.4.0 のため表は
 変わる場合がある）と重大度（`error`、`warning`、`info`）が付きます。
 カテゴリは次のとおりです。
 
@@ -521,10 +545,21 @@ summary: {files, errors, warnings, infos, suppressed}}`。
     "player.hp": {"type": "number", "min": 0, "max": 9999},
     "player.position": {"type": "variant", "variant": "Vector2"},
     "mode": {"type": "string", "enum": ["story", "hard"]},
-    "inventory": {"type": "array", "min_items": 0}
+    "inventory": {"type": "array", "min_items": 0,
+                  "items": {"type": "object",
+                            "fields": {
+                              "id": {"type": "string"},
+                              "count": {"type": "integer", "min": 1,
+                                        "required": false}},
+                            "unknown_keys": "warn",
+                            "known_keys": ["id", "count"]}},
+    "slots": {"type": "object",
+              "values": {"type": "object",
+                         "fields": {
+                           "count": {"type": "integer", "min": 0}}}}
   },
   "unknown_keys": "warn",
-  "known_keys": ["version", "player", "mode", "inventory"]
+  "known_keys": ["version", "player", "mode", "inventory", "slots"]
 }
 ```
 
@@ -555,6 +590,27 @@ summary: {files, errors, warnings, infos, suppressed}}`。
 - `unknown_keys` は `"warn"`（警告）、`"error"`、`"ignore"`（省略時の
   デフォルト）のいずれかです。`known_keys` と併用すると、リストにない
   トップレベルキーが報告されます。
+- `array` フィールドは全要素を検査する `items` サブスペックを持て
+  ます。フィールドと同じ型・制約を使います。オブジェクト要素は
+  相対パスの `fields`（それぞれ `required`、既定 `true`）と、
+  トップレベルと同じ意味の `unknown_keys` / `known_keys` を持ち、
+  ネストした配列は `items` を再度ネストします。`root_type` が
+  `array` のスキーマはルート要素用のトップレベル `items` を持て
+  ます。違反パスは `inventory[2].id` のように表記されます。
+  `items` には型 `array`、`fields` には型 `object` が必要で、
+  それ以外の組み合わせと32段より深いネストはスキーマ使用法
+  エラー（終了コード2）です。
+- `object` フィールドは動的キーマップの全値を検査する `values`
+  サブスペックを持てます。フィールドと同じ型・制約を使い、
+  スカラー制約、オブジェクトの `fields`、ネストした
+  `items`/`values` がすべて再帰します。`root_type` が `object`
+  のスキーマはルートマップ用のトップレベル `values` を持てます。
+  違反パスは `slots.alpha.count` のように表記され（ドットパスで
+  表せないキーは `slots["a.b"].count` と引用）、1つのマップの
+  指摘は省略注記付きで1000件までで、値自体は出力されません。
+  マップ内のバージョン項目は `values` 検査から除外されます。
+  `values` には型 `object` が必要で、それ以外の組み合わせと
+  32段より深いネストはスキーマ使用法エラー（終了コード2）です。
 
 開始用テンプレートは `godot-save-doctor init-schema` で取得できます。
 
@@ -584,6 +640,8 @@ summary: {files, errors, warnings, infos, suppressed}}`。
 `number`、`string`、`boolean` のいずれか）。パスはスキーマと同じ
 ドット表記です。開始用テンプレートは
 `godot-save-doctor init-rules` で取得できます。
+`"draft": true` と表示されたルール（推論した草案）は、確認して
+フィールドを削除するまで `migrate` が拒否します。
 
 例 — まずプレビューし、次に新しいファイルへ書き込みます。
 
@@ -617,8 +675,9 @@ godot-save-doctor check save-v2.json --schema schema-v2.json
   データ統合はしません。
 - スキーマとルールファイルはゲームのセーブ構造を表します。
   `init-schema --from` は正常なサンプルセーブからスキーマの草案を
-  推論できますが（使用前に確認が必要）、マイグレーションルールは
-  セーブファイルから推論できません。
+  推論できますが（使用前に確認が必要）、`init-rules --from-diff` は旧／新ペアからマイグレーション
+  ルールの草案を推論できます（`"draft": true` と表示され、
+  確認するまで `migrate` が拒否します）。
 - すべてのチェックに合格しても、ゲームの意味上は誤ったファイルの
   場合があります（例：到達不能なゲーム状態にある正常範囲の数値）。
   スキーマはこのリスクを減らしますが、なくしはしません。

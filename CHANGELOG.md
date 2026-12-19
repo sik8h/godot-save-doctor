@@ -5,6 +5,84 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-19
+
+### Added
+
+- Schema map-value checks: an `object` field may carry a
+  `values` sub-spec checked against every value of a
+  dynamic-key map, with the same types and constraints as a
+  field. Scalar constraints, object `fields`, and nested
+  `items`/`values` all recurse, and a schema with
+  `root_type: "object"` may carry a top-level `values` for the
+  root map. Violations report map paths such as
+  `slots.alpha.count` (keys a dot path cannot hold are quoted:
+  `slots["a.b"].count`) and never print values; findings from
+  one map are capped at 1000 with an omission note, and the
+  version entry inside a map is exempt from its `values` spec.
+  `values` requires type `object`; other combinations and
+  nesting deeper than 32 levels are schema usage errors (exit
+  code 2). Existing schemas are unchanged. `init-schema
+  --from` now infers `values` for dynamic-key objects (field,
+  array-element, and root maps) when map value structure is
+  consistent across every observed value (mixed value types
+  get none, empty maps get none), without copying map keys;
+  a dynamic-key top level no longer copies its keys into
+  `known_keys` and forces `unknown_keys` to `ignore` with a
+  note. Map-value observation is budgeted so map-heavy saves
+  stay bounded.
+
+- Schema array-element checks: an `array` field may carry an
+  `items` sub-spec checked against every element, with the same
+  types and constraints as a field. Object elements take relative
+  `fields` (each with its own `required`) plus `unknown_keys` /
+  `known_keys` reusing the top-level meaning, nested arrays nest
+  `items` again, and a schema with `root_type: "array"` may carry
+  a top-level `items` for the root elements. Violations report
+  element paths such as `inventory[2].id` and never print values;
+  findings from one array are capped at 1000 with an omission
+  note. `items` requires type `array` and `fields` requires type
+  `object`; other combinations and nesting deeper than 32 levels
+  are schema usage errors (exit code 2). Existing schemas are
+  unchanged. `init-schema --from` now infers `items` when element
+  structure is consistent across every observed element (mixed
+  element types get none, empty arrays get none): object elements
+  infer relative `fields` where `required` means present in every
+  element, under the same dynamic-key collapse rule, with element
+  observation budgeted so element-heavy saves stay bounded.
+
+- `init-rules --from-diff OLD NEW` draft migration-rules inference
+  from known-good old/new save pairs of one format (repeatable for
+  pairs of the same version step; reversed versions, mixed steps,
+  dirty samples, and mixed formats are refused with exit code 2).
+  Only structural changes become operations: strict `rename`
+  (same parent and type category, equal values and a unique match
+  in one pair, or the same correspondence in every pair), added
+  leaves as `set_default` with a null placeholder (observed values
+  are copied only with the explicit `--copy-values` opt-in, which
+  warns how many it copied), removed paths as `remove`, and type
+  changes as `coerce` only when coercing the old value reproduces
+  the new one. Same-type changes are ignored as play data; `set`
+  and `clamp` are never inferred. Array-index, dotted-key, and
+  `.tres` ext/sub-resource changes are excluded and counted on
+  standard error, as are unadopted candidates. The result is
+  self-validated against every old save (failing operations are
+  dropped with a note) and marked `"draft": true`; `migrate` now
+  refuses draft rules (including draft chain steps) with exit
+  code 2 and no bypass flag, so inferred rules must be reviewed,
+  placeholders filled in, and the draft field removed before use.
+
+### Changed
+
+- The JSON nesting-depth pre-scan (the `GSD010` check) no longer
+  removes string literals with a regex, which dominated the parse
+  time of large saves with many small strings. It now neutralizes
+  escaped backslashes and quotes, deletes every byte that is not a
+  quote or bracket, and keeps only the outside-string segments of a
+  split on quotes — all C-level byte operations with the same
+  result, including malformed input (unterminated strings, stray
+  closing brackets, invalid escapes).
+
 ## [0.3.0] - 2026-12-19
 
 ### Added

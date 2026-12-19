@@ -64,7 +64,7 @@ godot-save-doctor triage <path...> [--schema FILE] [--input-format auto|json|con
 godot-save-doctor report <path...> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N]
 godot-save-doctor diff <old> <new> [--format text|json] [--show-values] [--ignore PATH] [--max-changes N] [--stat] [--exit-zero] [--input-format auto|json|config|tres] [--input-format-old auto|json|config|tres] [--input-format-new auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--strict-number-types] [--array-mode index|sequence] [--config FILE]
 godot-save-doctor init-schema [path] [--from FILE ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--infer-enums] [--unknown-keys warn|error|ignore]
-godot-save-doctor init-rules [path]
+godot-save-doctor init-rules [path] [--from-diff OLD NEW ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--copy-values]
 godot-save-doctor init-config [path]
 godot-save-doctor completion bash|zsh|fish
 godot-save-doctor --version
@@ -348,9 +348,10 @@ enum 只在显式 opt-in `--infer-enums` 时推断，因此默认不会复制
 `player`、`user`、`account`，包括 `player_name`、`userId` 等
 形式）时始终排除；不会推断数字或 boolean enum。推断出 enum 时，
 会在标准错误警告有多少字段把观察值复制进了架构（不输出值本身）；
-分享前请复查。动态键对象
-（子键超过 64 个，或大多为标识符式键）会折叠到父字段；含点号的键
-无法用点路径表示，会被跳过。Variant 值推断为 `variant` 类型：
+分享前请复查。数组元素仅当所有观察到的元素结构一致时才得到推断的 `items` 规格（元素类型混合时没有）；对象元素推断相对路径 `fields`，`required` 表示每个元素中都存在。动态键对象
+（子键超过 64 个，或大多为标识符式键）会折叠到父字段，其键不会被
+复制；但当所有观察到的映射值结构一致时，会得到推断的 `values`
+规格（值类型混合时没有）。含点号的键无法用点路径表示，会被跳过。Variant 值推断为 `variant` 类型：
 每个样本都使用同一构造器时固定其名称（例如
 `"variant": "Vector2"`），构造器不同时不写名称；某些样本中是
 Variant、其他样本中是普通值的字段会放宽为 `any`。带错误或警告
@@ -360,6 +361,23 @@ Variant、其他样本中是普通值的字段会放宽为 `any`。带错误或�
 `required`（单个样本会把一切标为 required），并按游戏规则添加
 范围。
 
+使用 `--from-diff OLD NEW`（可重复指定同一步骤的存档对）时，
+`init-rules` 会从正常的新旧存档对推断迁移规则草案。只有结构
+变化会成为操作：`rename` 仅在严格条件下生成（同一父路径和类型
+类别、单对中值相等且对应唯一，或每一对中都有相同的删除/新增
+对应）；新增的叶节点成为带 null 占位符的 `set_default`，供检查
+时填写（只有显式指定 `--copy-values` 时才复制观察值，并会警告
+复制数量）；删除的路径成为 `remove`；类型变化仅当转换旧值能
+得到新值时才成为 `coerce`。同类型变化视为游戏数据并忽略；
+从不推断 `set` 和 `clamp`。数组下标下的变化、含点的键以及
+`.tres` ext/sub 资源段的变化会被排除并在标准错误中报告数量，
+未采用的 rename/coerce 候选也会报告。版本步骤的检测方式与架构
+推断相同（可用 `--version-field` / `--no-version` 调整）；版本
+倒退、步骤混合、样本不干净和格式混合都会以退出码 2 拒绝。结果
+会用每个旧存档自检，并标有 `"draft": true`：`migrate` 会以退出
+码 2 拒绝草案规则（没有绕过选项），因此必须检查每个操作、填写
+占位符并删除 draft 字段后才能使用。这是供检查的草案，不是自动
+迁移。
 
 ### `completion`
 
@@ -377,7 +395,7 @@ Variant、其他样本中是普通值的字段会放宽为 `any`。带错误或�
 
 ## 检查内容
 
-每条发现都带有检查代码（`GSD001`–`GSD041`，见下表；0.3.0 阶段
+每条发现都带有检查代码（`GSD001`–`GSD041`，见下表；0.4.0 阶段
 代码表仍可能变化）和严重程度（`error`、`warning` 或 `info`）。
 类别包括：
 
@@ -461,10 +479,21 @@ summary: {files, errors, warnings, infos, suppressed}}`。
     "player.hp": {"type": "number", "min": 0, "max": 9999},
     "player.position": {"type": "variant", "variant": "Vector2"},
     "mode": {"type": "string", "enum": ["story", "hard"]},
-    "inventory": {"type": "array", "min_items": 0}
+    "inventory": {"type": "array", "min_items": 0,
+                  "items": {"type": "object",
+                            "fields": {
+                              "id": {"type": "string"},
+                              "count": {"type": "integer", "min": 1,
+                                        "required": false}},
+                            "unknown_keys": "warn",
+                            "known_keys": ["id", "count"]}},
+    "slots": {"type": "object",
+              "values": {"type": "object",
+                         "fields": {
+                           "count": {"type": "integer", "min": 0}}}}
   },
   "unknown_keys": "warn",
-  "known_keys": ["version", "player", "mode", "inventory"]
+  "known_keys": ["version", "player", "mode", "inventory", "slots"]
 }
 ```
 
@@ -492,6 +521,23 @@ summary: {files, errors, warnings, infos, suppressed}}`。
 - `unknown_keys` 可取 `"warn"`（警告）、`"error"` 或 `"ignore"`
   （省略时的默认值）。与 `known_keys` 一起使用时，报告不在已知列表
   中的顶层键。
+- `array` 字段可带 `items` 子规格，对每个元素进行检查；它使用与
+  字段相同的类型和约束。对象元素带相对路径 `fields`（各自有
+  `required`，默认 `true`）以及与顶层含义相同的 `unknown_keys` /
+  `known_keys`，嵌套数组可再次嵌套 `items`。`root_type` 为
+  `array` 的模式可带顶层 `items` 检查根元素。违规路径写作
+  `inventory[2].id`。`items` 要求类型为 `array`，`fields` 要求
+  类型为 `object`；其他组合以及超过32层的嵌套都是模式用法错误
+  （退出码2）。
+- `object` 字段可带 `values` 子规格，对动态键映射的每个值进行
+  检查；它使用与字段相同的类型和约束，标量约束、对象 `fields`
+  以及嵌套的 `items`/`values` 都会递归。`root_type` 为 `object`
+  的模式可带顶层 `values` 检查根映射。违规路径写作
+  `slots.alpha.count`（点路径无法表示的键写作
+  `slots["a.b"].count`），单个映射的发现上限为1000条并附省略
+  说明，值本身不会被打印。映射内的版本条目免于 `values` 检查。
+  `values` 要求类型为 `object`；其他组合以及超过32层的嵌套都是
+  模式用法错误（退出码2）。
 
 运行 `godot-save-doctor init-schema` 可获得起始模板。
 
@@ -520,7 +566,8 @@ summary: {files, errors, warnings, infos, suppressed}}`。
 限制在 `min`/`max` 内）、`coerce`（转换值的类型；`to` 为
 `integer`、`number`、`string` 或 `boolean` 之一）。路径与架构
 使用相同的点号表示。运行 `godot-save-doctor init-rules` 可获得
-起始模板。
+起始模板。标有 `"draft": true` 的规则（推断草案）在检查并删除
+该字段之前会被 `migrate` 拒绝。
 
 示例——先预览，再写入新文件：
 
@@ -552,7 +599,8 @@ godot-save-doctor check save-v2.json --schema schema-v2.json
   数据。
 - 架构和规则文件描述的是你游戏的存档结构。
   `init-schema --from` 可以从正常的样本存档推断架构草案
-  （使用前需检查），但迁移规则无法从存档文件推断。
+  （使用前需检查），`init-rules --from-diff` 可以从旧/新存档对推断迁移规则草案
+  （标有 `"draft": true`，检查前 `migrate` 会拒绝）。
 - 通过全部检查的文件在游戏语义上仍可能是错的（例如一个数值正常
   但游戏状态不可能）。架构能降低这种风险，但不能消除。
 - 尚未在真实 Windows 机器上验证。

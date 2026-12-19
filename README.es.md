@@ -78,7 +78,7 @@ godot-save-doctor triage <path...> [--schema FILE] [--input-format auto|json|con
 godot-save-doctor report <path...> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N]
 godot-save-doctor diff <old> <new> [--format text|json] [--show-values] [--ignore PATH] [--max-changes N] [--stat] [--exit-zero] [--input-format auto|json|config|tres] [--input-format-old auto|json|config|tres] [--input-format-new auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--strict-number-types] [--array-mode index|sequence] [--config FILE]
 godot-save-doctor init-schema [path] [--from FILE ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--infer-enums] [--unknown-keys warn|error|ignore]
-godot-save-doctor init-rules [path]
+godot-save-doctor init-rules [path] [--from-diff OLD NEW ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--copy-values]
 godot-save-doctor init-config [path]
 godot-save-doctor completion bash|zsh|fish
 godot-save-doctor --version
@@ -448,10 +448,12 @@ de identidad o secretos (`name`, `id`, `token`, `secret`,
 `userId`) se excluyen siempre, y nunca se infieren enums numéricos o
 booleanos. Cuando se infieren enums, un aviso en el error estándar
 indica cuántos campos copiaron valores observados al esquema (nunca
-los valores); revísalos antes de compartir el esquema. Los
-objetos con claves dinámicas (más de 64 hijos, o mayoría de claves
-tipo identificador) se pliegan a su campo padre, y las claves con
-punto se omiten porque no caben en una ruta con puntos. Los valores
+los valores); revísalos antes de compartir el esquema. Los elementos de un array solo reciben una especificación `items` inferida cuando su estructura es consistente en todos los elementos observados (tipos mezclados: ninguna); los elementos objeto infieren `fields` relativos, donde `required` significa presente en cada elemento. Los objetos con claves dinámicas (más de 64 hijos, o mayoría de claves
+tipo identificador) se pliegan a su campo padre y sus claves nunca
+se copian, pero reciben una especificación `values` inferida cuando
+la estructura de cada valor del mapa observado es consistente
+(tipos mezclados: ninguna), y las claves con punto se omiten porque
+no caben en una ruta con puntos. Los valores
 Variant se infieren como tipo `variant`, fijando el nombre del
 constructor (por ejemplo `"variant": "Vector2"`) cuando todas las
 muestras usan el mismo y dejándolo sin nombre cuando los
@@ -465,6 +467,32 @@ de las muestras. Trata el resultado como un borrador: revisa los
 `required` (una sola muestra marca todo como required) y añade
 rangos según las reglas de tu juego.
 
+Con `--from-diff OLD NEW` (repetible para pares del mismo paso de
+versión), `init-rules` infiere en cambio un borrador de reglas de
+migración desde pares de guardados antiguo/nuevo correctos de un
+solo formato. Solo los cambios estructurales se convierten en
+operaciones: un `rename` solo con reglas estrictas (mismo padre y
+categoría de tipo, valores iguales y correspondencia única en un
+par, o la misma correspondencia eliminado/añadido en todos los
+pares), las hojas añadidas como `set_default` con un marcador null
+para completar durante la revisión (los valores observados solo se
+copian con el opt-in explícito `--copy-values`, que avisa de
+cuántos copió), las rutas eliminadas como `remove`, y un cambio de
+tipo como `coerce` solo cuando convertir el valor antiguo reproduce
+el nuevo. Los cambios del mismo tipo se tratan como datos de juego
+y se ignoran; nunca se infieren `set` ni `clamp`. Los cambios bajo
+índices de array, claves con punto y secciones ext/sub de `.tres`
+se excluyen y se cuentan en el error estándar, igual que los
+candidatos rename/coerce no adoptados. El paso de versión se
+detecta como en la inferencia de esquema (`--version-field` /
+`--no-version` lo ajustan); versiones invertidas, pasos mezclados,
+muestras sucias y formatos mezclados se rechazan con código 2. El
+resultado se autovalida contra cada guardado antiguo y se marca
+`"draft": true`: `migrate` rechaza las reglas en borrador con
+código 2 (no hay opción para saltarlo), así que revisa cada
+operación, completa los marcadores y elimina el campo draft antes
+de confiar en ellas. Es un borrador para revisar, no una migración
+automática.
 
 ### `completion`
 
@@ -483,7 +511,7 @@ salida según las convenciones de tu shell.
 ## Qué comprueba
 
 Los hallazgos llevan un código de comprobación (`GSD001`–`GSD041`,
-tabla siguiente; en 0.3.0 la tabla aún puede cambiar) y una severidad
+tabla siguiente; en 0.4.0 la tabla aún puede cambiar) y una severidad
 `error`, `warning` o `info`. Las categorías incluyen:
 
 - Archivos vacíos, contenido binario / bytes NUL, UTF-8 no válido, un
@@ -573,10 +601,21 @@ esperas:
     "player.hp": {"type": "number", "min": 0, "max": 9999},
     "player.position": {"type": "variant", "variant": "Vector2"},
     "mode": {"type": "string", "enum": ["story", "hard"]},
-    "inventory": {"type": "array", "min_items": 0}
+    "inventory": {"type": "array", "min_items": 0,
+                  "items": {"type": "object",
+                            "fields": {
+                              "id": {"type": "string"},
+                              "count": {"type": "integer", "min": 1,
+                                        "required": false}},
+                            "unknown_keys": "warn",
+                            "known_keys": ["id", "count"]}},
+    "slots": {"type": "object",
+              "values": {"type": "object",
+                         "fields": {
+                           "count": {"type": "integer", "min": 0}}}}
   },
   "unknown_keys": "warn",
-  "known_keys": ["version", "player", "mode", "inventory"]
+  "known_keys": ["version", "player", "mode", "inventory", "slots"]
 }
 ```
 
@@ -612,6 +651,32 @@ esperas:
 - `unknown_keys` acepta `"warn"` (advertencia), `"error"` o `"ignore"`
   (el valor por defecto si se omite). Junto con `known_keys` reporta las
   claves de nivel superior que no están en la lista conocida.
+- Un campo `array` puede llevar una subespecificación `items` que
+  se comprueba contra cada elemento; usa los mismos tipos y
+  restricciones que un campo. Los elementos objeto llevan `fields`
+  relativos (cada uno con su `required`, por defecto `true`) más
+  `unknown_keys` / `known_keys` con el mismo significado que en el
+  nivel superior, y los arrays anidados anidan `items` de nuevo.
+  Un esquema cuyo `root_type` es `array` puede llevar un `items`
+  de nivel superior para los elementos raíz. Las infracciones usan
+  rutas de elemento como `inventory[2].id`. `items` requiere el
+  tipo `array` y `fields` requiere el tipo `object`; cualquier
+  otra combinación, y anidar más de 32 niveles, es un error de uso
+  del esquema (código de salida 2).
+- Un campo `object` puede llevar una subespecificación `values`
+  que se comprueba contra cada valor de un mapa de claves
+  dinámicas, con los mismos tipos y restricciones que un campo:
+  las restricciones escalares, los `fields` de objeto y los
+  `items`/`values` anidados se aplican recursivamente. Un esquema
+  cuyo `root_type` es `object` puede llevar un `values` de nivel
+  superior para el mapa raíz. Las infracciones usan rutas como
+  `slots.alpha.count` (las claves que no caben en una ruta con
+  puntos se citan: `slots["a.b"].count`), los hallazgos de un mapa
+  se limitan a 1000 con una nota de omisión y los valores nunca
+  se imprimen. La entrada de versión dentro de un mapa está
+  exenta de su especificación `values`. `values` requiere el tipo
+  `object`; cualquier otra combinación, y anidar más de 32
+  niveles, es un error de uso del esquema (código de salida 2).
 
 Ejecuta `godot-save-doctor init-schema` para obtener una plantilla
 inicial.
@@ -643,6 +708,8 @@ condiciones), `remove`, `clamp` (limitar un número a `min`/`max`) y
 `number`, `string` o `boolean`). Las rutas usan la misma
 notación con puntos que los esquemas. Ejecuta
 `godot-save-doctor init-rules` para obtener una plantilla inicial.
+Las reglas marcadas `"draft": true` (borradores inferidos) son
+rechazadas por `migrate` hasta revisarlas y eliminar el campo.
 
 Ejemplo: primero la vista previa y luego escribir en un archivo nuevo.
 
@@ -678,8 +745,9 @@ regresión para fixtures de guardado y reglas de migración.
 - Los archivos de esquema y reglas describen la estructura de guardado
   de tu juego. `init-schema --from` puede inferir un borrador de
   esquema desde guardados de muestra correctos (revísalo antes de
-  usarlo), pero las reglas de migración no pueden inferirse de un
-  archivo de guardado.
+  usarlo), e `init-rules --from-diff` puede inferir un borrador de reglas
+  de migración desde pares antiguo/nuevo (marcado
+  `"draft": true` y rechazado por `migrate` hasta revisarlo).
 - Un archivo que supera todas las comprobaciones puede seguir siendo
   semánticamente incorrecto para tu juego (por ejemplo, un número válido
   en un estado de juego imposible). El esquema reduce este riesgo, pero

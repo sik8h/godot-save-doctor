@@ -87,7 +87,7 @@ body:
     attributes:
       label: godot-save-doctor version
       description: Output of `godot-save-doctor --version`.
-      placeholder: "godot-save-doctor 0.3.0"
+      placeholder: "godot-save-doctor 0.4.0"
     validations:
       required: true
   - type: input

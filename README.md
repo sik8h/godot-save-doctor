@@ -72,7 +72,7 @@ godot-save-doctor triage <path...> [--schema FILE] [--input-format auto|json|con
 godot-save-doctor report <path...> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N]
 godot-save-doctor diff <old> <new> [--format text|json] [--show-values] [--ignore PATH] [--max-changes N] [--stat] [--exit-zero] [--input-format auto|json|config|tres] [--input-format-old auto|json|config|tres] [--input-format-new auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--strict-number-types] [--array-mode index|sequence] [--config FILE]
 godot-save-doctor init-schema [path] [--from FILE ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--infer-enums] [--unknown-keys warn|error|ignore]
-godot-save-doctor init-rules [path]
+godot-save-doctor init-rules [path] [--from-diff OLD NEW ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--copy-values]
 godot-save-doctor init-config [path]
 godot-save-doctor completion bash|zsh|fish
 godot-save-doctor --version
@@ -412,10 +412,12 @@ or secret-ish data (`name`, `id`, `token`, `secret`, `password`,
 always excluded, and numeric or boolean enums are never inferred.
 When enums are inferred, a warning on standard error reports how
 many fields copied observed values into the schema (never the
-values themselves); review them before sharing the schema. Dynamic-key objects (more than 64 children,
-or mostly identifier-like keys) collapse to their parent field, and
-keys containing a dot are skipped because they cannot appear in a
-dotted path. Variant values infer as type `variant`, pinning the
+values themselves); review them before sharing the schema. Array elements get an inferred `items` spec only when their structure is consistent across every observed element (mixed element types get none); object elements infer relative `fields`, where `required` means present in every element. Dynamic-key objects (more than 64 children,
+or mostly identifier-like keys) collapse to their parent field —
+their keys are never copied — but get an inferred `values` spec
+when the structure of every observed map value is consistent
+(mixed value types get none), and keys containing a dot are
+skipped because they cannot appear in a dotted path. Variant values infer as type `variant`, pinning the
 constructor name (for example `"variant": "Vector2"`) when every
 sample uses the same one and leaving it unnamed when constructors
 differ; a field that is a Variant in some samples and a plain value
@@ -428,6 +430,30 @@ samples. Treat the result as a draft: review `required` fields (a
 single sample marks everything required) and add ranges from your
 game rules.
 
+With `--from-diff OLD NEW` (repeatable for pairs of the same
+version step), `init-rules` instead infers draft migration rules
+from known-good old/new save pairs of one format. Only structural
+changes become operations: a `rename` only under strict rules
+(same parent and type category, equal values and a unique match
+in one pair, or the same removed/added correspondence in every
+pair), added leaves as `set_default` with a null placeholder to
+fill in during review (observed values are copied only with the
+explicit `--copy-values` opt-in, which warns how many values it
+copied), removed paths as `remove`, and a type change as
+`coerce` only when coercing the old value reproduces the new
+one. Same-type changes are treated as play data and ignored;
+`set` and `clamp` are never inferred. Changes under array
+indexes, keys containing a dot, and `.tres` ext/sub resource
+sections are excluded and counted on standard error, as are
+unadopted rename/coerce candidates. The version step is detected
+like schema inference (`--version-field` / `--no-version`
+override it); reversed versions, mixed steps, dirty samples, and
+mixed formats are rejected with exit code 2. The result is
+self-validated against every old save and marked `"draft": true`:
+`migrate` refuses draft rules with exit code 2 (there is no
+bypass flag), so review every operation, fill in placeholders,
+and remove the draft field before relying on them. This is a
+draft for review, not automatic migration.
 
 ### `completion`
 
@@ -445,7 +471,7 @@ according to your shell's conventions.
 
 ## What it checks
 
-Findings carry a check code (`GSD001`–`GSD041`, table below; at 0.3.0
+Findings carry a check code (`GSD001`–`GSD041`, table below; at 0.4.0
 the table may still change) and a severity of `error`, `warning`, or
 `info`. Categories include:
 
@@ -532,10 +558,21 @@ A schema is a JSON file describing the save layout you expect:
     "player.hp": {"type": "number", "min": 0, "max": 9999},
     "player.position": {"type": "variant", "variant": "Vector2"},
     "mode": {"type": "string", "enum": ["story", "hard"]},
-    "inventory": {"type": "array", "min_items": 0}
+    "inventory": {"type": "array", "min_items": 0,
+                  "items": {"type": "object",
+                            "fields": {
+                              "id": {"type": "string"},
+                              "count": {"type": "integer", "min": 1,
+                                        "required": false}},
+                            "unknown_keys": "warn",
+                            "known_keys": ["id", "count"]}},
+    "slots": {"type": "object",
+              "values": {"type": "object",
+                         "fields": {
+                           "count": {"type": "integer", "min": 0}}}}
   },
   "unknown_keys": "warn",
-  "known_keys": ["version", "player", "mode", "inventory"]
+  "known_keys": ["version", "player", "mode", "inventory", "slots"]
 }
 ```
 
@@ -567,6 +604,29 @@ A schema is a JSON file describing the save layout you expect:
 - `unknown_keys` accepts `"warn"` (warning), `"error"`, or `"ignore"`
   (the default when omitted). Together with `known_keys` it reports
   top-level keys that are not in the known list.
+- An `array` field may take an `items` sub-spec that is checked
+  against every element; it takes the same types and constraints
+  as a field. Object elements take relative `fields` (each with
+  its own `required`, default `true`) plus `unknown_keys` /
+  `known_keys` with the same meaning as at the top level, and
+  nested arrays nest `items` again. A schema whose `root_type` is
+  `array` may take a top-level `items` for the root elements.
+  Violations use element paths such as `inventory[2].id`.
+  `items` requires type `array` and `fields` requires type
+  `object`; anything else, and nesting deeper than 32 levels, is
+  a schema usage error (exit code 2).
+- An `object` field may take a `values` sub-spec that is checked
+  against every value of a dynamic-key map, with the same types
+  and constraints as a field: scalar constraints, object `fields`,
+  and nested `items`/`values` all recurse. A schema whose
+  `root_type` is `object` may take a top-level `values` for the
+  root map. Violations use map paths such as `slots.alpha.count`
+  (keys a dot path cannot hold are quoted: `slots["a.b"].count`),
+  findings from one map are capped at 1000 with an omission note,
+  and values themselves are never printed. The version entry
+  inside a map is exempt from its `values` spec. `values`
+  requires type `object`; anything else, and nesting deeper than
+  32 levels, is a schema usage error (exit code 2).
 
 Run `godot-save-doctor init-schema` for a starting template.
 
@@ -595,7 +655,9 @@ Operations: `rename` (move a value to a new key path), `set_default`
 (limit a number to `min`/`max`), and `coerce` (convert a value's type;
 `to` is one of `integer`, `number`, `string`, or `boolean`). Paths use
 the same dot notation as schemas. Run
-`godot-save-doctor init-rules` for a starting template.
+`godot-save-doctor init-rules` for a starting template. Rules
+marked `"draft": true` (inferred drafts) are refused by `migrate`
+until they are reviewed and the field is removed.
 
 Example — preview first, then write to a new file:
 
@@ -629,8 +691,9 @@ fixtures and migration rules.
   merge data from several files.
 - Schema and rules files describe your game's save layout.
   `init-schema --from` can infer a draft schema from known-good
-  sample saves (review it before use), but migration rules cannot
-  be inferred from a save file.
+  sample saves (review it before use), and `init-rules --from-diff` can infer draft migration rules
+  from old/new pairs (marked `"draft": true` and refused by
+  `migrate` until reviewed).
 - A file that passes every check can still be semantically wrong for
   your game (for example, a valid number in an impossible game state).
   The schema narrows this risk but does not remove it.
