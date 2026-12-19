@@ -1,0 +1,11 @@
+[gd_resource type="Resource" load_steps=2 format=3 uid="uid://exampleplayersave"]
+
+[ext_resource type="Script" path="res://scripts/player_save.gd" id="1_abcd"]
+
+[resource]
+script = ExtResource("1_abcd")
+version = 2
+player_name = "Ada"
+hp = 80
+coins = 150
+inventory = ["potion", "key"]

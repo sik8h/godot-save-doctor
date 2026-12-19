@@ -1,0 +1,84 @@
+name: Feature request
+description: Suggest a new check, migration operation, or output improvement.
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## Scope reminder
+
+        godot-save-doctor inspects **text** save formats only: JSON,
+        ConfigFile (`.cfg`), and `.tres` text resources. Binary formats
+        such as `.res` are reported as unsupported, not parsed.
+
+        The tool also does **not** repair saves automatically. `triage`
+        ranks recovery candidates with reasons, and `migrate` previews
+        rule-based changes without modifying the original file. Requests
+        that fit that model — better findings, clearer reasons, safer
+        previews — are the most likely to land.
+
+        Please do not paste an original save file or real save values in
+        this request. Describe key names and value types, or use fake
+        values of the same type.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: >-
+        What situation are you in when you need this? For example, a
+        player sent a broken save and the current report does not tell
+        you enough to judge it.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: >-
+        What should the tool report or do? Include the command, the
+        finding or output you expect, and the exit code if it matters.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - check (schema and corruption findings)
+        - migrate (rules and preview)
+        - triage (candidate ranking)
+        - init-schema / init-rules templates
+        - Output formats (text / JSON)
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: Example input and expected output (fake values only)
+      description: >-
+        A minimal example with every value replaced by a fake of the
+        same type. Never paste an original save file.
+      render: text
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: >-
+        Workarounds you use today, or other tools that handle this, and
+        why they are not enough.
+  - type: checkboxes
+    id: scope-check
+    attributes:
+      label: Scope check
+      options:
+        - label: >-
+            This request is about text formats (JSON, ConfigFile, .tres),
+            not binary save parsing.
+          required: true
+        - label: >-
+            I understand the tool ranks and previews; it does not repair
+            or overwrite the original save file.
+          required: true

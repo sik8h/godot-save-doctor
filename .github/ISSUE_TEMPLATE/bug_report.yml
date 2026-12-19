@@ -1,0 +1,112 @@
+name: Bug report
+description: Report a wrong finding, a crash, or unexpected output from godot-save-doctor.
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## Before you attach anything
+
+        **Do not attach your original save file.** Save files can contain
+        player names, account identifiers, tokens, play history, and other
+        private data. This tool never prints save values in its reports
+        (key paths only), but the file itself is not safe to share.
+
+        Instead, build a **minimal reproduction**:
+
+        1. Copy the smallest fragment that still triggers the problem.
+        2. Replace every value with a fake one of the same type
+           (for example `"name": "x"`, `"hp": 1`), keeping the key names
+           and the structure that matters.
+        3. Confirm the reduced file still reproduces the problem, then
+           paste that reduced text below — not the original file.
+
+        If you cannot reduce it without the original values, describe the
+        structure (keys and value types) instead of pasting the file.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did the tool report or do, and what did you expect instead?
+    validations:
+      required: true
+  - type: dropdown
+    id: command
+    attributes:
+      label: Command
+      options:
+        - check
+        - migrate
+        - triage
+        - init-schema
+        - init-rules
+        - other / --help / --version
+    validations:
+      required: true
+  - type: dropdown
+    id: input-format
+    attributes:
+      label: Input format
+      options:
+        - JSON (.json, including .json.bak and similar backup suffixes)
+        - ConfigFile (.cfg)
+        - Text resource (.tres)
+        - Binary or other (unsupported — reported, not parsed)
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction (values replaced with fakes)
+      description: >-
+        The reduced input text with every value replaced by a fake of the
+        same type, plus the exact command line you ran. Do not paste an
+        original save file or real values.
+      placeholder: |
+        $ godot-save-doctor check reduced.json
+        {"version": 1, "player": {"name": "x", "hp": 1}}
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Tool output and exit code
+      description: >-
+        Paste the full output and the exit code (0, 1, or 2). Reports
+        contain key paths, not values — but re-read the output before
+        pasting and remove anything private, such as local file paths
+        with your user name.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: godot-save-doctor version
+      description: Output of `godot-save-doctor --version`.
+      placeholder: "godot-save-doctor 0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Python version and operating system
+      placeholder: "Python 3.12, Windows 11"
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy-check
+    attributes:
+      label: Privacy check
+      options:
+        - label: >-
+            I did not attach or paste an original save file, and every
+            value in my reproduction is a fake.
+          required: true
+        - label: >-
+            I checked the pasted output for private details (user names,
+            local paths, tokens) and removed them.
+          required: true

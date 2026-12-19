@@ -1,0 +1,48 @@
+name: godot-save-doctor
+description: Check Godot save files (JSON, ConfigFile, .tres) for corruption and schema violations.
+author: sik8h
+
+inputs:
+  paths:
+    description: >-
+      Save file paths to check, separated by whitespace. Glob patterns are
+      not expanded, and paths containing spaces are not supported here.
+    required: true
+  schema:
+    description: Optional path to a schema JSON file for schema checks.
+    required: false
+    default: ""
+  fail-on:
+    description: "Severity that fails the check: error, warning, or never."
+    required: false
+    default: error
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    # Inputs are passed through env and quoted, never interpolated into the
+    # script, so a path cannot inject shell commands. The paths input is
+    # the one deliberate exception: it is word-split into separate file
+    # arguments (see its input description).
+    - name: Run godot-save-doctor
+      shell: bash
+      env:
+        GSD_PATHS: ${{ inputs.paths }}
+        GSD_SCHEMA: ${{ inputs.schema }}
+        GSD_FAIL_ON: ${{ inputs.fail-on }}
+        GSD_SCRIPT: ${{ github.action_path }}/godot_save_doctor.py
+      run: |
+        set -f
+        # Intentional word splitting for the whitespace-separated paths.
+        # shellcheck disable=SC2206
+        paths=($GSD_PATHS)
+        args=(check "${paths[@]}" --fail-on "$GSD_FAIL_ON")
+        if [ -n "$GSD_SCHEMA" ]; then
+          args+=(--schema "$GSD_SCHEMA")
+        fi
+        python "$GSD_SCRIPT" "${args[@]}"

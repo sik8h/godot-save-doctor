@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "godot-save-doctor"
+version = "0.1.0"
+description = "Offline checks for Godot save files (JSON, ConfigFile, .tres text): schema validation, rule-based migration previews that never touch the original, and recovery-candidate triage ranking."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+keywords = ["godot", "gamedev", "save-file", "migration", "lint", "ci"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Games/Entertainment",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Utilities",
+]
+
+[project.urls]
+Homepage = "https://github.com/sik8h/godot-save-doctor"
+Repository = "https://github.com/sik8h/godot-save-doctor"
+Issues = "https://github.com/sik8h/godot-save-doctor/issues"
+
+[project.scripts]
+godot-save-doctor = "godot_save_doctor:main"
+
+[tool.setuptools]
+py-modules = ["godot_save_doctor"]

@@ -1,0 +1,1 @@
+{"from_version":1,"operations":[{"from":"gold","op":"rename","to":"coins"},{"op":"set_default","path":"settings.volume","value":0.8},{"op":"set","path":"mode","value":"story"},{"op":"remove","path":"legacy_flag"},{"max":9999,"min":0,"op":"clamp","path":"player.hp"},{"op":"coerce","path":"level","to":"integer"}],"to_version":2,"version_path":"version"}

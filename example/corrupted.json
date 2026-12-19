@@ -1,0 +1,7 @@
+{
+  "version": 2,
+  "player": {
+    "name": "Ada",
+    "hp": 80
+  },
+  "coins": 15
