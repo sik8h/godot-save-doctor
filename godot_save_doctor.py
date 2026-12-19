@@ -30,6 +30,9 @@ Finding codes:
   GSD035 checksum mismatch     GSD036 checksum sidecar malformed
   GSD037 checksum sidecar unreadable / oversized
   GSD038 stale baseline entries
+  GSD039 .tres format/id style mismatch
+  GSD040 .res header malformed
+  GSD041 .res header beyond known range
 """
 
 from __future__ import annotations
@@ -47,13 +50,15 @@ import json
 import math
 import os
 import re
+import signal
 import stat
 import struct
 import sys
 import tempfile
+import time
 from urllib.parse import quote
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 TOOL = "godot-save-doctor"
 
 MAX_DEPTH = 100
@@ -64,13 +69,23 @@ EXT_FORMATS = {".json": "json", ".cfg": "config", ".tres": "tres"}
 SEVERITY_RANK = {"info": 0, "warning": 1, "error": 2}
 CHECKSUM_ALGOS = (("sha256", 64), ("md5", 32))
 SIDECAR_MAX_BYTES = 64 * 1024
+# Binary .res header diagnostics (explicitly named files only; the
+# body is never parsed or decompressed).  Only a bounded head and
+# the trailing magic are read, plus the RSCC block-size table in
+# chunks when it extends past the head, so memory stays bounded
+# regardless of the declared lengths.
+RES_HEADER_MAX_BYTES = 64 * 1024
+RES_STRING_MAX_BYTES = 4096
+RES_KNOWN_BINARY_FORMAT_MAX = 6
+RES_KNOWN_ENGINE_MAJOR_MAX = 4
+RES_COMPRESSION_MODES = ("FastLZ", "Deflate", "Zstd", "Gzip", "Brotli")
 # Triage tie-break rank for checksum status (lower is better).
 CHECKSUM_RANK = {"match": 0, "absent": 1, "off": 1, "malformed": 2,
                  "unreadable": 2, "mismatch": 3}
-# Directory scanning (check/triage positional directories).
+# Directory scanning (check/triage/report positional directories).
 SCAN_SKIP_DIRS = frozenset((".godot", ".git", ".hg", ".svn"))
 MAX_SCAN_DEPTH = 64
-DEFAULT_MAX_FILES = {"check": 10000, "triage": 1000}
+DEFAULT_MAX_FILES = {"check": 10000, "triage": 1000, "report": 100}
 DEFAULT_MAX_TOTAL_MB = 512.0
 DEFAULT_TRIAGE_TOP = 50
 # Schema inference (init-schema --from): structure only by default,
@@ -102,6 +117,14 @@ DIFF_SEQUENCE_MAX_ELEMENTS = 100000
 DIFF_SEQUENCE_MAX_PRODUCT = 1000000
 DIFF_SEQUENCE_WORK_BUDGET = 4000000
 DIFF_FINGERPRINT_CACHE_LIMIT = 200000
+# Schema "pattern" safety: patterns come from a schema file and run
+# against save-controlled strings, so length and repeat bounds are
+# capped and shapes known for catastrophic backtracking (nested
+# quantifiers, ambiguous quantified alternation, long runs of
+# overlapping variable-length segments) are refused as a schema
+# usage error instead of being executed.
+SCHEMA_PATTERN_MAX_LENGTH = 512
+SCHEMA_PATTERN_MAX_REPEAT = 10000
 
 INFER_VERSION_CANDIDATES = {
     "json": ("version", "save_version", "schema_version",
@@ -152,6 +175,9 @@ RULE_DESCRIPTIONS = {
     "GSD036": "checksum sidecar malformed",
     "GSD037": "checksum sidecar unreadable / oversized",
     "GSD038": "stale baseline entries",
+    "GSD039": ".tres format/id style mismatch",
+    "GSD040": ".res header malformed",
+    "GSD041": ".res header beyond known range",
 }
 
 
@@ -181,9 +207,41 @@ def finding(code, severity, message, line=None, key=None):
     return item
 
 
-def detect_format(path, input_format="auto"):
-    if input_format != "auto":
-        return input_format
+_TEXT_SAFE_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t",
+                      "\x1b": "\\x1b"}
+
+
+def _text_safe(value):
+    """Escape control characters for plain-text output.
+
+    Paths, key names, and messages can carry save- or
+    filesystem-controlled text; printed raw, an ESC or newline in a
+    key could repaint the terminal or forge extra report lines
+    (e.g. a fake "summary:" line).  Text output therefore shows
+    C0/C1 controls, DEL, bidi overrides, line/paragraph separators,
+    and lone surrogates as visible escapes.  JSON, HTML, SARIF, and
+    GitHub formats keep their own escaping and are unchanged.
+    """
+    text = str(value)
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if ch in _TEXT_SAFE_ESCAPES:
+            out.append(_TEXT_SAFE_ESCAPES[ch])
+        elif code < 0x20 or 0x7F <= code <= 0x9F \
+                or 0x202A <= code <= 0x202E \
+                or 0x2066 <= code <= 0x2069 \
+                or code in (0x2028, 0x2029) \
+                or 0xD800 <= code <= 0xDFFF:
+            out.append("\\x%02x" % code if code <= 0xFF
+                       else "\\u%04x" % code)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _stripped_basename(path):
+    """Lowercased basename with backup suffixes stripped repeatedly."""
     name = os.path.basename(path).lower()
     changed = True
     while changed:
@@ -193,7 +251,18 @@ def detect_format(path, input_format="auto"):
                 name = name[: -len(suffix)]
                 changed = True
                 break
+    return name
+
+
+def detect_format(path, input_format="auto"):
+    if input_format != "auto":
+        return input_format
+    name = _stripped_basename(path)
     return EXT_FORMATS.get(os.path.splitext(name)[1], "unknown")
+
+
+def _is_res_name(path):
+    return _stripped_basename(path).endswith(".res")
 
 
 def is_tmp_name(path):
@@ -973,8 +1042,17 @@ def parse_tres_text(text, project_root=None):
              # data model (schema, inference, migrate) stays
              # resource-only.
              "tres_sections": {"ext_resource": {}, "sub_resource": {}}}
-    resource_ids = {}
+    # ext and sub resources have separate id namespaces in both
+    # Godot 3.x (format=2, integer ids) and 4.x (format=3, string
+    # ids): ext id=1 and sub id=1 may coexist.
+    resource_ids = set()
     references = []
+    tres_format = None
+    # (style, lineno) for every section id / reference argument,
+    # style in {"int", "str"}; checked against tres_format at the
+    # end so header position does not matter.
+    id_styles = []
+    uid_lines = []
     ext_count = 0
     sub_count = 0
     header_seen = False
@@ -1018,6 +1096,8 @@ def parse_tres_text(text, project_root=None):
                         line=lineno))
                 header_seen = True
                 fmt = attrs.get("format")
+                if fmt in (2, 3) and not isinstance(fmt, bool):
+                    tres_format = fmt
                 if fmt is None:
                     findings.append(finding(
                         "GSD016", "warning",
@@ -1032,6 +1112,8 @@ def parse_tres_text(text, project_root=None):
                         "GSD016", "warning",
                         "[gd_resource] has no type attribute", line=lineno))
                 uid = attrs.get("uid")
+                if uid is not None:
+                    uid_lines.append(lineno)
                 if uid is not None and not (
                         isinstance(uid, str) and _UID_RE.match(uid)):
                     findings.append(finding(
@@ -1045,6 +1127,14 @@ def parse_tres_text(text, project_root=None):
                 else:
                     sub_count += 1
                 rid = attrs.get("id")
+                if isinstance(rid, bool):
+                    pass
+                elif isinstance(rid, int):
+                    id_styles.append(("int", lineno))
+                elif isinstance(rid, str):
+                    id_styles.append(("str", lineno))
+                if "uid" in attrs:
+                    uid_lines.append(lineno)
                 # Header attributes (type/path/uid) minus the id,
                 # which becomes the path segment in diff.
                 current_section = {k: v for k, v in attrs.items()
@@ -1059,13 +1149,13 @@ def parse_tres_text(text, project_root=None):
                                else sub_count) - 1
                     extra["tres_sections"][kind]["#%d" % ordinal] = \
                         current_section
-                elif str(rid) in resource_ids:
+                elif (kind, str(rid)) in resource_ids:
                     findings.append(finding(
                         "GSD017", "error",
                         "duplicate resource id", line=lineno))
                     current_section = None
                 else:
-                    resource_ids[str(rid)] = kind
+                    resource_ids.add((kind, str(rid)))
                     extra["tres_sections"][kind][str(rid)] = \
                         current_section
                 if kind == "ext_resource":
@@ -1143,7 +1233,16 @@ def parse_tres_text(text, project_root=None):
         for item in iter_values(value):
             if isinstance(item, VariantValue) and item.name in (
                     "ExtResource", "SubResource") and item.args:
-                references.append((str(item.args[0]), lineno))
+                ref_kind = ("ext_resource" if item.name == "ExtResource"
+                            else "sub_resource")
+                references.append((ref_kind, str(item.args[0]), lineno))
+                arg = item.args[0]
+                if isinstance(arg, bool):
+                    pass
+                elif isinstance(arg, int):
+                    id_styles.append(("int", lineno))
+                elif isinstance(arg, str):
+                    id_styles.append(("str", lineno))
         if current in ("ext_resource", "sub_resource") \
                 and current_section is not None:
             current_section[key] = value
@@ -1164,11 +1263,30 @@ def parse_tres_text(text, project_root=None):
         findings.append(finding(
             "GSD029", "warning",
             "load_steps does not match ext/sub resource count + 1"))
-    for ref_id, lineno in references:
-        if ref_id not in resource_ids:
+    for ref_kind, ref_id, lineno in references:
+        if (ref_kind, ref_id) not in resource_ids:
             findings.append(finding(
                 "GSD034", "warning",
                 "reference to unknown resource id", line=lineno))
+    if tres_format == 2:
+        for style, lineno in id_styles:
+            if style == "str":
+                findings.append(finding(
+                    "GSD039", "warning",
+                    "string resource id in a format=2 (Godot 3.x) "
+                    ".tres; integer ids are expected", line=lineno))
+        for lineno in uid_lines:
+            findings.append(finding(
+                "GSD039", "warning",
+                "uid attribute in a format=2 (Godot 3.x) .tres; "
+                "uids are a Godot 4.x feature", line=lineno))
+    elif tres_format == 3:
+        for style, lineno in id_styles:
+            if style == "int":
+                findings.append(finding(
+                    "GSD039", "warning",
+                    "integer resource id in a format=3 (Godot 4.x) "
+                    ".tres; string ids are expected", line=lineno))
     if any(f["severity"] == "error" for f in findings):
         return None, findings, extra
     check_nonfinite(data, findings)
@@ -1295,6 +1413,264 @@ def verify_checksum_sidecars(path, findings):
     return {"status": status, "sidecars": sidecars}
 
 
+# ---------------------------------------------------------------------------
+# Binary .res header diagnostics
+#
+# An explicitly named .res file (backup suffixes included) gets a
+# bounded header inspection only: the RSRC/RSCC magic, engine and
+# binary-format versions, root type, and the RSCC wrapper arithmetic.
+# The body is never parsed and RSCC payloads are never decompressed,
+# so the file stays unsupported (GSD006, parse_ok=False) even when the
+# header looks fine; a malformed header adds GSD040 and a header
+# beyond the known range adds GSD041.  Directory scans never discover
+# .res files, and there is no --input-format res.  Declared lengths
+# are never trusted for allocation: only a bounded head and the
+# trailing magic are read (the RSCC block-size table is summed in
+# chunks when it extends past the head).  UID and path values from
+# the header are never reported.
+# ---------------------------------------------------------------------------
+
+def _res_header_string(head, offset, endian, size, label,
+                       allow_empty=False):
+    """Read one length-prefixed header string.
+
+    Returns (text, next_offset, error); exactly one of text/error is
+    set.  The declared length includes the trailing NUL.
+    """
+    if offset + 4 > size or offset + 4 > len(head):
+        return None, offset, "%s string is truncated" % label
+    (length,) = struct.unpack_from(endian + "I", head, offset)
+    if length < 1 or length > RES_STRING_MAX_BYTES + 1:
+        return None, offset, "%s string length %d is implausible" % (
+            label, length)
+    end = offset + 4 + length
+    if end > size:
+        return None, offset, "%s string extends past the end of " \
+            "the file" % label
+    if end > len(head):
+        return None, offset, "%s string extends past the inspected " \
+            "header" % label
+    raw = head[offset + 4:end]
+    if raw[-1:] != b"\x00" or b"\x00" in raw[:-1]:
+        return None, offset, "%s string is not NUL-terminated" % label
+    try:
+        text = raw[:-1].decode("utf-8")
+    except UnicodeDecodeError:
+        return None, offset, "%s string is not valid UTF-8" % label
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return None, offset, "%s string contains control characters" \
+            % label
+    if not text and not allow_empty:
+        return None, offset, "%s string is empty" % label
+    return text, end, None
+
+
+def _inspect_rsrc_header(head, size, metadata, errors, warnings):
+    if size < 24:
+        errors.append("RSRC header is truncated (%d bytes)" % size)
+        return
+    (endian_flag,) = struct.unpack_from("<I", head, 4)
+    if endian_flag not in (0, 1):
+        errors.append("RSRC endian flag %d is not 0 or 1" % endian_flag)
+        return
+    endian = "<" if endian_flag == 0 else ">"
+    metadata["endian"] = "little" if endian_flag == 0 else "big"
+    legacy, major, minor, fmtver = struct.unpack_from(
+        endian + "IIII", head, 8)
+    metadata["engine_major"] = major
+    metadata["engine_minor"] = minor
+    metadata["engine_version"] = "%d.%d" % (major, minor)
+    metadata["binary_format"] = fmtver
+    if major == 0 or fmtver == 0 or minor > 999:
+        errors.append("RSRC version fields are implausible "
+                      "(engine %d.%d, binary format %d)"
+                      % (major, minor, fmtver))
+        return
+    if major > RES_KNOWN_ENGINE_MAJOR_MAX \
+            or fmtver > RES_KNOWN_BINARY_FORMAT_MAX:
+        warnings.append(
+            "RSRC header (engine %d.%d, binary format %d) is newer "
+            "than this tool knows (engine %d.x, binary format %d); "
+            "the body was not inspected"
+            % (major, minor, fmtver, RES_KNOWN_ENGINE_MAJOR_MAX,
+               RES_KNOWN_BINARY_FORMAT_MAX))
+    elif major < 3 or fmtver < 2:
+        warnings.append(
+            "RSRC header (engine %d.%d, binary format %d) is older "
+            "than this tool knows; the body was not inspected"
+            % (major, minor, fmtver))
+    if legacy > 1:
+        warnings.append("RSRC header has an unknown legacy field "
+                        "value %d" % legacy)
+    root_type, offset, error = _res_header_string(
+        head, 24, endian, size, "root type")
+    if error:
+        errors.append(error)
+        return
+    metadata["root_type"] = root_type
+    if major < 3:
+        # The pre-3.x layout after the root type is not modelled;
+        # the magic/version/root-type checks above are all we claim.
+        return
+    if offset + 8 > size or offset + 8 > len(head):
+        errors.append("RSRC header is truncated after the root type")
+        return
+    (import_offset,) = struct.unpack_from(endian + "Q", head, offset)
+    offset += 8
+    if import_offset >= size and import_offset != 0:
+        errors.append("RSRC import metadata offset %d is outside "
+                      "the file" % import_offset)
+        return
+    if major >= 4:
+        if offset + 12 > size or offset + 12 > len(head):
+            errors.append("RSRC header is truncated in the "
+                          "flags/UID area")
+            return
+        (flags,) = struct.unpack_from(endian + "I", head, offset)
+        offset += 12  # flags + UID slot; the UID is never reported
+        if flags & ~0xF:
+            warnings.append("RSRC header has unknown flag bits "
+                            "(flags %d)" % flags)
+        if flags & 0x8:
+            _script_class, offset, error = _res_header_string(
+                head, offset, endian, size, "script class",
+                allow_empty=True)
+            if error:
+                errors.append(error)
+                return
+        reserved = 11
+    else:
+        reserved = 14
+    if offset + 4 * reserved > size \
+            or offset + 4 * reserved > len(head):
+        errors.append("RSRC header is truncated in the reserved area")
+        return
+    values = struct.unpack_from(endian + "%dI" % reserved, head, offset)
+    offset += 4 * reserved
+    if any(values):
+        warnings.append("RSRC header reserved fields are not all zero")
+    if offset > size - 4:
+        errors.append("RSRC header overlaps the trailing magic; "
+                      "the file is truncated")
+
+
+def _inspect_rscc_header(path, head, size, metadata, errors, warnings):
+    if size < 16:
+        errors.append("RSCC header is truncated (%d bytes)" % size)
+        return
+    mode, block_size, total = struct.unpack_from("<III", head, 4)
+    metadata["block_size"] = block_size
+    metadata["uncompressed_size"] = total
+    if mode >= len(RES_COMPRESSION_MODES):
+        errors.append("RSCC compression mode %d is unknown" % mode)
+        return
+    metadata["compression"] = RES_COMPRESSION_MODES[mode]
+    if block_size == 0:
+        errors.append("RSCC block size is zero")
+        return
+    block_count = total // block_size + 1
+    metadata["block_count"] = block_count
+    table_end = 16 + 4 * block_count
+    if table_end + 4 > size:
+        errors.append(
+            "RSCC block-size table (%d blocks) extends past the end "
+            "of the file" % block_count)
+        return
+    # Sum the block-size table without holding it in memory: the
+    # bounded head first, then the rest in chunks.
+    payload = 0
+    table = head[16:table_end]
+    payload += sum(struct.unpack("<%dI" % (len(table) // 4), table))
+    remaining = table_end - 16 - len(table)
+    if remaining > 0:
+        try:
+            with open(path, "rb") as handle:
+                handle.seek(16 + len(table))
+                while remaining > 0:
+                    want = min(remaining, 64 * 1024)
+                    chunk = b""
+                    while len(chunk) < want:
+                        piece = handle.read(want - len(chunk))
+                        if not piece:
+                            break
+                        chunk += piece
+                    if len(chunk) < want:
+                        errors.append("RSCC block-size table is "
+                                      "truncated")
+                        return
+                    payload += sum(struct.unpack(
+                        "<%dI" % (len(chunk) // 4), chunk))
+                    remaining -= len(chunk)
+        except OSError as exc:
+            raise UsageError("cannot read %s: %s"
+                             % (path, exc.strerror or exc))
+    expected = table_end + payload + 4
+    if expected != size:
+        errors.append(
+            "RSCC size arithmetic does not match the file size "
+            "(header and blocks account for %d of %d bytes)"
+            % (expected, size))
+
+
+def inspect_res_header(path, size):
+    """Bounded .res header inspection.
+
+    Returns (metadata, findings, detail) where findings are the
+    GSD040/GSD041 items (GSD006 is added by the caller) and detail
+    describes the header for the GSD006 message.  The body is never
+    parsed or decompressed.
+    """
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(min(size, RES_HEADER_MAX_BYTES))
+            tail = b""
+            if size >= 4:
+                handle.seek(size - 4)
+                tail = handle.read(4)
+    except OSError as exc:
+        raise UsageError("cannot read %s: %s"
+                         % (path, exc.strerror or exc))
+    metadata = {"container": None, "header_ok": False}
+    errors = []
+    warnings = []
+    magic = head[:4]
+    if magic not in (b"RSRC", b"RSCC"):
+        errors.append("file does not start with the RSRC or RSCC "
+                      "magic of a Godot binary resource")
+    else:
+        container = magic.decode("ascii")
+        metadata["container"] = container
+        if tail != magic:
+            errors.append("trailing %s magic is missing; the file "
+                          "may be truncated" % container)
+        if container == "RSRC":
+            _inspect_rsrc_header(head, size, metadata, errors,
+                                 warnings)
+        else:
+            _inspect_rscc_header(path, head, size, metadata, errors,
+                                 warnings)
+    metadata["header_ok"] = not errors
+    findings = [finding("GSD040", "error", message)
+                for message in errors]
+    findings.extend(finding("GSD041", "warning", message)
+                    for message in warnings)
+    if metadata["header_ok"] and metadata["container"] == "RSRC":
+        detail = ("header looks like RSRC (Godot %s, binary format "
+                  "%d, root type %s) but the body was not inspected"
+                  % (metadata["engine_version"],
+                     metadata["binary_format"], metadata["root_type"]))
+    elif metadata["header_ok"] and metadata["container"] == "RSCC":
+        detail = ("header looks like RSCC (%s compression, %d "
+                  "uncompressed bytes in %d blocks) but the body was "
+                  "not decompressed or inspected"
+                  % (metadata["compression"],
+                     metadata["uncompressed_size"],
+                     metadata["block_count"]))
+    else:
+        detail = "the .res header is malformed (see GSD040)"
+    return metadata, findings, detail
+
+
 def load_save(path, input_format="auto", max_mb=DEFAULT_MAX_MB,
               project_root=None, checksum="auto"):
     """Read and parse one save file. Raises UsageError for I/O problems."""
@@ -1335,10 +1711,26 @@ def _load_save_parse(path, input_format="auto", max_mb=DEFAULT_MAX_MB,
             % (HARD_MAX_BYTES // (1024 * 1024))))
         return result
     if fmt == "unknown":
-        findings.append(finding(
-            "GSD006", "error",
-            "unsupported file format; only JSON, ConfigFile (.cfg) and "
-            ".tres text saves are supported (binary .res is not)"))
+        if _is_res_name(path):
+            # Explicitly named .res: bounded header diagnostics only.
+            # The file stays unsupported (parse_ok=False) even when
+            # the header looks fine; directory scans never reach
+            # here because .res is not a scan candidate.
+            metadata, header_findings, detail = inspect_res_header(
+                path, st.st_size)
+            result["extra"]["binary_resource"] = metadata
+            findings.append(finding(
+                "GSD006", "error",
+                "unsupported binary .res format; only JSON, "
+                "ConfigFile (.cfg) and .tres text saves are "
+                "supported; " + detail))
+            findings.extend(header_findings)
+        else:
+            findings.append(finding(
+                "GSD006", "error",
+                "unsupported file format; only JSON, ConfigFile "
+                "(.cfg) and .tres text saves are supported "
+                "(binary .res is not)"))
         return result
     try:
         with open(path, "rb") as handle:
@@ -1493,6 +1885,407 @@ def load_json_file(path, what):
         raise UsageError("invalid %s file %s: %s" % (what, path, exc))
 
 
+class _UnsafePattern(Exception):
+    """Schema pattern shape refused before it can backtrack badly."""
+
+
+def _pattern_charset_overlap(a, b):
+    # None means "any/unknown", which overlaps everything.
+    if a is None or b is None:
+        return True
+    return bool(a & b)
+
+
+def _check_schema_pattern(pattern):
+    """Refuse schema patterns prone to catastrophic backtracking.
+
+    The pattern comes from a schema file and runs against
+    save-controlled strings with Python's backtracking ``re``
+    engine, which has no match timeout.  Length and repeat bounds
+    are capped, and the shapes behind classic ReDoS examples are
+    rejected statically: a repeating group whose body itself
+    contains a quantifier (``(a+)+$``), a repeating group with
+    ambiguous alternation branches (``(a|aa)+``), a quantified
+    backreference, and runs of four or more adjacent overlapping
+    variable-length segments (``a*a*a*a*``).  Ordinary patterns
+    such as ``^[A-Za-z][A-Za-z0-9_]*$`` or ``^(story|hard)$``
+    pass.  Raises _UnsafePattern with a short reason.
+    """
+    if not isinstance(pattern, str):
+        raise _UnsafePattern("pattern is not a string")
+    if len(pattern) > SCHEMA_PATTERN_MAX_LENGTH:
+        raise _UnsafePattern(
+            "pattern is longer than %d characters"
+            % SCHEMA_PATTERN_MAX_LENGTH)
+    pos = [0]
+    end = len(pattern)
+    digit_set = frozenset("0123456789")
+    space_set = frozenset(" \t\n\r\f\v")
+
+    def peek():
+        return pattern[pos[0]] if pos[0] < end else ""
+
+    def parse_escape(in_class=False):
+        # pos is at the backslash.  Returns (charset, zero_width,
+        # is_backreference); charset None means any/unknown.
+        pos[0] += 1
+        if pos[0] >= end:
+            raise _UnsafePattern("trailing backslash")
+        ch = pattern[pos[0]]
+        pos[0] += 1
+        if ch == "d":
+            return digit_set, False, False
+        if ch == "s":
+            return space_set, False, False
+        if ch in "DWS":
+            return None, False, False
+        if ch == "w":
+            return None, False, False
+        if not in_class and ch in "AbBZz":
+            return frozenset(), True, False
+        if not in_class and ch in "123456789":
+            return None, False, True
+        simple = {"n": "\n", "r": "\r", "t": "\t", "f": "\f",
+                  "v": "\v", "a": "\a"}
+        if ch in simple:
+            return frozenset(simple[ch]), False, False
+        if ch == "x":
+            digits = pattern[pos[0]:pos[0] + 2]
+            pos[0] += len(digits)
+            try:
+                return frozenset(chr(int(digits, 16))), False, False
+            except ValueError:
+                return None, False, False
+        if ch in "uU":
+            width = 4 if ch == "u" else 8
+            digits = pattern[pos[0]:pos[0] + width]
+            pos[0] += len(digits)
+            try:
+                return frozenset(chr(int(digits, 16))), False, False
+            except (ValueError, OverflowError):
+                return None, False, False
+        if ch == "N" and peek() == "{":
+            close = pattern.find("}", pos[0])
+            pos[0] = end if close < 0 else close + 1
+            return None, False, False
+        if ch in "01234567":
+            # Octal escape; consume up to two more octal digits.
+            extra = 0
+            while extra < 2 and peek() in "01234567" and peek():
+                pos[0] += 1
+                extra += 1
+            return None, False, False
+        return frozenset(ch), False, False
+
+    def parse_class():
+        # pos is at '['.  Returns a charset (None = any/unknown).
+        pos[0] += 1
+        negated = False
+        if peek() == "^":
+            negated = True
+            pos[0] += 1
+        chars = set()
+        unknown = negated
+        first = True
+        while pos[0] < end:
+            ch = peek()
+            if ch == "]" and not first:
+                pos[0] += 1
+                return None if unknown else frozenset(chars)
+            first = False
+            if ch == "\\":
+                charset, _zero, _backref = parse_escape(in_class=True)
+                if charset is None:
+                    unknown = True
+                    lo = None
+                else:
+                    chars |= charset
+                    lo = next(iter(charset)) if len(charset) == 1 \
+                        else None
+            else:
+                pos[0] += 1
+                lo = ch
+                chars.add(ch)
+            if peek() == "-" and pos[0] + 1 < end \
+                    and pattern[pos[0] + 1] != "]":
+                pos[0] += 1  # consume '-'
+                if peek() == "\\":
+                    charset, _zero, _backref = parse_escape(
+                        in_class=True)
+                    hi = next(iter(charset)) \
+                        if charset and len(charset) == 1 else None
+                    if charset is None:
+                        unknown = True
+                else:
+                    hi = peek()
+                    pos[0] += 1
+                if lo is not None and hi is not None:
+                    if ord(hi) - ord(lo) > 256:
+                        unknown = True
+                    else:
+                        chars.update(chr(c) for c in
+                                     range(ord(lo), ord(hi) + 1))
+                else:
+                    unknown = True
+        raise _UnsafePattern("unterminated character class")
+
+    def parse_quantifier():
+        # Returns (min, max) with max None for unbounded, or None
+        # when the next token is not a quantifier.
+        ch = peek()
+        if ch == "*":
+            pos[0] += 1
+            bounds = (0, None)
+        elif ch == "+":
+            pos[0] += 1
+            bounds = (1, None)
+        elif ch == "?":
+            pos[0] += 1
+            bounds = (0, 1)
+        elif ch == "{":
+            match = re.match(r"\{(\d*)(?:,(\d*))?\}",
+                             pattern[pos[0]:])
+            if not match or (not match.group(1)
+                             and not match.group(2)):
+                return None
+            pos[0] += match.end()
+            low = int(match.group(1)) if match.group(1) else 0
+            if match.group(2) is None:
+                high = low
+            elif match.group(2) == "":
+                high = None
+            else:
+                high = int(match.group(2))
+            if low > SCHEMA_PATTERN_MAX_REPEAT or (
+                    high is not None
+                    and high > SCHEMA_PATTERN_MAX_REPEAT):
+                raise _UnsafePattern(
+                    "repeat bound over %d" % SCHEMA_PATTERN_MAX_REPEAT)
+            bounds = (low, high)
+        else:
+            return None
+        if peek() in ("?", "+"):  # lazy / possessive suffix
+            pos[0] += 1
+        return bounds
+
+    def parse_atom(depth):
+        # Returns an element dict describing one atom (no
+        # quantifier applied yet).
+        ch = peek()
+        if ch == "(":
+            return parse_group(depth)
+        if ch == "[":
+            charset = parse_class()
+            return {"charset": charset, "variable": False,
+                    "contains_quantifier": False, "nullable": False,
+                    "ambiguous": False, "backreference": False,
+                    "group": None}
+        if ch == "\\":
+            charset, zero_width, backref = parse_escape()
+            return {"charset": charset, "variable": False,
+                    "contains_quantifier": False,
+                    "nullable": zero_width, "ambiguous": False,
+                    "backreference": backref, "group": None}
+        pos[0] += 1
+        if ch == ".":
+            charset = None
+        elif ch in "^$":
+            return {"charset": frozenset(), "variable": False,
+                    "contains_quantifier": False, "nullable": True,
+                    "ambiguous": False, "backreference": False,
+                    "group": None}
+        else:
+            charset = frozenset(ch)
+        return {"charset": charset, "variable": False,
+                "contains_quantifier": False, "nullable": False,
+                "ambiguous": False, "backreference": False,
+                "group": None}
+
+    def parse_group(depth):
+        if depth > 64:
+            raise _UnsafePattern("groups nested too deeply")
+        pos[0] += 1  # consume '('
+        if peek() == "?":
+            rest = pattern[pos[0]:]
+            if rest.startswith("?#"):
+                close = pattern.find(")", pos[0])
+                pos[0] = end if close < 0 else close + 1
+                return {"charset": frozenset(), "variable": False,
+                        "contains_quantifier": False, "nullable": True,
+                        "ambiguous": False, "backreference": False,
+                        "group": None}
+            if rest.startswith("?P="):
+                close = pattern.find(")", pos[0])
+                pos[0] = end if close < 0 else close + 1
+                return {"charset": None, "variable": False,
+                        "contains_quantifier": False, "nullable": False,
+                        "ambiguous": False, "backreference": True,
+                        "group": None}
+            if rest.startswith("?("):
+                # Conditional: skip the (id) condition, then parse
+                # the yes/no branches as a normal group body.
+                close = pattern.find(")", pos[0] + 2)
+                if close < 0:
+                    raise _UnsafePattern("unterminated conditional")
+                pos[0] = close + 1
+            else:
+                match = re.match(
+                    r"\?(?:[:=!>P]|<[^>]*>|[a-zA-Z-]*[:)])", rest)
+                if match:
+                    pos[0] += match.end()
+                    if match.group(0).endswith(")"):
+                        # Inline flags only, e.g. (?i): zero width.
+                        return {"charset": frozenset(),
+                                "variable": False,
+                                "contains_quantifier": False,
+                                "nullable": True, "ambiguous": False,
+                                "backreference": False, "group": None}
+                else:
+                    # Unknown (?...) form; re.compile has already
+                    # accepted it, so treat the body as a group.
+                    pos[0] += 1
+        branches = parse_alternation(depth + 1)
+        if peek() != ")":
+            raise _UnsafePattern("unterminated group")
+        pos[0] += 1
+        first = set()
+        any_first = False
+        for branch in branches:
+            if branch["first"] is None:
+                any_first = True
+            else:
+                first |= branch["first"]
+        ambiguous = any(branch["ambiguous"] for branch in branches)
+        if len(branches) > 1:
+            for i, branch in enumerate(branches):
+                if branch["nullable"]:
+                    ambiguous = True
+                for other in branches[i + 1:]:
+                    if _pattern_charset_overlap(branch["first"],
+                                                other["first"]):
+                        ambiguous = True
+        return {
+            "charset": None if any_first else frozenset(first),
+            "variable": len(branches) > 1 or any(
+                branch["variable"] for branch in branches),
+            "contains_quantifier": any(
+                branch["contains_quantifier"] for branch in branches),
+            "nullable": any(branch["nullable"] for branch in branches),
+            "ambiguous": ambiguous,
+            "backreference": any(
+                branch["backreference"] for branch in branches),
+            "group": branches,
+        }
+
+    def parse_branch(depth):
+        elements = []
+        while pos[0] < end and peek() not in "|)":
+            element = parse_atom(depth)
+            bounds = parse_quantifier()
+            if bounds is not None:
+                low, high = bounds
+                repeats = high is None or high > 1
+                if element["backreference"]:
+                    raise _UnsafePattern(
+                        "quantified backreference")
+                if repeats and element["group"] is not None:
+                    if element["contains_quantifier"] and not all(
+                            branch["separator_safe"]
+                            for branch in element["group"]):
+                        raise _UnsafePattern(
+                            "nested quantifier in a repeating group")
+                    if element["ambiguous"]:
+                        raise _UnsafePattern(
+                            "ambiguous alternation in a repeating "
+                            "group")
+                    if element["backreference"]:
+                        raise _UnsafePattern(
+                            "backreference in a repeating group")
+                element = dict(element)
+                element["contains_quantifier"] = True
+                element["variable"] = element["variable"] or (
+                    high is None or high != low)
+                element["nullable"] = element["nullable"] or low == 0
+            elements.append(element)
+        # Long runs of adjacent overlapping variable-length
+        # segments partition the same characters combinatorially.
+        run = 0
+        run_charset = frozenset()
+        for element in elements:
+            if not element["charset"] and element["nullable"] \
+                    and not element["variable"]:
+                continue  # zero-width: does not break a run
+            if element["variable"] and (
+                    run == 0 or _pattern_charset_overlap(
+                        run_charset, element["charset"])):
+                run += 1
+                if run_charset is not None:
+                    if element["charset"] is None:
+                        run_charset = None
+                    else:
+                        run_charset = run_charset | element["charset"]
+                if run >= 4:
+                    raise _UnsafePattern(
+                        "run of overlapping variable-length segments")
+            elif element["variable"]:
+                run = 1
+                run_charset = element["charset"]
+            else:
+                run = 0
+                run_charset = frozenset()
+        first = set()
+        any_first = False
+        for element in elements:
+            if element["charset"] is None:
+                any_first = True
+            else:
+                first |= element["charset"]
+            if not element["nullable"]:
+                break
+        # A repeating group whose every branch carries a required
+        # separator disjoint from its variable-length parts (the
+        # dot in (\.\d+)* or ([a-z]+\.)+) partitions
+        # deterministically, so its inner quantifiers cannot
+        # backtrack combinatorially.
+        variable_charsets = [element["charset"]
+                             for element in elements
+                             if element["variable"]]
+        separator_safe = not variable_charsets or any(
+            not element["variable"] and not element["nullable"]
+            and element["charset"]
+            and all(not _pattern_charset_overlap(
+                element["charset"], charset)
+                for charset in variable_charsets)
+            for element in elements)
+        return {
+            "first": None if any_first else frozenset(first),
+            "separator_safe": separator_safe,
+            "nullable": all(element["nullable"]
+                            for element in elements),
+            "variable": any(element["variable"]
+                            for element in elements),
+            "contains_quantifier": any(
+                element["contains_quantifier"] for element in elements),
+            "ambiguous": any(element["ambiguous"]
+                             for element in elements),
+            "backreference": any(element["backreference"]
+                                 for element in elements),
+        }
+
+    def parse_alternation(depth):
+        branches = [parse_branch(depth)]
+        while peek() == "|":
+            pos[0] += 1
+            branches.append(parse_branch(depth))
+        return branches
+
+    parse_alternation(0)
+    if pos[0] != end:
+        # A stray ')' etc.: re.compile reports the syntax error;
+        # nothing more to check here.
+        return
+
+
 def validate_schema_shape(schema):
     if not isinstance(schema, dict):
         raise UsageError("schema must be a JSON object")
@@ -1518,11 +2311,25 @@ def validate_schema_shape(schema):
                     "schema field %r has invalid variant constructor "
                     "name %r" % (path, variant_name))
         if "pattern" in spec:
+            if isinstance(spec["pattern"], str) and len(
+                    spec["pattern"]) > SCHEMA_PATTERN_MAX_LENGTH:
+                raise UsageError(
+                    "schema field %r has an unsafe pattern (pattern "
+                    "is longer than %d characters); patterns prone "
+                    "to catastrophic backtracking are refused, "
+                    "simplify it" % (path, SCHEMA_PATTERN_MAX_LENGTH))
             try:
                 re.compile(spec["pattern"])
             except (re.error, TypeError) as exc:
                 raise UsageError("schema field %r has invalid pattern: %s"
                                  % (path, exc))
+            try:
+                _check_schema_pattern(spec["pattern"])
+            except _UnsafePattern as exc:
+                raise UsageError(
+                    "schema field %r has an unsafe pattern (%s); "
+                    "patterns prone to catastrophic backtracking are "
+                    "refused, simplify it" % (path, exc))
     if schema.get("root_type", "object") not in SCHEMA_TYPES:
         raise UsageError("schema 'root_type' is not a known type")
     unknown = schema.get("unknown_keys", "ignore")
@@ -1700,9 +2507,60 @@ def apply_schema(data, schema, fmt):
 MIGRATION_OPS = ("rename", "set_default", "set", "remove", "clamp", "coerce")
 
 
+def _is_version_number(value):
+    return not isinstance(value, bool) \
+        and isinstance(value, (int, float)) and math.isfinite(value)
+
+
+def validate_chain_shape(rules):
+    """Validate a migration-chain rules object; return its steps.
+
+    A chain is {"version_path": ..., "steps": [{"from": 1, "to": 2,
+    "operations": [...]}, ...]}.  Each step must move forward
+    (downgrade steps are refused), and two steps may not share a
+    "from" version, so the path from any save version is never
+    ambiguous.  Forward-only steps also make cycles impossible.
+    """
+    if "operations" in rules or "from_version" in rules \
+            or "to_version" in rules:
+        raise UsageError(
+            "chain rules must not also carry 'operations', "
+            "'from_version' or 'to_version'; put operations inside "
+            "each step")
+    steps = rules.get("steps")
+    if not isinstance(steps, list) or not steps:
+        raise UsageError("chain rules 'steps' must be a non-empty array")
+    seen_from = {}
+    for idx, step in enumerate(steps):
+        if not isinstance(step, dict):
+            raise UsageError("chain step #%d must be an object" % idx)
+        if not _is_version_number(step.get("from")) \
+                or not _is_version_number(step.get("to")):
+            raise UsageError(
+                "chain step #%d needs numeric 'from' and 'to' "
+                "versions" % idx)
+        if step["to"] <= step["from"]:
+            raise UsageError(
+                "chain step #%d does not move forward (%s -> %s); "
+                "downgrade steps are not supported"
+                % (idx, step["from"], step["to"]))
+        if step["from"] in seen_from:
+            raise UsageError(
+                "chain has two steps from version %s (steps #%d and "
+                "#%d); the migration path would be ambiguous"
+                % (step["from"], seen_from[step["from"]], idx))
+        seen_from[step["from"]] = idx
+        # Reuse the single-step operation validation.
+        validate_rules_shape({"operations": step.get("operations", [])})
+    return steps
+
+
 def validate_rules_shape(rules):
     if not isinstance(rules, dict):
         raise UsageError("rules must be a JSON object")
+    if "steps" in rules:
+        validate_chain_shape(rules)
+        return rules
     operations = rules.get("operations", [])
     if not isinstance(operations, list):
         raise UsageError("rules 'operations' must be an array")
@@ -1892,6 +2750,99 @@ def apply_migration(data, rules, fmt):
     return new_data, changes, findings, fatal
 
 
+def plan_chain(rules, current, target):
+    """Return the ordered steps from current to target.
+
+    target None means the latest version reachable from current.
+    Gaps (no step leaves a needed version), downgrades and unknown
+    starting versions are usage errors: the rules file does not
+    describe a path for this save.
+    """
+    steps = rules["steps"]
+    by_from = {step["from"]: step for step in steps}
+    known = set(by_from) | {step["to"] for step in steps}
+    if target is not None and target < current:
+        raise UsageError(
+            "--to-version %s is below the save version %s; "
+            "downgrades are not supported" % (target, current))
+    if current not in known:
+        raise UsageError(
+            "save version %s is not covered by the migration chain "
+            "(known versions: %s)"
+            % (current, ", ".join(str(v) for v in sorted(known))))
+    planned = []
+    version = current
+    while target is None or version != target:
+        step = by_from.get(version)
+        if step is None:
+            if target is None:
+                break
+            raise UsageError(
+                "migration chain has a gap: no step leaves version "
+                "%s on the way to %s" % (version, target))
+        if target is not None and step["to"] > target:
+            raise UsageError(
+                "migration chain has a gap: step %s -> %s overshoots "
+                "--to-version %s" % (step["from"], step["to"], target))
+        planned.append(step)
+        version = step["to"]
+    return planned
+
+
+def apply_chain(data, rules, fmt, target=None):
+    """Apply chain steps in memory.
+
+    Return (new_data, changes, findings, fatal, chain_report).
+    chain_report is None when the save version cannot be read (a
+    GSD025 finding, exit 1); graph problems raise UsageError.
+    """
+    version_path = _normalize_path(rules.get("version_path", "version"),
+                                   fmt)
+    current = get_path(data, version_path)
+    if current is _MISSING or not _is_version_number(current):
+        return copy.deepcopy(data), [], [finding(
+            "GSD025", "error",
+            "save version field is missing or not a number; "
+            "migration chain aborted", key=version_path)], True, None
+    planned = plan_chain(rules, current, target)
+    new_data = copy.deepcopy(data)
+    changes = []
+    findings = []
+    step_reports = []
+    fatal = False
+    for step in planned:
+        step_rules = {
+            "version_path": step.get(
+                "version_path", rules.get("version_path", "version")),
+            "from_version": step["from"],
+            "to_version": step["to"],
+            "operations": step.get("operations", []),
+        }
+        new_data, step_changes, step_findings, fatal = apply_migration(
+            new_data, step_rules, fmt)
+        for change in step_changes:
+            change["step_from"] = step["from"]
+            change["step_to"] = step["to"]
+        changes.extend(step_changes)
+        findings.extend(step_findings)
+        step_reports.append({
+            "from": step["from"], "to": step["to"],
+            "applied": len([c for c in step_changes
+                            if c["status"] == "applied"]),
+            "skipped": len([c for c in step_changes
+                            if c["status"] == "skipped"]),
+        })
+        if fatal:
+            break
+    reached = step_reports[-1]["to"] if step_reports else current
+    chain_report = {
+        "from_version": current,
+        "to_version": target if target is not None else reached,
+        "steps": step_reports,
+    }
+    return new_data, changes, findings, fatal, chain_report
+
+
 def serialize_save(data, fmt, extra=None):
     if fmt == "json":
         return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
@@ -2039,7 +2990,7 @@ def triage_candidates(results, schema):
             verdict = "questionable"
         else:
             verdict = "unusable"
-        candidates.append({
+        candidate = {
             "path": result["path"], "format": result["format"],
             "score": score, "verdict": verdict, "reasons": reasons,
             "size": size, "mtime": result["mtime"],
@@ -2047,7 +2998,11 @@ def triage_candidates(results, schema):
                                    {"status": "absent", "sidecars": []}),
             "findings": result["findings"],
             "_index": index,
-        })
+        }
+        binary = (result.get("extra") or {}).get("binary_resource")
+        if binary is not None:
+            candidate["binary_resource"] = binary
+        candidates.append(candidate)
     candidates.sort(key=lambda c: (
         -c["score"],
         CHECKSUM_RANK.get(c["checksum"]["status"], 1),
@@ -2078,7 +3033,7 @@ def _public_findings(findings):
 
 
 def file_report(result):
-    return {
+    report = {
         "path": result["path"],
         "format": result["format"],
         "ok": not any(f["severity"] == "error"
@@ -2088,6 +3043,10 @@ def file_report(result):
         "findings": _public_findings(result["findings"]),
         "suppressed": _public_findings(result.get("suppressed", [])),
     }
+    binary = (result.get("extra") or {}).get("binary_resource")
+    if binary is not None:
+        report["binary_resource"] = binary
+    return report
 
 
 # ---------------------------------------------------------------------------
@@ -2269,8 +3228,8 @@ def write_baseline(path, results, protected_paths):
             except OSError:
                 pass
     print("note: %s %s (%d finding(s))" % (
-        "overwrote" if existed else "wrote", path, len(entries)),
-        file=sys.stderr)
+        "overwrote" if existed else "wrote", _text_safe(path),
+        len(entries)), file=sys.stderr)
     return len(entries)
 
 
@@ -2280,9 +3239,10 @@ def print_findings(findings, indent="  "):
         if "line" in item:
             where += " line %d" % item["line"]
         if "key" in item:
-            where += " key %s" % item["key"]
+            where += " key %s" % _text_safe(item["key"])
         print("%s%s %s%s: %s" % (indent, item["severity"].upper(),
-                                  item["code"], where, item["message"]))
+                                  item["code"], where,
+                                  _text_safe(item["message"])))
 
 
 def _github_escape(text, property_value=False):
@@ -2492,6 +3452,8 @@ overflow:hidden;margin:.4rem 0 .75rem}
 .bar span{display:block;height:100%;background:var(--accent)}
 ul.reasons{margin:.25rem 0 .75rem;padding-left:1.25rem}
 details.suppressed{margin-top:.75rem}
+.matrix-wrap{overflow-x:auto}
+table.matrix{width:auto;min-width:100%}
 details.suppressed summary{cursor:pointer;color:var(--muted)}
 @media (max-width:40rem){
 table,thead,tbody,tr,th,td{display:block}
@@ -2499,6 +3461,12 @@ thead{position:absolute;left:-9999px;top:-9999px}
 tr{border:1px solid var(--border);margin:0 0 .6rem}
 td{border:none;border-bottom:1px solid var(--border)}
 td:last-child{border-bottom:none}
+table.matrix{display:table}
+table.matrix thead{display:table-header-group;position:static}
+table.matrix tbody{display:table-row-group}
+table.matrix tr{display:table-row;border:none}
+table.matrix th,table.matrix td{display:table-cell;border:1px solid var(--border)}
+table.matrix td::before{content:none}
 td::before{content:attr(data-label);display:block;color:var(--muted);
 font-size:.85em;font-weight:600}
 }
@@ -2766,7 +3734,7 @@ _CONFIG_COMMON = {
     "max_file_mb": ("max_file_mb", "number", None),
     "project_root": ("project_root", "path", None),
 }
-# Directory-scan keys (check/triage only; migrate takes one file).
+# Directory-scan keys (check/triage/report; migrate takes one file).
 _CONFIG_SCAN = {
     "exclude": ("exclude", "list", None),
     "include_hidden": ("include_hidden", "bool", None),
@@ -2774,6 +3742,10 @@ _CONFIG_SCAN = {
     "max_total_mb": ("max_total_mb", "number", None),
 }
 CONFIG_SPECS = {
+    # check: the --watch options are deliberately absent, so a
+    # config file cannot start a long-running watch (unknown-key
+    # usage error), the same rule that keeps write actions and
+    # diff --show-values CLI-only.
     "check": dict(_CONFIG_COMMON, **_CONFIG_SCAN,
                   schema=("schema", "path", None),
                   format=("format", "enum",
@@ -2783,11 +3755,16 @@ CONFIG_SPECS = {
                   baseline=("baseline", "path", None)),
     "migrate": dict(_CONFIG_COMMON,
                     rules=("rules", "path", None),
+                    schema=("schema", "path", None),
+                    to_version=("to_version", "version", None),
                     format=("format", "enum", ("text", "json"))),
     "triage": dict(_CONFIG_COMMON, **_CONFIG_SCAN,
                    schema=("schema", "path", None),
                    format=("format", "enum", ("text", "json", "html")),
                    top=("top", "nonneg_int", None)),
+    "report": dict(_CONFIG_COMMON, **_CONFIG_SCAN,
+                   schema=("schema", "path", None),
+                   format=("format", "enum", ("text", "json", "html"))),
     # diff: --show-values is deliberately absent, so a config file
     # cannot enable value printing (unknown-key usage error), the
     # same rule that keeps write actions CLI-only.
@@ -2866,6 +3843,10 @@ def apply_config(args):
                 if not isinstance(value, bool):
                     raise UsageError(
                         "config key %r must be true or false" % key)
+            elif kind == "version":
+                if not _is_version_number(value):
+                    raise UsageError(
+                        "config key %r must be a finite number" % key)
             elif kind in ("pos_int", "nonneg_int"):
                 minimum = 1 if kind == "pos_int" else 0
                 if isinstance(value, bool) or \
@@ -2880,7 +3861,7 @@ def apply_config(args):
     for attr, default in _CONFIG_DEFAULTS.items():
         if hasattr(args, attr) and getattr(args, attr) is None:
             setattr(args, attr, default)
-    # Directory-scan defaults (check/triage only).  CLI --exclude
+    # Directory-scan defaults (check/triage/report).  CLI --exclude
     # replaces the config list rather than appending to it, because
     # apply_config only fills attributes the CLI left as None.
     if args.command in DEFAULT_MAX_FILES:
@@ -2911,7 +3892,132 @@ def apply_config(args):
 # Commands
 # ---------------------------------------------------------------------------
 
+def _stat_entry(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return (path, None, None)
+    return (path, st.st_size, st.st_mtime_ns)
+
+
+def _watch_signature(args):
+    """Snapshot of everything a check run reads, for change polls.
+
+    Candidate files (directory expansion included, so files added
+    or removed in a scanned directory count), their checksum
+    sidecars, and the schema/baseline files (both re-read on every
+    run).  The config file is read once at startup, so it is not
+    part of the signature.  Only sizes and mtimes are compared;
+    save contents are never read for polling.
+    """
+    expansion = expand_input_paths(
+        args.paths, "check", input_format=args.input_format,
+        exclude=args.exclude, include_hidden=args.include_hidden,
+        max_files=args.max_files, max_total_mb=args.max_total_mb,
+        protected_paths=[args.schema, args.config, args.baseline])
+    entries = []
+    for path in expansion["paths"]:
+        entries.append(_stat_entry(path))
+        if args.checksum != "off":
+            for algo, _length in CHECKSUM_ALGOS:
+                entries.append(_stat_entry(path + "." + algo))
+    for protected in (args.schema, args.baseline):
+        if protected:
+            entries.append(_stat_entry(protected))
+    return tuple(entries)
+
+
+def _watch_signature_or_error(args):
+    try:
+        return _watch_signature(args)
+    except UsageError as exc:
+        # A deleted save or an emptied directory is a state worth
+        # reporting once and then watching through, not a reason
+        # to stop: the file may come back (atomic-save renames).
+        return (("__watch_error__", str(exc), None),)
+
+
 def cmd_check(args):
+    watch = getattr(args, "watch", False)
+    if not watch:
+        if getattr(args, "watch_interval", None) is not None or \
+                getattr(args, "watch_max_runs", None) is not None:
+            raise UsageError(
+                "--watch-interval and --watch-max-runs require "
+                "--watch")
+        return _run_check(args)
+    if args.write_baseline:
+        raise UsageError(
+            "--watch cannot be combined with --write-baseline "
+            "(recording a baseline is a one-shot action)")
+    if args.format in ("sarif", "html"):
+        raise UsageError(
+            "--watch supports --format text, json and github "
+            "(sarif/html reports are single documents, not a "
+            "stream of runs)")
+    # A shell that started us in the background may have set
+    # SIGINT to be ignored, and Python inherits that; install
+    # the default handler explicitly so Ctrl-C always stops
+    # the watch as documented.
+    try:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+    except (ValueError, OSError):
+        pass
+    interval = args.watch_interval
+    if interval is None:
+        interval = 1.0
+    max_runs = args.watch_max_runs or 0
+    runs = 0
+    last_code = 0
+
+    def do_run():
+        nonlocal runs, last_code
+        runs += 1
+        if args.format in ("text", "github"):
+            print("watch: run %d at %s (Ctrl-C to stop)"
+                  % (runs, datetime.datetime.now().strftime("%H:%M:%S")),
+                  flush=True)
+        try:
+            last_code = _run_check(args, watch_run=runs)
+        except UsageError as exc:
+            if runs == 1:
+                raise
+            # Inputs vanished or became invalid mid-watch: report
+            # and keep watching; they may come back.
+            print("watch: error: %s" % _text_safe(exc), file=sys.stderr,
+                  flush=True)
+            last_code = 2
+        sys.stdout.flush()
+
+    try:
+        baseline_sig = _watch_signature_or_error(args)
+        do_run()
+        if max_runs and runs >= max_runs:
+            return last_code
+        pending = None
+        while True:
+            time.sleep(interval)
+            sig = _watch_signature_or_error(args)
+            if sig == baseline_sig:
+                pending = None
+                continue
+            if sig != pending:
+                # First sight of a change: wait one more interval
+                # so a save still being written (size/mtime still
+                # moving) is not checked half-written.
+                pending = sig
+                continue
+            baseline_sig = sig
+            pending = None
+            do_run()
+            if max_runs and runs >= max_runs:
+                return last_code
+    except KeyboardInterrupt:
+        print("watch: stopped", file=sys.stderr, flush=True)
+        return 0
+
+
+def _run_check(args, watch_run=None):
     schema = None
     if args.schema:
         schema = validate_schema_shape(load_json_file(args.schema, "schema"))
@@ -2977,11 +4083,14 @@ def cmd_check(args):
     summary["files"] = input_files
     summary.update(_scan_summary_fields(expansion))
     if args.format == "json":
-        print(json.dumps({
+        payload = {
             "tool": TOOL, "version": __version__, "command": "check",
             "files": [file_report(r) for r in results],
             "summary": summary,
-        }, ensure_ascii=False, indent=2))
+        }
+        if watch_run is not None:
+            payload["watch_run"] = watch_run
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
     elif args.format == "github":
         print_github_annotations(
             results, summary, baseline=bool(args.baseline),
@@ -2996,7 +4105,8 @@ def cmd_check(args):
     else:
         for result in results:
             status = "OK" if file_report(result)["ok"] else "PROBLEMS"
-            print("%s [%s] %s" % (result["path"], result["format"], status))
+            print("%s [%s] %s" % (_text_safe(result["path"]),
+                                  result["format"], status))
             print_findings(result["findings"])
         extra = ""
         if args.baseline or summary.get("suppressed"):
@@ -3014,6 +4124,10 @@ def cmd_check(args):
 
 def cmd_migrate(args):
     rules = validate_rules_shape(load_json_file(args.rules, "rules"))
+    schema = None
+    if getattr(args, "schema", None):
+        schema = validate_schema_shape(
+            load_json_file(args.schema, "schema"))
     if args.project_root and not os.path.isdir(args.project_root):
         raise UsageError("project root is not a directory: %s"
                          % args.project_root)
@@ -3021,12 +4135,32 @@ def cmd_migrate(args):
                        args.project_root, checksum=args.checksum)
     findings = list(result["findings"])
     changes = []
+    chain_report = None
     output_written = None
     fatal = not result["parse_ok"]
     if result["parse_ok"]:
-        new_data, changes, mig_findings, fatal = apply_migration(
-            result["data"], rules, result["format"])
+        if "steps" in rules:
+            new_data, changes, mig_findings, fatal, chain_report = \
+                apply_chain(result["data"], rules, result["format"],
+                            target=getattr(args, "to_version", None))
+        else:
+            if getattr(args, "to_version", None) is not None \
+                    and args.to_version != rules.get("to_version"):
+                raise UsageError(
+                    "--to-version only selects a target for chain "
+                    "rules (with 'steps'); these rules migrate to %s"
+                    % rules.get("to_version"))
+            new_data, changes, mig_findings, fatal = apply_migration(
+                result["data"], rules, result["format"])
         findings.extend(mig_findings)
+        if schema is not None and not fatal:
+            # Validate the migrated result before anything is
+            # written; schema errors abort the write.
+            schema_findings = apply_schema(new_data, schema,
+                                           result["format"])
+            findings.extend(schema_findings)
+            if any(f["severity"] == "error" for f in schema_findings):
+                fatal = True
     else:
         new_data = None
     if args.output and not fatal:
@@ -3035,7 +4169,8 @@ def cmd_migrate(args):
             raise UsageError(
                 "output path is the original file; the original is "
                 "never modified, choose a different output path")
-        for protected in (args.rules, args.config):
+        for protected in (args.rules, args.config,
+                          getattr(args, "schema", None)):
             if protected and _same_file(args.output, protected):
                 raise UsageError(
                     "output path is an input file; inputs are never "
@@ -3057,18 +4192,29 @@ def cmd_migrate(args):
         if not os.path.isdir(parent):
             raise UsageError("output directory does not exist: %s" % parent)
         text = serialize_save(new_data, result["format"], result["extra"])
-        tmp_path = out_abs + ".godot-save-doctor.tmp"
+        # Random exclusive temp file in the output directory, like
+        # write_baseline: a predictable temp path could be planted
+        # as a symlink to the original (or any input) and the write
+        # would follow it, breaking the never-modify-originals rule.
+        tmp_path = None
         try:
-            with open(tmp_path, "w", encoding="utf-8", newline="\n") as fh:
+            with tempfile.NamedTemporaryFile(
+                    "w", encoding="utf-8", newline="\n", dir=parent,
+                    prefix=".godot-save-doctor-migrate-",
+                    delete=False) as fh:
+                tmp_path = fh.name
                 fh.write(text)
             os.replace(tmp_path, out_abs)
+            tmp_path = None
         except OSError as exc:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
             raise UsageError("cannot write output %s: %s"
                              % (args.output, exc.strerror or exc))
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
         output_written = args.output
     elif args.output and fatal:
         # Validate the output path rules even when migration aborts, so a
@@ -3086,12 +4232,15 @@ def cmd_migrate(args):
     summary = summarize([{"findings": findings}])
     summary["changes"] = len([c for c in changes
                               if c["status"] == "applied"])
+    if chain_report is not None:
+        summary["steps"] = len(chain_report["steps"])
     if args.format == "json":
         print(json.dumps({
             "tool": TOOL, "version": __version__, "command": "migrate",
             "file": args.file, "format": result["format"], "ok": ok,
             "preview": output_written is None,
             "output": output_written,
+            "chain": chain_report,
             "changes": changes, "findings": findings,
             "checksum": result["checksum"],
             "files": [{"path": args.file, "format": result["format"],
@@ -3101,8 +4250,18 @@ def cmd_migrate(args):
         }, ensure_ascii=False, indent=2))
     else:
         mode = "preview (nothing written)" if output_written is None \
-            else "wrote %s" % output_written
-        print("%s [%s] migrate %s" % (args.file, result["format"], mode))
+            else "wrote %s" % _text_safe(output_written)
+        print("%s [%s] migrate %s" % (_text_safe(args.file),
+                                      result["format"], mode))
+        if chain_report is not None:
+            if chain_report["steps"]:
+                for step in chain_report["steps"]:
+                    print("  step %s -> %s: %d applied, %d skipped"
+                          % (step["from"], step["to"],
+                             step["applied"], step["skipped"]))
+            else:
+                print("  already at version %s; no steps to apply"
+                      % chain_report["from_version"])
         for change in changes:
             if change["op"] == "rename":
                 line = "  %s rename %s -> %s" % (
@@ -3124,7 +4283,7 @@ def cmd_migrate(args):
                     line += " (%s)" % ", ".join(bounds)
             if change.get("note"):
                 line += " [%s]" % change["note"]
-            print(line)
+            print(_text_safe(line))
         print_findings(findings)
         if not ok:
             print("migration aborted; no file was written")
@@ -3187,10 +4346,10 @@ def cmd_triage(args):
     else:
         for cand in shown:
             print("#%d %s [%s] score %d %s" % (
-                cand["rank"], cand["path"], cand["format"], cand["score"],
-                cand["verdict"]))
+                cand["rank"], _text_safe(cand["path"]), cand["format"],
+                cand["score"], cand["verdict"]))
             for reason in cand["reasons"]:
-                print("    - %s" % reason)
+                print("    - %s" % _text_safe(reason))
             print_findings(cand["findings"], indent="    ")
         if summary["candidates_omitted"]:
             print("showing %d of %d candidates (%d omitted; "
@@ -3199,7 +4358,7 @@ def cmd_triage(args):
                      summary["candidates_total"],
                      summary["candidates_omitted"]))
         if recommended:
-            print("recommended candidate: %s" % recommended)
+            print("recommended candidate: %s" % _text_safe(recommended))
             print("review it before replacing anything; triage does not "
                   "modify or restore files")
         else:
@@ -3342,7 +4501,13 @@ def _numbers_equal(old, new):
     return old == new
 
 
-def _diff_record(changes, segments, kind, old=_MISSING, new=_MISSING):
+def _diff_record(changes, counters, segments, kind,
+                 old=_MISSING, new=_MISSING):
+    counters[kind] += 1
+    if changes is None:
+        # Count-only mode (report pair matrix): no path text, no
+        # entry dict, no retained old/new values.
+        return
     entry = {"path": _diff_path_text(segments),
              "path_segments": list(segments), "kind": kind}
     if old is not _MISSING:
@@ -3360,6 +4525,12 @@ def _diff_record(changes, segments, kind, old=_MISSING, new=_MISSING):
     entry["_old"] = old
     entry["_new"] = new
     changes.append(entry)
+
+
+def _diff_child(segments, segment):
+    # segments is None in count-only mode, where paths are never
+    # built; --ignore cannot be active then (report passes none).
+    return None if segments is None else segments + [segment]
 
 
 def _diff_ignore_may_apply_below(segments, patterns):
@@ -3503,6 +4674,116 @@ def _diff_fingerprint(value, options, segments=None):
     return result
 
 
+def _diff_leaf_count(value):
+    """Unchanged-leaf count of a subtree (empty container = 1)."""
+    if isinstance(value, dict):
+        if not value:
+            return 1
+        return sum(_diff_leaf_count(item) for item in value.values())
+    if isinstance(value, list):
+        if not value:
+            return 1
+        return sum(_diff_leaf_count(item) for item in value)
+    if isinstance(value, VariantValue):
+        if not value.args:
+            return 1
+        return sum(_diff_leaf_count(arg) for arg in value.args)
+    return 1
+
+
+def _diff_equal_leaf_count(old, new, strict_number_types):
+    """Leaf count when old/new are equal under diff semantics.
+
+    Returns None when they differ.  This is the strict counterpart
+    of ``old == new``: bool never equals a number, int/float compare
+    by value unless strict_number_types, NaN equals NaN, -0.0 equals
+    0.0, dict key order does not matter, and Variant constructor
+    and arguments are part of the value.  No --ignore handling:
+    callers only use it when no ignore patterns are active, so the
+    returned count is exactly the unchanged count diff_values
+    would produce for the subtree.
+    """
+    if old is new:
+        return _diff_leaf_count(old)
+    old_type = type(old)
+    new_type = type(new)
+    if old_type is dict and new_type is dict:
+        if len(old) != len(new):
+            return None
+        if not old:
+            return 1
+        total = 0
+        for key, value in old.items():
+            if key not in new:
+                return None
+            other = new[key]
+            if value is other:
+                total += _diff_leaf_count(value)
+                continue
+            value_type = type(value)
+            if value_type is type(other) and value_type in (
+                    str, int, float, bool, type(None)):
+                if value == other or (
+                        value_type is float
+                        and value != value and other != other):
+                    total += 1
+                    continue
+                return None
+            leaves = _diff_equal_leaf_count(
+                value, other, strict_number_types)
+            if leaves is None:
+                return None
+            total += leaves
+        return total
+    if old_type is list and new_type is list:
+        if len(old) != len(new):
+            return None
+        if not old:
+            return 1
+        total = 0
+        for value, other in zip(old, new):
+            if value is other:
+                total += _diff_leaf_count(value)
+                continue
+            value_type = type(value)
+            if value_type is type(other) and value_type in (
+                    str, int, float, bool, type(None)):
+                if value == other or (
+                        value_type is float
+                        and value != value and other != other):
+                    total += 1
+                    continue
+                return None
+            leaves = _diff_equal_leaf_count(
+                value, other, strict_number_types)
+            if leaves is None:
+                return None
+            total += leaves
+        return total
+    if isinstance(old, VariantValue) and isinstance(new, VariantValue):
+        if old.name != new.name or len(old.args) != len(new.args):
+            return None
+        if not old.args:
+            return 1
+        total = 0
+        for value, other in zip(old.args, new.args):
+            leaves = _diff_equal_leaf_count(
+                value, other, strict_number_types)
+            if leaves is None:
+                return None
+            total += leaves
+        return total
+    old_number = old_type in (int, float)
+    new_number = new_type in (int, float)
+    if old_number and new_number:
+        if strict_number_types and old_type is not new_type:
+            return None
+        return 1 if _numbers_equal(old, new) else None
+    if old_type is not new_type:
+        return None
+    return 1 if old == new else None
+
+
 def _diff_count_unchanged(value, segments, options, counters):
     """Count an equal subtree, honouring --ignore below it."""
     if _diff_ignored(segments, options["ignore"]):
@@ -3538,17 +4819,17 @@ def _diff_count_unchanged(value, segments, options, counters):
 
 def _diff_array_index(old, new, segments, options, changes, counters):
     for index in range(max(len(old), len(new))):
-        child = segments + [index]
+        child = _diff_child(segments, index)
         if index >= len(old):
             if _diff_ignored(child, options["ignore"]):
                 counters["ignored"] += 1
             else:
-                _diff_record(changes, child, "added", new=new[index])
+                _diff_record(changes, counters, child, "added", new=new[index])
         elif index >= len(new):
             if _diff_ignored(child, options["ignore"]):
                 counters["ignored"] += 1
             else:
-                _diff_record(changes, child, "removed", old=old[index])
+                _diff_record(changes, counters, child, "removed", old=old[index])
         else:
             diff_values(old[index], new[index], child, options,
                         changes, counters)
@@ -3676,7 +4957,7 @@ def _diff_array_sequence(old, new, segments, options, changes,
                 if _diff_ignored(child, options["ignore"]):
                     counters["ignored"] += 1
                 else:
-                    _diff_record(changes, child, "removed",
+                    _diff_record(changes, counters, child, "removed",
                                  old=old[old_index])
         elif tag == "insert":
             for new_index in range(new_lo, new_hi):
@@ -3684,7 +4965,7 @@ def _diff_array_sequence(old, new, segments, options, changes,
                 if _diff_ignored(child, options["ignore"]):
                     counters["ignored"] += 1
                 else:
-                    _diff_record(changes, child, "added",
+                    _diff_record(changes, counters, child, "added",
                                  new=new[new_index])
         else:  # replace: pair in order, excess added/removed
             paired = min(old_hi - old_lo, new_hi - new_lo)
@@ -3698,23 +4979,41 @@ def _diff_array_sequence(old, new, segments, options, changes,
                 if _diff_ignored(child, options["ignore"]):
                     counters["ignored"] += 1
                 else:
-                    _diff_record(changes, child, "removed",
+                    _diff_record(changes, counters, child, "removed",
                                  old=old[old_index])
             for new_index in range(new_lo + paired, new_hi):
                 child = segments + [new_index]
                 if _diff_ignored(child, options["ignore"]):
                     counters["ignored"] += 1
                 else:
-                    _diff_record(changes, child, "added",
+                    _diff_record(changes, counters, child, "added",
                                  new=new[new_index])
     return True
 
 
 def diff_values(old, new, segments, options, changes, counters):
-    """Recursively compare old/new, appending change entries."""
-    if _diff_ignored(segments, options["ignore"]):
+    """Recursively compare old/new, appending change entries.
+
+    changes=None selects count-only mode (kind counters only, no
+    entries); segments is then None and no --ignore patterns may
+    be active.
+    """
+    if segments is not None and _diff_ignored(segments,
+                                              options["ignore"]):
         counters["ignored"] += 1
         return
+    if not options["ignore"] and isinstance(
+            old, (dict, list, VariantValue)) and isinstance(
+            new, (dict, list, VariantValue)):
+        # Equal-subtree shortcut: one lean equality pass instead of
+        # sorted keys, segment lists and per-leaf recursion.  When
+        # it fails the normal walk below still runs, and equal
+        # child containers shortcut there.
+        leaves = _diff_equal_leaf_count(
+            old, new, options["strict_number_types"])
+        if leaves is not None:
+            counters["unchanged"] += leaves
+            return
     old_variant = isinstance(old, VariantValue)
     new_variant = isinstance(new, VariantValue)
     if old_variant or new_variant:
@@ -3723,24 +5022,24 @@ def diff_values(old, new, segments, options, changes, counters):
                 counters["unchanged"] += 1
                 return
             for index in range(max(len(old.args), len(new.args))):
-                child = segments + [index]
+                child = _diff_child(segments, index)
                 if index >= len(old.args):
                     if _diff_ignored(child, options["ignore"]):
                         counters["ignored"] += 1
                     else:
-                        _diff_record(changes, child, "added",
+                        _diff_record(changes, counters, child, "added",
                                      new=new.args[index])
                 elif index >= len(new.args):
                     if _diff_ignored(child, options["ignore"]):
                         counters["ignored"] += 1
                     else:
-                        _diff_record(changes, child, "removed",
+                        _diff_record(changes, counters, child, "removed",
                                      old=old.args[index])
                 else:
                     diff_values(old.args[index], new.args[index],
                                 child, options, changes, counters)
             return
-        _diff_record(changes, segments, "type_changed",
+        _diff_record(changes, counters, segments, "type_changed",
                      old=old, new=new)
         return
     if isinstance(old, dict) and isinstance(new, dict):
@@ -3750,17 +5049,17 @@ def diff_values(old, new, segments, options, changes, counters):
         keys = sorted(set(old) | set(new),
                       key=lambda k: (str(k).casefold(), str(k)))
         for key in keys:
-            child = segments + [key]
+            child = _diff_child(segments, key)
             if key not in old:
                 if _diff_ignored(child, options["ignore"]):
                     counters["ignored"] += 1
                 else:
-                    _diff_record(changes, child, "added", new=new[key])
+                    _diff_record(changes, counters, child, "added", new=new[key])
             elif key not in new:
                 if _diff_ignored(child, options["ignore"]):
                     counters["ignored"] += 1
                 else:
-                    _diff_record(changes, child, "removed", old=old[key])
+                    _diff_record(changes, counters, child, "removed", old=old[key])
             else:
                 diff_values(old[key], new[key], child, options,
                             changes, counters)
@@ -3769,7 +5068,8 @@ def diff_values(old, new, segments, options, changes, counters):
         if not old and not new:
             counters["unchanged"] += 1
             return
-        if options.get("array_mode") == "sequence" and \
+        if segments is not None and \
+                options.get("array_mode") == "sequence" and \
                 _diff_array_sequence(old, new, segments, options,
                                      changes, counters):
             return
@@ -3783,16 +5083,16 @@ def diff_values(old, new, segments, options, changes, counters):
     if old_number and new_number:
         if options["strict_number_types"] \
                 and type(old) is not type(new):
-            _diff_record(changes, segments, "type_changed",
+            _diff_record(changes, counters, segments, "type_changed",
                          old=old, new=new)
         elif _numbers_equal(old, new):
             counters["unchanged"] += 1
         else:
-            _diff_record(changes, segments, "changed",
+            _diff_record(changes, counters, segments, "changed",
                          old=old, new=new)
         return
     if _diff_type(old) != _diff_type(new):
-        _diff_record(changes, segments, "type_changed",
+        _diff_record(changes, counters, segments, "type_changed",
                      old=old, new=new)
         return
     if isinstance(old, float) and _numbers_equal(old, new):
@@ -3800,7 +5100,7 @@ def diff_values(old, new, segments, options, changes, counters):
     elif old == new:
         counters["unchanged"] += 1
     else:
-        _diff_record(changes, segments, "changed", old=old, new=new)
+        _diff_record(changes, counters, segments, "changed", old=old, new=new)
 
 
 def _json_safe_value(value):
@@ -3866,19 +5166,21 @@ def render_diff_text(old_result, new_result, shown, summary,
         summary_line = "summary: not comparable (a file did not parse)"
     if stat:
         return summary_line + "\n"
-    lines = ["old: %s [%s]" % (old_result["path"], old_result["format"])]
+    lines = ["old: %s [%s]" % (_text_safe(old_result["path"]),
+                               old_result["format"])]
     for item in old_result["findings"]:
         lines.append("  %s %s%s: %s" % (
             item["severity"].upper(), item["code"],
             " line %d" % item["line"] if "line" in item else "",
-            item["message"]))
+            _text_safe(item["message"])))
     lines.append("new: %s [%s]"
-                 % (new_result["path"], new_result["format"]))
+                 % (_text_safe(new_result["path"]),
+                    new_result["format"]))
     for item in new_result["findings"]:
         lines.append("  %s %s%s: %s" % (
             item["severity"].upper(), item["code"],
             " line %d" % item["line"] if "line" in item else "",
-            item["message"]))
+            _text_safe(item["message"])))
     symbols = {"added": "+", "removed": "-", "changed": "~",
                "type_changed": "!"}
     for entry in shown:
@@ -3910,14 +5212,16 @@ def render_diff_text(old_result, new_result, shown, summary,
                 detail = ": %s -> %s" % (
                     _diff_value_text(entry["_old"]),
                     _diff_value_text(entry["_new"]))
-        lines.append("%s %s %s" % (symbols[kind], entry["path"],
-                                   detail))
+        lines.append("%s %s %s" % (symbols[kind],
+                                   _text_safe(entry["path"]),
+                                   _text_safe(detail)))
     if summary["omitted"]:
         lines.append("… %d more changes omitted "
                      "(--max-changes 0 shows all)"
                      % summary["omitted"])
     for note in notes:
-        lines.append("note: %s: %s" % (note["path"], note["message"]))
+        lines.append("note: %s: %s" % (_text_safe(note["path"]),
+                                       _text_safe(note["message"])))
     lines.append(summary_line)
     return "\n".join(lines) + "\n"
 
@@ -3975,7 +5279,8 @@ def cmd_diff(args):
                            args.project_root, checksum=args.checksum)
     comparable = old_result["parse_ok"] and new_result["parse_ok"]
     changes = []
-    counters = {"unchanged": 0, "ignored": 0,
+    counters = {"added": 0, "removed": 0, "changed": 0,
+                "type_changed": 0, "unchanged": 0, "ignored": 0,
                 "sequence_fallbacks": []}
     if comparable:
         options = {"ignore": patterns,
@@ -3992,11 +5297,10 @@ def cmd_diff(args):
     total = len(changes)
     shown = changes[:args.max_changes] if args.max_changes else changes
     summary = {
-        "added": sum(1 for c in changes if c["kind"] == "added"),
-        "removed": sum(1 for c in changes if c["kind"] == "removed"),
-        "changed": sum(1 for c in changes if c["kind"] == "changed"),
-        "type_changed": sum(1 for c in changes
-                            if c["kind"] == "type_changed"),
+        "added": counters["added"],
+        "removed": counters["removed"],
+        "changed": counters["changed"],
+        "type_changed": counters["type_changed"],
         "unchanged": counters["unchanged"],
         "total_changes": total,
         "shown": len(shown),
@@ -4007,7 +5311,7 @@ def cmd_diff(args):
     identical = comparable and total == 0
     if args.format == "json":
         def side(result):
-            return {
+            info = {
                 "path": result["path"],
                 "format": result["format"],
                 "ok": result["parse_ok"] and not any(
@@ -4016,6 +5320,11 @@ def cmd_diff(args):
                 "checksum": result["checksum"],
                 "findings": _public_findings(result["findings"]),
             }
+            binary = (result.get("extra") or {}).get(
+                "binary_resource")
+            if binary is not None:
+                info["binary_resource"] = binary
+            return info
         print(json.dumps({
             "tool": TOOL, "version": __version__, "command": "diff",
             "comparable": comparable, "identical": identical,
@@ -4036,6 +5345,318 @@ def cmd_diff(args):
     if total and not args.exit_zero:
         return 1
     return 0
+
+
+
+# ---------------------------------------------------------------------------
+# Slot report (report DIR|FILE...)
+#
+# One overview of every save slot in a folder: per-slot status
+# (parse, error/warning counts, version, size, modified time,
+# checksum, schema pass, triage score/verdict), the recommended
+# slot (triage ranking reused), and a pairwise change-count matrix
+# (diff reused, counts only).  Save values are never printed; the
+# version number is metadata and is shown, as in migrate previews.
+# Nothing is modified or restored.  Exit code matches triage:
+# 1 when no slot is viable.
+# ---------------------------------------------------------------------------
+
+def _slot_version(result, schema):
+    """Numeric save version, or None when absent/non-numeric.
+
+    The schema's version path wins when a schema is given; otherwise
+    the known candidate paths for the format are tried in order.
+    """
+    if not result["parse_ok"]:
+        return None
+    paths = []
+    if schema is not None and isinstance(schema.get("version"), dict) \
+            and schema["version"].get("path"):
+        paths.append(schema["version"]["path"])
+    paths.extend(INFER_VERSION_CANDIDATES.get(result["format"], ()))
+    for path in paths:
+        value = get_path(result["data"], path)
+        if _is_version_number(value):
+            return value
+    return None
+
+
+def _version_text(version):
+    if version is None:
+        return "-"
+    if isinstance(version, float) and version.is_integer():
+        return str(int(version))
+    return str(version)
+
+
+def _pair_counts(old_result, new_result):
+    """Change-kind counts between two slots (diff semantics)."""
+    if not (old_result["parse_ok"] and new_result["parse_ok"]):
+        return None
+    counters = {"added": 0, "removed": 0, "changed": 0,
+                "type_changed": 0, "unchanged": 0, "ignored": 0,
+                "sequence_fallbacks": []}
+    options = {"ignore": [], "strict_number_types": False,
+               "array_mode": "index",
+               "_sequence_work_remaining": DIFF_SEQUENCE_WORK_BUDGET,
+               "_fingerprint_cache": {}}
+    both_tres = old_result["format"] == "tres" \
+        and new_result["format"] == "tres"
+    # Count-only: changes=None and segments=None, so no path text
+    # or change entries are built for the pair matrix.
+    diff_values(_diff_normalize(old_result, both_tres),
+                _diff_normalize(new_result, both_tres), None,
+                options, None, counters)
+    return {
+        "added": counters["added"],
+        "removed": counters["removed"],
+        "changed": counters["changed"],
+        "type_changed": counters["type_changed"],
+        "unchanged": counters["unchanged"],
+        "total_changes": counters["added"] + counters["removed"]
+        + counters["changed"] + counters["type_changed"],
+    }
+
+
+def _mtime_text(mtime):
+    return datetime.datetime.fromtimestamp(
+        mtime, datetime.timezone.utc).isoformat()
+
+
+def render_report_text(slots, matrix, recommended, summary):
+    lines = []
+    for slot in slots:
+        schema_text = ("schema -" if slot["schema_pass"] is None
+                       else "schema %s" % ("pass" if slot["schema_pass"]
+                                           else "fail"))
+        lines.append(
+            "S%d %s [%s] %s score %d version %s size %d modified %s "
+            "%s %s errors %d warnings %d%s" % (
+                slot["index"], _text_safe(slot["path"]),
+                slot["format"],
+                slot["verdict"], slot["score"],
+                _version_text(slot["version"]), slot["size"],
+                _mtime_text(slot["mtime"]),
+                _checksum_text(slot["checksum"]), schema_text,
+                slot["errors"], slot["warnings"],
+                " (recommended)" if slot["recommended"] else ""))
+        for item in slot["findings"]:
+            lines.append("    %s %s%s: %s" % (
+                item["severity"].upper(), item["code"],
+                " line %d" % item["line"] if "line" in item else "",
+                _text_safe(item["message"])))
+    if len(slots) > 1:
+        width = max(3, max(len(str(cell)) for row in matrix
+                           for cell in row if cell is not None))
+        header = "change counts (row -> column):"
+        lines.append(header)
+        lines.append("    " + " ".join(
+            ("S%d" % slot["index"]).rjust(width) for slot in slots))
+        for slot, row in zip(slots, matrix):
+            cells = " ".join(
+                ("-" if cell is None else str(cell)).rjust(width)
+                for cell in row)
+            lines.append("S%-3d%s" % (slot["index"], cells))
+    if recommended:
+        lines.append("recommended slot: %s" % _text_safe(recommended))
+        lines.append("review it before replacing anything; report "
+                     "does not modify or restore files")
+    else:
+        lines.append("no usable slot found")
+    lines.append(
+        "summary: %d slot(s), %d viable, %d questionable, "
+        "%d unusable, %d error(s), %d warning(s)" % (
+            summary["slots"], summary["viable"],
+            summary["questionable"], summary["unusable"],
+            summary["errors"], summary["warnings"]))
+    return "\n".join(lines) + "\n"
+
+
+def render_report_html(slots, matrix, recommended, summary):
+    """HTML slot report. Deterministic; save values never appear."""
+    if recommended:
+        banner = ("<p>Recommended slot: <code>%s</code></p>"
+                  % _esc(recommended))
+    else:
+        banner = "<p>No usable slot found.</p>"
+    banner += ("<p>report does not modify or restore files; review "
+               "before replacing anything.</p>")
+    parts = [
+        "<h1>%s slot report</h1>" % _esc(TOOL),
+        '<p class="sub">%s %s · save values are never included in '
+        "this report.</p>" % (_esc(TOOL), _esc(__version__)),
+        _html_cards((
+            ("slots", summary["slots"]),
+            ("viable", summary["viable"]),
+            ("questionable", summary["questionable"]),
+            ("unusable", summary["unusable"]),
+            ("errors", summary["errors"]),
+            ("warnings", summary["warnings"]),
+        )),
+        '<div class="banner">%s</div>' % banner,
+    ]
+    for slot in slots:
+        schema_text = ("schema: not checked"
+                       if slot["schema_pass"] is None
+                       else "schema: %s" % ("pass" if slot["schema_pass"]
+                                            else "fail"))
+        parts.append(
+            '<section class="candidate"><h2>S%d <code>%s</code> %s%s</h2>'
+            '<p class="meta">score: %d / 100 · format: %s · '
+            "version: %s · size: %d bytes · modified: %s · %s · %s · "
+            "errors: %d · warnings: %d</p>%s</section>" % (
+                slot["index"], _esc(slot["path"]),
+                _badge(slot["verdict"], slot["verdict"]),
+                " (recommended)" if slot["recommended"] else "",
+                slot["score"], _esc(slot["format"]),
+                _esc(_version_text(slot["version"])), slot["size"],
+                _esc(_mtime_text(slot["mtime"])),
+                _esc(_checksum_text(slot["checksum"])),
+                _esc(schema_text), slot["errors"], slot["warnings"],
+                _html_findings_table(
+                    slot["findings"],
+                    "Findings for %s" % slot["path"])))
+    if len(slots) > 1:
+        head = "".join('<th scope="col">S%d</th>' % slot["index"]
+                       for slot in slots)
+        rows = []
+        for slot, row in zip(slots, matrix):
+            cells = "".join(
+                "<td>%s</td>" % ("—" if cell is None else _esc(cell))
+                for cell in row)
+            rows.append('<tr><th scope="row">S%d</th>%s</tr>'
+                        % (slot["index"], cells))
+        parts.append(
+            '<section class="candidate"><h2>Pairwise change counts</h2>'
+            '<div class="matrix-wrap"><table class="matrix">'
+            "<caption>Total changed key paths between slots "
+            "(row to column); — means a slot did not parse.</caption>"
+            "<thead><tr><th scope=\"col\"></th>%s</tr></thead>"
+            "<tbody>%s</tbody></table></div></section>"
+            % (head, "".join(rows)))
+    return _html_shell("%s slot report" % TOOL, "\n".join(parts))
+
+
+def cmd_report(args):
+    schema = None
+    if args.schema:
+        schema = validate_schema_shape(load_json_file(args.schema, "schema"))
+    if args.project_root and not os.path.isdir(args.project_root):
+        raise UsageError("project root is not a directory: %s"
+                         % args.project_root)
+    expansion = expand_input_paths(
+        args.paths, "report", input_format=args.input_format,
+        exclude=args.exclude, include_hidden=args.include_hidden,
+        max_files=args.max_files, max_total_mb=args.max_total_mb,
+        protected_paths=[args.schema, args.config])
+    results = []
+    schema_state = []  # (schema_pass or None, schema error count/None)
+    for path in expansion["paths"]:
+        result = load_save(path, args.input_format, args.max_file_mb,
+                           args.project_root, checksum=args.checksum)
+        if schema is not None and result["parse_ok"]:
+            schema_findings = apply_schema(
+                result["data"], schema, result["format"])
+            schema_errors = sum(
+                1 for f in schema_findings if f["severity"] == "error")
+            schema_state.append((schema_errors == 0, schema_errors))
+            result["findings"].extend(schema_findings)
+        else:
+            schema_state.append((None, None))
+        results.append(result)
+    candidates = triage_candidates(results, schema)
+    by_index = {cand["_index"]: cand for cand in candidates}
+    recommended = None
+    if candidates and candidates[0]["verdict"] in ("viable",
+                                                   "questionable"):
+        recommended = candidates[0]["path"]
+    recommended_index = (candidates[0]["_index"]
+                         if recommended is not None else None)
+    slots = []
+    for index, result in enumerate(results):
+        cand = by_index[index]
+        counts = {"error": 0, "warning": 0, "info": 0}
+        for item in result["findings"]:
+            counts[item["severity"]] += 1
+        schema_pass, schema_errors = schema_state[index]
+        slots.append({
+            "index": index + 1,
+            "path": result["path"],
+            "format": result["format"],
+            "parse_ok": result["parse_ok"],
+            "ok": counts["error"] == 0,
+            "errors": counts["error"],
+            "warnings": counts["warning"],
+            "infos": counts["info"],
+            "version": _slot_version(result, schema),
+            "size": result["size"],
+            "mtime": result["mtime"],
+            "modified": _mtime_text(result["mtime"]),
+            "checksum": result.get(
+                "checksum", {"status": "absent", "sidecars": []}),
+            "schema_pass": schema_pass,
+            "schema_errors": schema_errors,
+            "score": cand["score"],
+            "verdict": cand["verdict"],
+            "rank": cand["rank"],
+            "recommended": index == recommended_index,
+            "findings": _public_findings(result["findings"]),
+        })
+        binary = (result.get("extra") or {}).get("binary_resource")
+        if binary is not None:
+            slots[-1]["binary_resource"] = binary
+    pairs = []
+    matrix = [[None] * len(results) for _ in results]
+    for i, result in enumerate(results):
+        if result["parse_ok"]:
+            matrix[i][i] = 0
+    for i in range(len(results)):
+        for j in range(i + 1, len(results)):
+            counts = _pair_counts(results[i], results[j])
+            pair = {"a": i + 1, "b": j + 1,
+                    "a_path": results[i]["path"],
+                    "b_path": results[j]["path"],
+                    "comparable": counts is not None}
+            if counts is None:
+                pair.update({"identical": None, "added": None,
+                             "removed": None, "changed": None,
+                             "type_changed": None, "unchanged": None,
+                             "total_changes": None})
+            else:
+                pair.update(counts)
+                pair["identical"] = counts["total_changes"] == 0
+                matrix[i][j] = counts["total_changes"]
+                matrix[j][i] = counts["total_changes"]
+            pairs.append(pair)
+    summary = summarize(results)
+    summary.pop("files", None)
+    summary.pop("suppressed", None)
+    summary["slots"] = len(slots)
+    for verdict in ("viable", "questionable", "unusable"):
+        summary[verdict] = sum(1 for s in slots
+                               if s["verdict"] == verdict)
+    summary["pairs_total"] = len(pairs)
+    summary["pairs_comparable"] = sum(1 for p in pairs
+                                      if p["comparable"])
+    summary["pairs_identical"] = sum(1 for p in pairs
+                                     if p["identical"])
+    summary.update(_scan_summary_fields(expansion))
+    if args.format == "json":
+        print(json.dumps({
+            "tool": TOOL, "version": __version__, "command": "report",
+            "slots": slots,
+            "pairs": pairs,
+            "matrix": matrix,
+            "recommended": recommended,
+            "files": [file_report(r) for r in results],
+            "summary": summary,
+        }, ensure_ascii=False, indent=2))
+    elif args.format == "html":
+        print(render_report_html(slots, matrix, recommended, summary))
+    else:
+        sys.stdout.write(render_report_text(
+            slots, matrix, recommended, summary))
+    return 0 if summary["viable"] else 1
 
 
 _UUID_KEY_RE = re.compile(
@@ -4403,7 +6024,7 @@ def _write_init_text(path, text, protected_paths=()):
     except OSError as exc:
         raise UsageError("cannot write %s: %s"
                          % (path, exc.strerror or exc))
-    print("wrote %s" % path)
+    print("wrote %s" % _text_safe(path))
     return 0
 
 
@@ -4444,7 +6065,7 @@ def cmd_init_schema(args):
     status = _write_init_text(args.path, text,
                               protected_paths=args.from_files)
     for note in notes:
-        print(note, file=sys.stderr)
+        print(_text_safe(note), file=sys.stderr)
     print("note: inferred schema is a draft; review required fields "
           "and add ranges from your game rules before relying "
           "on it", file=sys.stderr)
@@ -4458,7 +6079,7 @@ def cmd_init(template):
     return run
 
 
-COMPLETION_COMMANDS = ("check", "migrate", "triage", "diff",
+COMPLETION_COMMANDS = ("check", "migrate", "triage", "report", "diff",
                        "init-schema", "init-rules", "init-config",
                        "completion")
 COMPLETION_SHELLS = ("bash", "zsh", "fish")
@@ -4467,14 +6088,20 @@ COMPLETION_OPTIONS = {
               "--fail-on", "--max-file-mb", "--project-root",
               "--checksum", "--baseline", "--write-baseline",
               "--exclude", "--include-hidden", "--max-files",
-              "--max-total-mb", "--help", "-h"),
-    "migrate": ("--config", "--rules", "--output", "--force",
+              "--max-total-mb", "--watch", "--watch-interval",
+              "--watch-max-runs", "--help", "-h"),
+    "migrate": ("--config", "--rules", "--to-version", "--schema",
+                "--output", "--force",
                 "--input-format", "--format", "--max-file-mb",
                 "--project-root", "--checksum", "--help", "-h"),
     "triage": ("--config", "--schema", "--input-format", "--format",
                "--max-file-mb", "--project-root", "--checksum",
                "--exclude", "--include-hidden", "--max-files",
                "--max-total-mb", "--top", "--help", "-h"),
+    "report": ("--config", "--schema", "--input-format", "--format",
+               "--max-file-mb", "--project-root", "--checksum",
+               "--exclude", "--include-hidden", "--max-files",
+               "--max-total-mb", "--help", "-h"),
     "diff": ("--config", "--format", "--show-values", "--ignore",
              "--max-changes", "--stat", "--exit-zero",
              "--input-format", "--input-format-old",
@@ -4496,7 +6123,8 @@ COMPLETION_VALUE_OPTIONS = frozenset((
     "--exclude", "--max-files", "--max-total-mb", "--top",
     "--ignore", "--max-changes", "--input-format-old",
     "--input-format-new", "--from", "--version-field",
-    "--unknown-keys", "--array-mode",
+    "--unknown-keys", "--array-mode", "--to-version",
+    "--watch-interval", "--watch-max-runs",
 ))
 COMPLETION_PATH_OPTIONS = frozenset((
     "--schema", "--project-root", "--rules", "--output",
@@ -4508,6 +6136,7 @@ COMPLETION_FORMATS = {
     "check": "text json github sarif html",
     "migrate": "text json",
     "triage": "text json html",
+    "report": "text json html",
     "diff": "text json",
 }
 
@@ -4530,7 +6159,8 @@ def render_completion(shell):
             "            if [ \"$cmd\" = \"check\" ]; then",
             "                COMPREPLY=( $(compgen -W "
             "\"text json github sarif html\" -- \"$cur\") )",
-            "            elif [ \"$cmd\" = \"triage\" ]; then",
+            "            elif [ \"$cmd\" = \"triage\" ] || "
+            "[ \"$cmd\" = \"report\" ]; then",
             "                COMPREPLY=( $(compgen -W "
             "\"text json html\" -- \"$cur\") )",
             "            else",
@@ -4609,7 +6239,8 @@ def render_completion(shell):
             "        --format)",
             "            if [[ \"${words[2]}\" == \"check\" ]]; then",
             "                compadd -- text json github sarif html",
-            "            elif [[ \"${words[2]}\" == \"triage\" ]]; then",
+            "            elif [[ \"${words[2]}\" == \"triage\" || "
+            "\"${words[2]}\" == \"report\" ]]; then",
             "                compadd -- text json html",
             "            else",
             "                compadd -- text json",
@@ -4661,7 +6292,8 @@ def render_completion(shell):
             "and not __fish_seen_subcommand_from %s' -a '%s'"
             % (TOOL, shells, shells),
             "complete -c %s -n '__fish_seen_subcommand_from "
-            "check migrate triage diff init-schema init-rules init-config' -F" % TOOL,
+            "check migrate triage report diff init-schema init-rules "
+            "init-config' -F" % TOOL,
         ]
         for command in COMPLETION_COMMANDS:
             for option in COMPLETION_OPTIONS[command]:
@@ -4699,7 +6331,7 @@ def cmd_completion(args):
 
 
 def _add_scan_arguments(parser, command):
-    """Directory-scan options shared by check and triage."""
+    """Directory-scan options shared by check, triage and report."""
     parser.add_argument(
         "--exclude", action="append", default=None, metavar="GLOB",
         help="exclude discovered paths matching GLOB (repeatable; a "
@@ -4720,6 +6352,21 @@ def _add_scan_arguments(parser, command):
         "--max-total-mb", type=float, default=None, metavar="N",
         help="maximum total size in MB of files discovered in "
              "directories (default %.3g)" % DEFAULT_MAX_TOTAL_MB)
+
+
+def _version_arg(text):
+    try:
+        value = int(text, 10)
+    except ValueError:
+        try:
+            value = float(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError(
+                "version must be a number: %s" % text)
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError(
+            "version must be a finite number: %s" % text)
+    return value
 
 
 def build_parser():
@@ -4768,6 +6415,24 @@ def build_parser():
                               "(active+suppressed; exit code still "
                               "reflects active findings)")
     _add_scan_arguments(p_check, "check")
+    p_check.add_argument(
+        "--watch", action="store_true",
+        help="keep checking: poll the inputs and re-run whenever "
+             "they change (files and/or directories; schema and "
+             "baseline files count too). Ctrl-C stops with exit "
+             "code 0. CLI only, never from --config; cannot be "
+             "combined with --write-baseline or --format "
+             "sarif/html")
+    p_check.add_argument(
+        "--watch-interval", type=float, default=None, metavar="SECONDS",
+        help="poll interval for --watch (default 1; a change must "
+             "stay stable for one interval before the re-check, "
+             "so half-written saves are not reported)")
+    p_check.add_argument(
+        "--watch-max-runs", type=int, default=None, metavar="N",
+        help="stop --watch after N check runs including the first "
+             "(default 0: run until Ctrl-C; the exit code is the "
+             "last run's)")
     p_check.set_defaults(func=cmd_check)
 
     p_mig = sub.add_parser(
@@ -4779,7 +6444,16 @@ def build_parser():
                             "against the config folder)")
     p_mig.add_argument("--rules", metavar="FILE",
                        help="migration rules FILE (or 'rules' in "
-                            "--config)")
+                            "--config); either single-step rules or "
+                            "chain rules with 'steps'")
+    p_mig.add_argument("--to-version", type=_version_arg, default=None,
+                       metavar="N",
+                       help="chain rules only: migrate up to version "
+                            "N (default: latest reachable version)")
+    p_mig.add_argument("--schema", metavar="FILE",
+                       help="validate the migrated result against "
+                            "schema FILE before writing; schema "
+                            "errors abort the write")
     p_mig.add_argument("--output", metavar="FILE",
                        help="write migrated copy here (default: preview "
                             "only, nothing written)")
@@ -4829,6 +6503,36 @@ def build_parser():
                             "recommendation and exit code always use "
                             "every candidate)" % DEFAULT_TRIAGE_TOP)
     p_tri.set_defaults(func=cmd_triage)
+
+    p_rep = sub.add_parser(
+        "report",
+        help="slot overview: per-slot status, recommended slot and "
+             "pairwise change counts")
+    p_rep.add_argument("paths", nargs="+", metavar="path",
+                       help="save slot files and/or directories "
+                            "(directories are scanned recursively)")
+    p_rep.add_argument("--config", metavar="FILE",
+                       help="read settings from config FILE (JSON; "
+                            "CLI options win, relative paths resolve "
+                            "against the config folder)")
+    p_rep.add_argument("--schema", metavar="FILE",
+                       help="validate every slot against schema FILE "
+                            "and report schema pass/fail per slot")
+    p_rep.add_argument("--input-format", default=None,
+                       choices=("auto", "json", "config", "tres"))
+    p_rep.add_argument("--format", default=None,
+                       choices=("text", "json", "html"),
+                       help="report format (default text; html prints "
+                            "a single-file HTML report)")
+    p_rep.add_argument("--max-file-mb", type=float,
+                       default=None, metavar="N")
+    p_rep.add_argument("--project-root", metavar="DIR")
+    p_rep.add_argument("--checksum", default=None,
+                       choices=("auto", "off"),
+                       help="verify <file>.sha256/.md5 sidecars when "
+                            "present (default auto; off skips them)")
+    _add_scan_arguments(p_rep, "report")
+    p_rep.set_defaults(func=cmd_report)
 
     p_diff = sub.add_parser(
         "diff", help="compare two save files by key path")
@@ -4983,14 +6687,24 @@ def main(argv=None):
                 and args.max_changes < 0:
             parser.error("--max-changes must be zero or a positive "
                          "integer")
+        if getattr(args, "watch_interval", None) is not None:
+            value = args.watch_interval
+            if not math.isfinite(value) or value <= 0:
+                parser.error("--watch-interval must be a positive "
+                             "number of seconds")
+        if getattr(args, "watch_max_runs", None) is not None \
+                and args.watch_max_runs < 0:
+            parser.error("--watch-max-runs must be zero or a "
+                         "positive integer")
         return args.func(args)
     except UsageError as exc:
-        print("error: %s" % exc, file=sys.stderr)
+        print("error: %s" % _text_safe(exc), file=sys.stderr)
         return 2
     except BrokenPipeError:
         return 2
     except Exception as exc:  # never show a traceback to save-file owners
-        print("error: unexpected failure: %s" % exc, file=sys.stderr)
+        print("error: unexpected failure: %s" % _text_safe(exc),
+              file=sys.stderr)
         return 2
 
 

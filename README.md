@@ -15,7 +15,7 @@ Godot project.
 - **It does not automatically recover or repair saves.** `triage` only
   ranks candidate files and explains why; choosing and restoring a file
   is still your decision.
-- **It never modifies the original file.** `check`, `triage`, and
+- **It never modifies the original file.** `check`, `triage`, `report`, and
   `diff` are read-only. `migrate` prints a preview by default and writes only to a
   new file you name with `--output`; writing over the original is refused
   even with `--force`.
@@ -24,10 +24,24 @@ Godot project.
   without leaking player data. (In a migration preview, values that come
   from your own rules file may be shown; values from the save file are
   not. The one opt-in is `diff --show-values`, which cannot be set
-  from a config file.)
+  from a config file.) Plain-text output also escapes control
+  characters in paths, key names, and messages, so a crafted key
+  cannot repaint the terminal or forge report lines.
 - **Binary formats are not supported.** Only text formats are read:
   JSON, ConfigFile (`.cfg`), and text resources (`.tres`). Binary files
   such as `.res` are reported as unsupported instead of crashing.
+  An explicitly named `.res` file (backup suffixes included) still
+  gets bounded header diagnostics — container (`RSRC`/`RSCC`),
+  engine and binary-format versions, and root type, or the `RSCC`
+  compression wrapper arithmetic — but the body is never parsed or
+  decompressed, the file stays unsupported (`GSD006`), directory
+  scans skip `.res`, and there is no `--input-format res`. A
+  malformed header adds `GSD040` (error); a header beyond the
+  known range adds `GSD041` (warning). Header UIDs and paths are
+  never printed.
+  Both `.tres` layouts are supported: `format=2` (Godot 3.x,
+  integer resource ids) and `format=3` (Godot 4.x, string ids);
+  mixing the id styles is reported as `GSD039` (warning).
 
 ## Requirements
 
@@ -53,8 +67,9 @@ godot-save-doctor check save.json
 
 ```text
 godot-save-doctor check <path...> [options]
-godot-save-doctor migrate <file> [--rules FILE] [--output FILE] [--force] [--input-format auto|json|config|tres] [--format text|json] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE]
+godot-save-doctor migrate <file> [--rules FILE] [--to-version N] [--schema FILE] [--output FILE] [--force] [--input-format auto|json|config|tres] [--format text|json] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE]
 godot-save-doctor triage <path...> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N] [--top N]
+godot-save-doctor report <path...> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N]
 godot-save-doctor diff <old> <new> [--format text|json] [--show-values] [--ignore PATH] [--max-changes N] [--stat] [--exit-zero] [--input-format auto|json|config|tres] [--input-format-old auto|json|config|tres] [--input-format-new auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--strict-number-types] [--array-mode index|sequence] [--config FILE]
 godot-save-doctor init-schema [path] [--from FILE ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--infer-enums] [--unknown-keys warn|error|ignore]
 godot-save-doctor init-rules [path]
@@ -77,14 +92,17 @@ schema violations.
 | `--fail-on error\|warning\|never` | Lowest severity that makes the exit code 1 (default `error`) |
 | `--max-file-mb N` | Flag files larger than `N` MB (default `16`; over the limit is a warning and parsing continues, but files over 64 MB are an error and are not parsed) |
 | `--project-root DIR` | For `.tres` files, verify that `res://` paths in `ext_resource` entries exist under `DIR` |
-| `--checksum auto\|off` | Verify checksum sidecars (`<file>.sha256` / `<file>.md5`) when present (default `auto`); also available on `migrate` and `triage` |
-| `--config FILE` | Read settings from a config JSON file (see below; also on `migrate` and `triage`) |
+| `--checksum auto\|off` | Verify checksum sidecars (`<file>.sha256` / `<file>.md5`) when present (default `auto`); also available on `migrate`, `triage`, `report`, and `diff` |
+| `--config FILE` | Read settings from a config JSON file (see below; also on `migrate`, `triage`, `report`, and `diff`) |
 | `--baseline FILE` | Suppress known findings recorded in baseline `FILE` (`check` only; see below) |
 | `--write-baseline FILE` | Record current findings to baseline `FILE` (active + suppressed; exit code still reflects active findings) |
-| `--exclude GLOB` | Exclude discovered paths matching `GLOB` when scanning directories (repeatable; also on `triage`; see Directory scanning) |
-| `--include-hidden` | Include hidden files/directories when scanning directories (also on `triage`) |
-| `--max-files N` | Maximum save files to process (default `10000` for `check`, `1000` for `triage`; exceeding it is a usage error) |
+| `--exclude GLOB` | Exclude discovered paths matching `GLOB` when scanning directories (repeatable; also on `triage` and `report`; see Directory scanning) |
+| `--include-hidden` | Include hidden files/directories when scanning directories (also on `triage` and `report`) |
+| `--max-files N` | Maximum save files to process (default `10000` for `check`, `1000` for `triage`, `100` for `report`; exceeding it is a usage error) |
 | `--max-total-mb N` | Maximum total size in MB of files discovered in directories (default `512`) |
+| `--watch` | Keep checking: poll the inputs (files and/or directories; schema/baseline files count too) and re-run whenever they change. A change must stay stable for one poll interval first, so half-written saves are not reported; a deleted input is reported and watching continues. Ctrl-C stops with exit code 0. Command-line only (never from `--config`); cannot be combined with `--write-baseline` or `--format sarif`/`html` |
+| `--watch-interval SECONDS` | Poll interval for `--watch` (default `1`) |
+| `--watch-max-runs N` | Stop `--watch` after `N` runs including the first (default `0`: until Ctrl-C; the exit code is the last run's) |
 
 ### `migrate`
 
@@ -99,6 +117,21 @@ the command warns, writes nothing, and exits with code 1.
 Serialization: JSON and ConfigFile results are rewritten in full; for
 `.tres`, only the property lines in the `[resource]` section are
 replaced and every other line is preserved verbatim.
+
+Migration chains: the rules file may instead hold
+`{"version_path": "version", "steps": [{"from": 1, "to": 2,
+"operations": [...]}, {"from": 2, "to": 3, "operations": [...]}]}`.
+The save's version selects the starting step, steps apply in memory
+in order, and only the final result is written to `--output`.
+`--to-version N` stops at version `N` (default: the latest reachable
+version; already there is a no-op success). Gaps, branches (two steps
+from one version), downgrade steps, and a `--to-version` below the
+save version are usage errors (exit code 2); a missing or non-numeric
+version field aborts with exit code 1. The preview prints a per-step
+summary (applied/skipped counts) and never save values; JSON adds a
+`chain` object. `--schema FILE` validates the migrated result before
+anything is written, and schema errors abort the write. Existing
+single-step rules files keep working unchanged.
 
 ### `triage`
 
@@ -121,6 +154,24 @@ Scoring is deterministic:
 Ties are broken in favor of the newer file. Verdicts: `viable` means the
 file parses, has no errors, and scores at least 70; `questionable` means it
 parses and scores at least 40; anything else is `unusable`.
+
+### `report`
+
+One overview of every save slot in a folder (or named files): per-slot
+status (parses or not, error/warning counts, save version, size,
+modified time, checksum status, schema pass/fail with `--schema`, and
+the triage score and verdict), the recommended slot (the `triage`
+ranking reused), and a pairwise matrix of total changed key paths
+between slots (the `diff` comparison reused, counts only — added /
+removed / changed / type-changed counts per pair are in the JSON
+`pairs` list, and a slot that does not parse shows `-` / `null`).
+Save values are never printed; the version number is metadata and is
+shown. Nothing is modified or restored. Exit code matches `triage`:
+1 when no slot is `viable`. Because every pair is compared,
+`--max-files` defaults to `100` for `report`. Options mirror
+`triage`: `--schema`, `--format text|json|html`, the directory-scan
+options, and `--config` (keys: the common keys, `schema`, and the
+directory-scan keys).
 
 ### `diff`
 
@@ -198,7 +249,7 @@ attempted: a renamed key appears as one removal plus one addition.
 
 ### Directory scanning
 
-`check` and `triage` accept directories as positional paths and scan
+`check`, `triage`, and `report` accept directories as positional paths and scan
 them recursively; files and directories may be mixed, and no
 `--recursive` flag is needed. `migrate` still takes a single file.
 Discovered candidates are `.json`, `.cfg`, and `.tres` files plus
@@ -217,7 +268,7 @@ relative to the scanned directory (for example `cache/**`);
 negation patterns are not supported. Discovery order is
 deterministic, duplicates across overlapping inputs are removed,
 and limits abort before parsing instead of truncating:
-`--max-files` (default `10000` for `check`, `1000` for `triage`)
+`--max-files` (default `10000` for `check`, `1000` for `triage`, `100` for `report`)
 and `--max-total-mb` (default `512`, discovered files only). A
 directory with no candidates, an unreadable sub-directory, nesting
 deeper than 64 levels, or a directory cycle is a usage error
@@ -288,13 +339,15 @@ and `migrate` have no baseline, so triage verdicts are unaffected.
 
 ### HTML reports
 
-`check --format html` and `triage --format html` print one
+`check --format html`, `triage --format html`, and
+`report --format html` print one
 self-contained HTML report to stdout; redirect it to a file to keep
 or share it:
 
 ```bash
 godot-save-doctor check save.json save.json.bak --format html > report.html
 godot-save-doctor triage save.json save.json.bak --format html > report.html
+godot-save-doctor report saves/ --format html > report.html
 ```
 
 The report has no JavaScript and no external resources (inline CSS
@@ -307,19 +360,19 @@ rejects the `html` format (exit code 2).
 
 ### Config file
 
-`check`, `migrate`, `triage`, and `diff` accept `--config FILE`, a JSON object
+`check`, `migrate`, `triage`, `report`, and `diff` accept `--config FILE`, a JSON object
 with settings so CI and support scripts do not repeat long option
 lists. Command-line options win over config values. Relative paths in
 the config resolve against the config file's folder, not the working
 directory. Unknown keys, keys that do not belong to the command, and
 wrong types are usage errors (exit code 2). Write actions
-(`--output`, `--force`, `--write-baseline`) and `diff`
-`--show-values` are command-line only and cannot be set from a
+(`--output`, `--force`, `--write-baseline`), `diff`
+`--show-values`, and the `check --watch` options are command-line only and cannot be set from a
 config file.
 
 Keys: common `input_format`, `format`, `checksum`, `max_file_mb`,
 `project_root`; `check` adds `schema`, `fail_on`, `baseline`;
-`triage` adds `schema`; `migrate` adds `rules` (so `--rules` may be
+`triage` and `report` add `schema`; `migrate` adds `rules`, `schema`, `to_version` (so `--rules` may be
 omitted when the config provides it); `diff` adds
 `input_format_old`, `input_format_new`, `ignore` (list of paths),
 `max_changes`, `stat`, `exit_zero`, `strict_number_types`, and
@@ -327,7 +380,7 @@ omitted when the config provides it); `diff` adds
 the matching options. `init-config` prints a template with the common
 keys, or writes it to a path without overwriting an existing file.
 
-Directory-scan keys for `check` and `triage`: `exclude` (list of
+Directory-scan keys for `check`, `triage`, and `report`: `exclude` (list of
 glob strings; a CLI `--exclude` replaces the config list),
 `include_hidden` (boolean), `max_files` (positive integer), and
 `max_total_mb` (positive number); `triage` adds `top` (integer,
@@ -386,13 +439,13 @@ according to your shell's conventions.
 
 | Code | Meaning |
 | --- | --- |
-| 0 | No findings at or above the `--fail-on` severity (for `triage`: at least one `viable` candidate; for `diff`: no differences) |
-| 1 | Findings at or above the `--fail-on` severity; for `triage`, no `viable` candidate; for `migrate`, a version mismatch; for `diff`, differences found or a file that did not parse |
+| 0 | No findings at or above the `--fail-on` severity (for `triage`/`report`: at least one `viable` candidate/slot; for `diff`: no differences, or differences with `--exit-zero`; for `check --watch`: stopped with Ctrl-C) |
+| 1 | Findings at or above the `--fail-on` severity; for `triage`/`report`, no `viable` candidate/slot; for `migrate`, a version mismatch or a schema-validation abort before writing; for `diff`, differences found or a file that did not parse |
 | 2 | Usage or I/O error, including a missing input file |
 
 ## What it checks
 
-Findings carry a check code (`GSD001`–`GSD038`, table below; at 0.2.1
+Findings carry a check code (`GSD001`–`GSD041`, table below; at 0.3.0
 the table may still change) and a severity of `error`, `warning`, or
 `info`. Categories include:
 
@@ -455,11 +508,15 @@ Duplicate keys and sections are warnings, and the later value wins
 | `GSD036` | warning | checksum sidecar malformed; not verified |
 | `GSD037` | warning | checksum sidecar unreadable or oversized; not verified |
 | `GSD038` | info | stale baseline entries that matched no finding; regenerate the baseline |
+| `GSD039` | warning | `.tres` format/id style mismatch (e.g. string id or `uid` in `format=2`, integer id in `format=3`) |
+| `GSD040` | error | `.res` header malformed (bad magic, truncated, implausible string length, or `RSCC` size arithmetic mismatch) |
+| `GSD041` | warning | `.res` header beyond the known range (newer engine/binary format or unknown header flags) |
 
 With `--format json`, the report is a single JSON object:
 `{tool, version, command, files: [{path, format, ok,
 checksum: {status, sidecars: [{file, algorithm, status}]},
-findings: [{code, severity, message, line?, key?}], suppressed: [...]}],
+findings: [{code, severity, message, line?, key?}], suppressed: [...],
+binary_resource?: {container, header_ok, ...}}],
 summary: {files, errors, warnings, infos, suppressed}}`.
 
 ## Schema format
@@ -502,7 +559,11 @@ A schema is a JSON file describing the save layout you expect:
 - Field constraints: numbers take `min`/`max`; strings take
   `min_length`/`max_length` and `pattern` (a regular expression the
   value must match); arrays take `min_items`/`max_items`; any field
-  may take `enum`.
+  may take `enum`. A `pattern` is capped at 512 characters with
+  repeat bounds up to 10000, and shapes prone to catastrophic
+  backtracking (nested quantifiers such as `(a+)+`, ambiguous
+  quantified alternation such as `(a|aa)+`) are refused as a
+  schema usage error (exit code 2) instead of being executed.
 - `unknown_keys` accepts `"warn"` (warning), `"error"`, or `"ignore"`
   (the default when omitted). Together with `known_keys` it reports
   top-level keys that are not in the known list.
@@ -561,11 +622,15 @@ fixtures and migration rules.
 
 - Text formats only (JSON, ConfigFile `.cfg`, `.tres`). Binary saves
   (`.res`, Godot's binary Variant serialization, encrypted saves) are
-  reported as unsupported; they are not parsed or converted.
+  reported as unsupported; they are not parsed or converted. For an
+  explicitly named `.res`, only the bounded header diagnostics
+  above run; a sound header does not mean the body is intact.
 - `triage` ranks candidates; it does not repair a corrupted file or
   merge data from several files.
-- Schema and rules files describe your game's save layout; the tool
-  cannot infer them from a save file.
+- Schema and rules files describe your game's save layout.
+  `init-schema --from` can infer a draft schema from known-good
+  sample saves (review it before use), but migration rules cannot
+  be inferred from a save file.
 - A file that passes every check can still be semantically wrong for
   your game (for example, a valid number in an impossible game state).
   The schema narrows this risk but does not remove it.

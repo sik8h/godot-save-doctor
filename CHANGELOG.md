@@ -5,6 +5,126 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-19
+
+### Added
+
+- Bounded `.res` header diagnostics for explicitly named files
+  (backup suffixes included): the `RSRC`/`RSCC` container, engine
+  and binary-format versions, and root type — or the `RSCC`
+  compression wrapper arithmetic — are reported in the `GSD006`
+  message and a JSON `binary_resource` object, but the body is
+  never parsed or decompressed and the file stays unsupported
+  (`parse_ok` false, `triage`/`report` unusable, `diff`
+  incomparable). Directory scans still skip `.res` and there is
+  no `--input-format res`. A malformed header (bad magic,
+  truncation, implausible string length, `RSCC` size arithmetic
+  mismatch) adds the new error `GSD040`; a header beyond the
+  known range (newer engine/binary format, unknown flags) adds
+  the new warning `GSD041`. Only a bounded head and the trailing
+  magic are read (the `RSCC` block-size table is summed in
+  chunks), declared lengths are never trusted for allocation,
+  and header UIDs and paths are never printed.
+
+- Godot 3.x `.tres` (`format=2`) support is now explicit: integer
+  resource ids, `ExtResource( 1 )` references, and `Pool*Array`
+  values were already parsed, and `example/player_godot3.tres`
+  covers them. Mixing id styles across layouts — a string id or
+  a `uid` attribute in `format=2`, an integer id in `format=3` —
+  is reported as the new warning `GSD039`; parsing continues.
+
+### Fixed
+
+- Security audit fixes. `migrate --output` now writes through a
+  randomly named, exclusively created temporary file in the output
+  directory (like `--write-baseline`) instead of the predictable
+  `<output>.godot-save-doctor.tmp` path, so a planted symlink at
+  the old temp path can no longer redirect the write onto the
+  original or another input file. Schema `pattern` values are
+  capped at 512 characters with repeat bounds up to 10000, and
+  shapes prone to catastrophic backtracking (nested quantifiers
+  such as `(a+)+`, ambiguous quantified alternation such as
+  `(a|aa)+`, quantified backreferences, long runs of overlapping
+  variable-length segments) are refused as a schema usage error
+  (exit code 2) instead of hanging the check; ordinary patterns
+  are unaffected. Plain-text output now escapes control
+  characters (ESC, newlines, bidi overrides, and similar) in
+  paths, key names, and messages, so a crafted key cannot repaint
+  the terminal or forge report lines; JSON, HTML, SARIF, and
+  GitHub formats keep their existing escaping.
+
+- `.tres` ext/sub resource ids are separate namespaces, as in
+  Godot: an `[ext_resource]` and a `[sub_resource]` may now share
+  the same id without a false `GSD017` error, and references are
+  checked against their own kind, so `ExtResource(...)` pointing
+  at a sub-resource id is reported as `GSD034`.
+
+- Documentation consistency: the READMEs now list `report` among the
+  read-only commands, name every command that accepts `--checksum`,
+  `--config`, `--exclude`, and `--include-hidden`, cover the
+  `migrate` schema-validation abort, `diff --exit-zero`, and
+  `check --watch` Ctrl-C cases in the exit-code table, and state in
+  Limitations that `init-schema --from` infers a draft schema while
+  migration rules cannot be inferred. The package description now
+  mentions `diff` and slot comparison reports.
+
+### Changed
+
+- Faster `diff` and `report`: equal subtrees are recognised by one
+  strict equality pass (bool never equals a number, NaN equals
+  NaN, `--strict-number-types` and `--ignore` semantics unchanged)
+  instead of a sorted per-leaf walk, and the `report` pair matrix
+  counts changes without building path text or change entries.
+  Output and counts are unchanged.
+
+
+### Added
+
+- `check --watch`: keep checking while a game runs. The inputs
+  (files and/or directories, plus the schema/baseline files) are
+  polled every `--watch-interval` seconds (default 1) and the
+  check re-runs whenever they change; a change must stay stable
+  for one interval first, so half-written saves are not reported,
+  and a deleted input is reported while watching continues (it
+  may come back). Each run prints a `watch: run N` header (JSON
+  runs carry a `watch_run` field instead); Ctrl-C stops with exit
+  code 0, and `--watch-max-runs N` stops after N runs including
+  the first, exiting with the last run's code. The watch options
+  are command-line only (a config file cannot start a watch) and
+  cannot be combined with `--write-baseline` or
+  `--format sarif`/`html`. Save values are still never printed.
+  Shell completion covers the new options.
+
+- `report` command: one overview of every save slot in a folder
+  (or named files). Per slot it shows parse status, error/warning
+  counts, save version, size, modified time, checksum status,
+  schema pass/fail with `--schema`, and the triage score/verdict;
+  the recommended slot reuses the `triage` ranking, and a pairwise
+  matrix shows total changed key paths between slots (the `diff`
+  comparison reused, counts only; per-pair added/removed/changed/
+  type-changed counts are in the JSON `pairs` list). Formats are
+  `text`, `json`, and single-file `html`; directory scanning and
+  config keys mirror `triage` (`--max-files` defaults to 100
+  because every pair is compared). Save values are never printed
+  (the version number is metadata), nothing is modified or
+  restored, and the exit code matches `triage` (1 when no slot is
+  viable). Shell completion covers the new command.
+
+- Migration chains: `migrate` rules may hold `steps`
+  (`[{"from": 1, "to": 2, "operations": [...]}, ...]`) instead of a
+  single step. The save version selects the starting step, steps
+  apply in memory in order, and only the final result is written.
+  `--to-version N` stops at version `N` (default: latest reachable;
+  already there is a no-op). Gaps, branches, downgrade steps, and a
+  target below the save version are usage errors (exit 2); a missing
+  or non-numeric version field aborts (exit 1). Text previews print
+  a per-step applied/skipped summary, JSON adds a `chain` object,
+  and save values are never printed. `--schema FILE` validates the
+  migrated result before writing and aborts the write on schema
+  errors. Config keys `schema` and `to_version` join `rules` for
+  `migrate`; shell completion covers the new options. Single-step
+  rules files are unchanged.
+
 ## [0.2.1] - 2026-12-19
 
 ### Added

@@ -17,7 +17,7 @@ cuenta con su respaldo.
 - **No recupera ni repara guardados automáticamente.** `triage` solo
   ordena los archivos candidatos y explica por qué; elegir y restaurar
   un archivo sigue siendo tu decisión.
-- **Nunca modifica el archivo original.** `check`, `triage` y
+- **Nunca modifica el archivo original.** `check`, `triage`, `report` y
   `diff` son de solo lectura. `migrate` muestra una vista previa por defecto y solo
   escribe en un archivo nuevo que indiques con `--output`; escribir
   sobre el original se rechaza incluso con `--force`.
@@ -27,11 +27,27 @@ cuenta con su respaldo.
   del jugador. (En una vista previa de migración pueden mostrarse los
   valores de tu propio archivo de reglas; los del guardado, no. La
   única excepción es `diff --show-values`, que no puede activarse
-  desde la configuración.)
+  desde la configuración.) La salida de texto plano también escapa
+  los caracteres de control en rutas, nombres de clave y mensajes,
+  para que una clave manipulada no pueda repintar la terminal ni
+  falsificar líneas del informe.
 - **Los formatos binarios no están soportados.** Solo se leen formatos
   de texto: JSON, ConfigFile (`.cfg`) y recursos de texto (`.tres`).
   Los archivos binarios como `.res` se reportan como no soportados en
-  lugar de provocar un fallo.
+  lugar de provocar un fallo. Un archivo `.res` nombrado
+  explícitamente (incluidos los sufijos de copia) solo recibe un
+  diagnóstico acotado de la cabecera: contenedor (`RSRC`/`RSCC`),
+  versiones del motor y del formato binario y tipo raíz, o la
+  aritmética de tamaños del envoltorio `RSCC`; el cuerpo nunca se
+  analiza ni se descomprime, el archivo sigue sin estar soportado
+  (`GSD006`), el escaneo de directorios omite `.res` y no existe
+  `--input-format res`. Una cabecera dañada añade `GSD040`
+  (error); una cabecera fuera del rango conocido añade `GSD041`
+  (advertencia). Los UID y las rutas de la cabecera nunca se
+  imprimen. Se admiten ambos diseños de
+  `.tres`: `format=2` (Godot 3.x, id de recurso enteros) y
+  `format=3` (Godot 4.x, id de texto); mezclar los estilos de
+  id se reporta como `GSD039` (advertencia).
 
 ## Requisitos
 
@@ -57,8 +73,9 @@ godot-save-doctor check save.json
 
 ```text
 godot-save-doctor check <path...> [options]
-godot-save-doctor migrate <file> [--rules FILE] [--output FILE] [--force] [--input-format auto|json|config|tres] [--format text|json] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE]
+godot-save-doctor migrate <file> [--rules FILE] [--to-version N] [--schema FILE] [--output FILE] [--force] [--input-format auto|json|config|tres] [--format text|json] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE]
 godot-save-doctor triage <path...> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N] [--top N]
+godot-save-doctor report <path...> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N]
 godot-save-doctor diff <old> <new> [--format text|json] [--show-values] [--ignore PATH] [--max-changes N] [--stat] [--exit-zero] [--input-format auto|json|config|tres] [--input-format-old auto|json|config|tres] [--input-format-new auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--strict-number-types] [--array-mode index|sequence] [--config FILE]
 godot-save-doctor init-schema [path] [--from FILE ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--infer-enums] [--unknown-keys warn|error|ignore]
 godot-save-doctor init-rules [path]
@@ -81,14 +98,17 @@ Comprueba uno o más archivos de guardado en busca de corrupción y, con
 | `--fail-on error\|warning\|never` | Severidad mínima que hace que el código de salida sea 1 (por defecto `error`) |
 | `--max-file-mb N` | Señalar archivos de más de `N` MB (por defecto `16`; superar el límite es una advertencia y el análisis continúa, pero los archivos de más de 64 MB son un error y no se analizan) |
 | `--project-root DIR` | Para archivos `.tres`, verificar que las rutas `res://` de `ext_resource` existan bajo `DIR` |
-| `--checksum auto\|off` | Verificar los archivos de suma de comprobación (`<file>.sha256` / `<file>.md5`) si existen (por defecto `auto`); también en `migrate` y `triage` |
-| `--config FILE` | Leer ajustes de un archivo JSON de configuración (ver abajo; también en `migrate` y `triage`) |
+| `--checksum auto\|off` | Verificar los archivos de suma de comprobación (`<file>.sha256` / `<file>.md5`) si existen (por defecto `auto`); también en `migrate`, `triage`, `report` y `diff` |
+| `--config FILE` | Leer ajustes de un archivo JSON de configuración (ver abajo; también en `migrate`, `triage`, `report` y `diff`) |
 | `--baseline FILE` | Suprimir los hallazgos conocidos registrados en la línea base `FILE` (solo `check`; ver abajo) |
 | `--write-baseline FILE` | Registrar los hallazgos actuales en la línea base `FILE` (activos + suprimidos; el código de salida sigue reflejando los activos) |
-| `--exclude GLOB` | Excluir rutas descubiertas que coincidan con `GLOB` al escanear directorios (repetible; también en `triage`; ver Escaneo de directorios) |
-| `--include-hidden` | Incluir archivos/directorios ocultos al escanear directorios (también en `triage`) |
-| `--max-files N` | Número máximo de archivos de guardado a procesar (por defecto `10000` en `check`, `1000` en `triage`; superarlo es un error de uso) |
+| `--exclude GLOB` | Excluir rutas descubiertas que coincidan con `GLOB` al escanear directorios (repetible; también en `triage` y `report`; ver Escaneo de directorios) |
+| `--include-hidden` | Incluir archivos/directorios ocultos al escanear directorios (también en `triage` y `report`) |
+| `--max-files N` | Número máximo de archivos de guardado a procesar (por defecto `10000` en `check`, `1000` en `triage`, `100` en `report`; superarlo es un error de uso) |
 | `--max-total-mb N` | Tamaño total máximo en MB de los archivos descubiertos en directorios (por defecto `512`) |
+| `--watch` | Comprobación continua: sondea las entradas (archivos y/o directorios; también cuentan los archivos de esquema/baseline) y vuelve a ejecutar ante cualquier cambio. El cambio debe mantenerse estable durante un intervalo de sondeo, así no se informan guardados a medio escribir; si una entrada se borra se informa y se sigue vigilando. Ctrl-C detiene con código 0. Solo línea de comandos (nunca desde `--config`); no puede combinarse con `--write-baseline` ni `--format sarif`/`html` |
+| `--watch-interval SECONDS` | Intervalo de sondeo de `--watch` en segundos (por defecto `1`) |
+| `--watch-max-runs N` | Detiene `--watch` tras `N` ejecuciones incluida la primera (por defecto `0`: hasta Ctrl-C; el código de salida es el de la última ejecución) |
 
 ### `migrate`
 
@@ -104,6 +124,23 @@ no escribe nada y sale con código 1.
 Serialización: los resultados JSON y ConfigFile se reescriben por
 completo; en `.tres` solo se reemplazan las líneas de propiedades de la
 sección `[resource]` y el resto de líneas se conserva literalmente.
+
+Cadenas de migración: el archivo de reglas puede contener en su
+lugar `{"version_path": "version", "steps": [{"from": 1, "to": 2,
+"operations": [...]}, {"from": 2, "to": 3, "operations": [...]}]}`.
+La versión del guardado elige el paso inicial, los pasos se aplican
+en memoria en orden y solo el resultado final se escribe en
+`--output`. `--to-version N` se detiene en la versión `N` (por
+defecto: la última versión alcanzable; si ya está ahí, no hace nada
+y termina bien). Los huecos, las bifurcaciones (dos pasos desde una
+misma versión), los pasos de bajada de versión y un `--to-version`
+por debajo de la versión del guardado son errores de uso (código de
+salida 2); un campo de versión ausente o no numérico aborta con
+código 1. La vista previa imprime un resumen por paso (aplicados/
+omitidos) y nunca valores del guardado; JSON añade un objeto
+`chain`. `--schema FILE` valida el resultado migrado antes de
+escribir nada, y los errores de esquema abortan la escritura. Los
+archivos de reglas de un solo paso siguen funcionando igual.
 
 ### `triage`
 
@@ -128,6 +165,27 @@ Los empates se resuelven a favor del archivo más nuevo. Veredictos:
 `viable` significa que el archivo se analiza, no tiene errores y obtiene
 al menos 70 puntos; `questionable`, que se analiza y obtiene al menos
 40; cualquier otro caso es `unusable`.
+
+### `report`
+
+Una vista general de todas las ranuras de guardado de una carpeta
+(o de los archivos nombrados): estado por ranura (si se puede
+analizar, número de errores/advertencias, versión del guardado,
+tamaño, fecha de modificación, estado de la suma de comprobación,
+aprobación del esquema con `--schema`, y puntuación y veredicto de
+`triage`), la ranura recomendada (reutiliza la clasificación de
+`triage`) y una matriz con el total de rutas de clave cambiadas
+entre ranuras (reutiliza la comparación de `diff`, solo conteos:
+los conteos de añadidas/eliminadas/cambiadas/con cambio de tipo por
+par están en la lista `pairs` del JSON, y una ranura que no se puede
+analizar muestra `-` / `null`). Nunca se imprimen valores del
+guardado; el número de versión es metadato y se muestra. No se
+modifica ni restaura nada. El código de salida coincide con
+`triage`: 1 cuando ninguna ranura es `viable`. Como se compara cada
+par, `--max-files` vale `100` por defecto en `report`. Las opciones
+son las de `triage`: `--schema`, `--format text|json|html`, las
+opciones de escaneo de directorios y `--config` (claves: las
+comunes, `schema` y las de escaneo de directorios).
 
 ### `diff`
 
@@ -210,7 +268,7 @@ renombrada aparece como una eliminación más una adición.
 
 ### Escaneo de directorios
 
-`check` y `triage` aceptan directorios como rutas posicionales y
+`check`, `triage` y `report` aceptan directorios como rutas posicionales y
 los escanean recursivamente; se pueden mezclar archivos y
 directorios, sin necesidad de una opción `--recursive`. `migrate`
 sigue tomando un solo archivo. Los candidatos descubiertos son
@@ -233,7 +291,7 @@ escaneado (por ejemplo `cache/**`); no se admiten patrones de
 negación. El orden de descubrimiento es determinista, los
 duplicados entre entradas solapadas se eliminan y los límites
 abortan antes de analizar en vez de truncar: `--max-files` (por
-defecto `10000` en `check`, `1000` en `triage`) y
+defecto `10000` en `check`, `1000` en `triage`, `100` en `report`) y
 `--max-total-mb` (por defecto `512`, solo archivos descubiertos).
 Un directorio sin candidatos, un subdirectorio ilegible, más de
 64 niveles de anidación o un ciclo de directorios es un error de
@@ -312,13 +370,15 @@ triage no se ven afectados.
 
 ### Informes HTML
 
-`check --format html` y `triage --format html` imprimen un único
+`check --format html`, `triage --format html` y
+`report --format html` imprimen un único
 informe HTML autocontenido en la salida estándar; redirígelo a un
 archivo para guardarlo o compartirlo:
 
 ```bash
 godot-save-doctor check save.json save.json.bak --format html > report.html
 godot-save-doctor triage save.json save.json.bak --format html > report.html
+godot-save-doctor report saves/ --format html > report.html
 ```
 
 El informe no tiene JavaScript ni recursos externos (solo CSS en
@@ -332,19 +392,19 @@ de comandos, así que revísalas antes de compartir un informe.
 
 ### Archivo de configuración
 
-`check`, `migrate`, `triage` y `diff` aceptan `--config FILE`, un objeto
+`check`, `migrate`, `triage`, `report` y `diff` aceptan `--config FILE`, un objeto
 JSON con ajustes. Las opciones de la línea de comandos ganan sobre
 los valores de configuración. Las rutas relativas de la configuración
 se resuelven contra la carpeta del archivo de configuración, no contra
 la carpeta de trabajo. Las claves desconocidas, las que no pertenecen
 al comando y los tipos incorrectos son errores de uso (código 2). Las
-acciones de escritura (`--output`, `--force`, `--write-baseline`) y
-`--show-values` de `diff` son solo de línea de comandos y no pueden
+acciones de escritura (`--output`, `--force`, `--write-baseline`),
+`--show-values` de `diff` y las opciones `check --watch` son solo de línea de comandos y no pueden
 fijarse en la configuración.
 
 Claves: comunes `input_format`, `format`, `checksum`, `max_file_mb`,
 `project_root`; `check` añade `schema`, `fail_on`, `baseline`;
-`triage` añade `schema`; `migrate` añade `rules` (así `--rules`
+`triage` y `report` añaden `schema`; `migrate` añade `rules`, `schema`, `to_version` (así `--rules`
 puede omitirse si la configuración lo aporta); `diff` añade
 `input_format_old`, `input_format_new`, `ignore` (lista de rutas),
 `max_changes`, `stat`, `exit_zero`, `strict_number_types` y
@@ -416,14 +476,14 @@ salida según las convenciones de tu shell.
 
 | Código | Significado |
 | --- | --- |
-| 0 | Sin hallazgos en o por encima de la severidad `--fail-on` (en `triage`: al menos un candidato `viable`; en `diff`: sin diferencias) |
-| 1 | Hallazgos en o por encima de la severidad `--fail-on`; en `triage`, ningún candidato `viable`; en `migrate`, versión no coincidente; en `diff`, diferencias o un archivo que no se pudo analizar |
+| 0 | Sin hallazgos en o por encima de la severidad `--fail-on` (en `triage`/`report`: al menos un candidato/ranura `viable`; en `diff`: sin diferencias, o con diferencias si se usa `--exit-zero`; en `check --watch`: detenido con Ctrl-C) |
+| 1 | Hallazgos en o por encima de la severidad `--fail-on`; en `triage`/`report`, ningún candidato/ranura `viable`; en `migrate`, versión no coincidente o interrupción por validación de esquema antes de escribir; en `diff`, diferencias o un archivo que no se pudo analizar |
 | 2 | Error de uso o de E/S, incluido un archivo de entrada inexistente |
 
 ## Qué comprueba
 
-Los hallazgos llevan un código de comprobación (`GSD001`–`GSD038`,
-tabla siguiente; en 0.2.1 la tabla aún puede cambiar) y una severidad
+Los hallazgos llevan un código de comprobación (`GSD001`–`GSD041`,
+tabla siguiente; en 0.3.0 la tabla aún puede cambiar) y una severidad
 `error`, `warning` o `info`. Las categorías incluyen:
 
 - Archivos vacíos, contenido binario / bytes NUL, UTF-8 no válido, un
@@ -488,11 +548,15 @@ duplicadas y propiedades `.tres` duplicadas).
 | `GSD036` | warning | archivo de suma con formato incorrecto; no verificado |
 | `GSD037` | warning | archivo de suma ilegible o demasiado grande; no verificado |
 | `GSD038` | info | entradas de línea base obsoletas sin hallazgo coincidente; regenere la línea base |
+| `GSD039` | warning | discrepancia entre el formato `.tres` y el estilo de id (p. ej. id de texto o `uid` en `format=2`, id entero en `format=3`) |
+| `GSD040` | error | cabecera `.res` dañada (magic incorrecto, truncada, longitud de cadena implausible o aritmética de tamaños `RSCC` incorrecta) |
+| `GSD041` | warning | cabecera `.res` fuera del rango conocido (motor/formato binario más nuevo o flags de cabecera desconocidos) |
 
 Con `--format json`, el informe es un único objeto JSON:
 `{tool, version, command, files: [{path, format, ok,
 checksum: {status, sidecars: [{file, algorithm, status}]},
-findings: [{code, severity, message, line?, key?}], suppressed: [...]}],
+findings: [{code, severity, message, line?, key?}], suppressed: [...],
+binary_resource?: {container, header_ok, ...}}],
 summary: {files, errors, warnings, infos, suppressed}}`.
 
 ## Formato del esquema
@@ -539,7 +603,12 @@ esperas:
 - Restricciones de campo: los números aceptan `min`/`max`; las cadenas,
   `min_length`/`max_length` y `pattern` (una expresión regular que el
   valor debe cumplir); las listas, `min_items`/`max_items`; cualquier
-  campo puede usar `enum`.
+  campo puede usar `enum`. Un `pattern` tiene un máximo de 512
+  caracteres y límites de repetición de hasta 10000, y las formas
+  propensas a un retroceso catastrófico (cuantificadores anidados
+  como `(a+)+`, alternancias cuantificadas ambiguas como
+  `(a|aa)+`) se rechazan como error de uso del esquema (código de
+  salida 2) en lugar de ejecutarse.
 - `unknown_keys` acepta `"warn"` (advertencia), `"error"` o `"ignore"`
   (el valor por defecto si se omite). Junto con `known_keys` reporta las
   claves de nivel superior que no están en la lista conocida.
@@ -601,12 +670,16 @@ regresión para fixtures de guardado y reglas de migración.
 - Solo formatos de texto (JSON, ConfigFile `.cfg`, `.tres`). Los
   guardados binarios (`.res`, la serialización Variant binaria de Godot,
   guardados cifrados) se reportan como no soportados; no se analizan ni
-  se convierten.
+  se convierten. En un `.res` nombrado explícitamente solo se
+  ejecuta el diagnóstico acotado de cabecera descrito arriba; una
+  cabecera sana no significa que el cuerpo esté intacto.
 - `triage` ordena candidatos; no repara un archivo dañado ni fusiona
   datos de varios archivos.
 - Los archivos de esquema y reglas describen la estructura de guardado
-  de tu juego; la herramienta no puede inferirlos de un archivo de
-  guardado.
+  de tu juego. `init-schema --from` puede inferir un borrador de
+  esquema desde guardados de muestra correctos (revísalo antes de
+  usarlo), pero las reglas de migración no pueden inferirse de un
+  archivo de guardado.
 - Un archivo que supera todas las comprobaciones puede seguir siendo
   semánticamente incorrecto para tu juego (por ejemplo, un número válido
   en un estado de juego imposible). El esquema reduce este riesgo, pero
