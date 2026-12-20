@@ -5160,6 +5160,451 @@ class TestReport(DoctorTestCase):
 
 
 
+class TestCloudCheck(DoctorTestCase):
+    def cloud_json(self, *args):
+        proc = run_cli("cloud-check", "--format", "json", *args)
+        return proc, json.loads(proc.stdout)
+
+    def pair(self, report, rel):
+        for item in report["pairs"]:
+            if item["relative_path"] == rel:
+                return item
+        self.fail("no pair %r in %r" % (rel, report["pairs"]))
+
+    def set_mtime(self, path, when):
+        os.utime(path, (when, when))
+
+    def test_identical_folders_exit_0_including_binary(self):
+        secret = dict(VALID_SAVE)
+        secret["player"] = {"name": "SECRET-NAME-XYZ", "hp": 80}
+        self.write_json("local/save.json", secret)
+        self.write_json("cloud/save.json", secret)
+        self.write("local/sub/blob.bin", b"\x00\x01\x02")
+        self.write("cloud/sub/blob.bin", b"\x00\x01\x02")
+        digest = hashlib.sha256(
+            (self.dir / "local/save.json").read_bytes()).hexdigest()
+        proc, report = self.cloud_json(self.dir / "local",
+                                       self.dir / "cloud")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(report["command"], "cloud-check")
+        self.assertEqual(report["summary"]["pairs"], 2)
+        self.assertEqual(report["summary"]["identical"], 2)
+        self.assertEqual(report["summary"]["conflicts"], 0)
+        self.assertEqual(report["summary"]["overall_safer_side"],
+                         "either")
+        self.assertEqual(report["summary"]["unsupported"], 2)
+        save = self.pair(report, "save.json")
+        self.assertTrue(save["hash_equal"])
+        self.assertEqual(save["safer_side"], "either")
+        self.assertEqual(save["local"]["version"], 2)
+        self.assertTrue(save["local"]["valid"])
+        blob = self.pair(report, "sub/blob.bin")
+        self.assertEqual(blob["local"]["parse_status"], "unsupported")
+        self.assertFalse(blob["local"]["valid"])
+        self.assertNotIn("SECRET-NAME-XYZ", proc.stdout)
+        self.assertNotIn(digest, proc.stdout)
+
+    def test_differing_newer_cloud_schema_and_overwrite_counts(self):
+        local = self.write_json("local/save.json", VALID_SAVE)
+        changed = json.loads(json.dumps(VALID_SAVE))
+        changed["coins"] = 999
+        changed["extra_key"] = True
+        cloud = self.write_json("cloud/save.json", changed)
+        schema = self.write_json("schema.json", SCHEMA)
+        self.set_mtime(local, 1700000000)
+        self.set_mtime(cloud, 1700003600)
+        before = (hashlib.sha256(local.read_bytes()).hexdigest(),
+                  hashlib.sha256(cloud.read_bytes()).hexdigest(),
+                  local.stat().st_mtime, cloud.stat().st_mtime)
+        proc, report = self.cloud_json(
+            self.dir / "local", self.dir / "cloud",
+            "--schema", schema)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        pair = self.pair(report, "save.json")
+        self.assertEqual(pair["status"], "differs")
+        self.assertFalse(pair["hash_equal"])
+        self.assertEqual(pair["newer_side"], "cloud")
+        self.assertEqual(pair["mtime_delta_seconds"], 3600)
+        self.assertEqual(pair["safer_side"], "cloud")
+        self.assertTrue(pair["local"]["schema_pass"])
+        # extra_key is an unknown-key warning, not an error.
+        self.assertTrue(pair["cloud"]["schema_pass"])
+        self.assertEqual(pair["diff_counts"]["added"], 1)
+        self.assertEqual(pair["diff_counts"]["changed"], 1)
+        self.assertEqual(
+            pair["keep_local_overwrites"]["key_paths"], 2)
+        self.assertEqual(
+            pair["keep_local_overwrites"]["only_in_other"], 1)
+        self.assertEqual(
+            pair["keep_cloud_overwrites"]["key_paths"], 1)
+        self.assertEqual(report["summary"]["overall_safer_side"],
+                         "cloud")
+        self.assertNotIn("Ada", proc.stdout)
+        after = (hashlib.sha256(local.read_bytes()).hexdigest(),
+                 hashlib.sha256(cloud.read_bytes()).hexdigest(),
+                 local.stat().st_mtime, cloud.stat().st_mtime)
+        self.assertEqual(before, after)
+        proc = run_cli("cloud-check", self.dir / "local",
+                       self.dir / "cloud")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("nothing is synced", proc.stdout)
+        self.assertIn("warning: keeping local overwrites 2 key "
+                      "path(s)", proc.stdout)
+        self.assertNotIn("Ada", proc.stdout)
+
+    def test_newer_corrupt_loses_to_older_valid(self):
+        local = self.write_json("local/save.json", VALID_SAVE)
+        cloud = self.write("cloud/save.json", '{"version": 2,')
+        self.set_mtime(local, 1700000000)
+        self.set_mtime(cloud, 1700007200)
+        proc, report = self.cloud_json(self.dir / "local",
+                                       self.dir / "cloud")
+        self.assertEqual(proc.returncode, 1)
+        pair = self.pair(report, "save.json")
+        self.assertEqual(pair["newer_side"], "cloud")
+        self.assertEqual(pair["cloud"]["parse_status"], "failed")
+        self.assertEqual(pair["safer_side"], "local")
+        self.assertTrue(any("recency does not outweigh" in reason
+                            for reason in pair["reasons"]))
+        self.assertTrue(pair["keep_local_overwrites"]["whole_file"])
+        self.assertIsNone(pair["diff_counts"])
+
+    def test_version_and_mtime_conflict_is_unclear(self):
+        local = self.write_json(
+            "local/save.json", dict(VALID_SAVE, version=3))
+        cloud = self.write_json("cloud/save.json", VALID_SAVE)
+        self.set_mtime(local, 1700000000)
+        self.set_mtime(cloud, 1700003600)
+        proc, report = self.cloud_json(self.dir / "local",
+                                       self.dir / "cloud")
+        self.assertEqual(proc.returncode, 1)
+        pair = self.pair(report, "save.json")
+        self.assertEqual(pair["version_delta"], -1)
+        self.assertEqual(pair["safer_side"], "unclear")
+        self.assertEqual(report["summary"]["overall_safer_side"],
+                         "unclear")
+
+    def test_one_sided_files_are_unclear_and_whole_file_risk(self):
+        self.write_json("local/only_local.json", VALID_SAVE)
+        self.write_json("cloud/only_cloud.json", VALID_SAVE)
+        self.write_json("local/save.json", VALID_SAVE)
+        self.write_json("cloud/save.json", VALID_SAVE)
+        proc, report = self.cloud_json(self.dir / "local",
+                                       self.dir / "cloud")
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(report["summary"]["local_only"], 1)
+        self.assertEqual(report["summary"]["cloud_only"], 1)
+        local_pair = self.pair(report, "only_local.json")
+        self.assertEqual(local_pair["safer_side"], "unclear")
+        self.assertIsNone(local_pair["cloud"])
+        self.assertTrue(
+            local_pair["keep_cloud_overwrites"]["whole_file"])
+        self.assertTrue(any("deleted on purpose" in reason
+                            for reason in local_pair["reasons"]))
+        cloud_pair = self.pair(report, "only_cloud.json")
+        self.assertTrue(
+            cloud_pair["keep_local_overwrites"]["whole_file"])
+        self.assertEqual(report["summary"]["overall_safer_side"],
+                         "unclear")
+
+    def test_identical_corrupt_copies_still_exit_1(self):
+        self.write("local/save.json", "not json SECRET")
+        self.write("cloud/save.json", "not json SECRET")
+        proc, report = self.cloud_json(self.dir / "local",
+                                       self.dir / "cloud")
+        self.assertEqual(proc.returncode, 1)
+        pair = self.pair(report, "save.json")
+        self.assertEqual(pair["status"], "identical")
+        self.assertEqual(pair["safer_side"], "either")
+        self.assertGreater(report["summary"]["errors"], 0)
+        self.assertEqual(report["summary"]["overall_safer_side"],
+                         "unclear")
+        self.assertNotIn("SECRET", proc.stdout)
+
+    def test_schema_failure_and_schema_inside_folder_excluded(self):
+        self.write_json("local/save.json", VALID_SAVE)
+        bad = json.loads(json.dumps(VALID_SAVE))
+        bad["player"]["hp"] = -5
+        self.write_json("cloud/save.json", bad)
+        schema = self.write_json("local/schema.json", SCHEMA)
+        proc, report = self.cloud_json(
+            self.dir / "local", self.dir / "cloud",
+            "--schema", schema)
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertEqual([p["relative_path"] for p in report["pairs"]],
+                         ["save.json"])
+        self.assertEqual(report["summary"]["protected_skipped"], 1)
+        pair = report["pairs"][0]
+        self.assertFalse(pair["cloud"]["schema_pass"])
+        self.assertGreater(pair["cloud"]["schema_errors"], 0)
+        self.assertEqual(pair["safer_side"], "local")
+
+    def test_checksum_mismatch_makes_side_invalid(self):
+        local = self.write_json("local/save.json", VALID_SAVE)
+        self.write_json("cloud/save.json",
+                        dict(VALID_SAVE, coins=1))
+        digest = hashlib.sha256(local.read_bytes()).hexdigest()
+        for side in ("local", "cloud"):
+            self.write("%s/save.json.sha256" % side,
+                       "%s  save.json\n" % digest)
+        proc, report = self.cloud_json(self.dir / "local",
+                                       self.dir / "cloud")
+        self.assertEqual(proc.returncode, 1)
+        pair = self.pair(report, "save.json")
+        self.assertEqual(pair["local"]["checksum"]["status"], "match")
+        self.assertEqual(pair["cloud"]["checksum"]["status"],
+                         "mismatch")
+        self.assertEqual(pair["safer_side"], "local")
+        self.assertEqual(
+            self.pair(report, "save.json.sha256")["status"],
+            "identical")
+        self.assertNotIn(digest, proc.stdout)
+
+    def test_single_file_pair_and_empty_folders(self):
+        local = self.write_json("a.json", VALID_SAVE)
+        cloud = self.write_json("b.json", dict(VALID_SAVE, coins=2))
+        self.set_mtime(local, 1700000000)
+        self.set_mtime(cloud, 1700003600)
+        proc, report = self.cloud_json(local, cloud)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(len(report["pairs"]), 1)
+        self.assertEqual(report["pairs"][0]["relative_path"], "a.json")
+        self.assertEqual(report["pairs"][0]["safer_side"], "cloud")
+        same = self.write_json("c.json", VALID_SAVE)
+        proc, report = self.cloud_json(local, same)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        (self.dir / "empty_local").mkdir()
+        (self.dir / "empty_cloud").mkdir()
+        proc, report = self.cloud_json(self.dir / "empty_local",
+                                       self.dir / "empty_cloud")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertEqual(report["summary"]["pairs"], 0)
+        self.write_json("empty_cloud/save.json", VALID_SAVE)
+        proc, report = self.cloud_json(self.dir / "empty_local",
+                                       self.dir / "empty_cloud")
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(report["summary"]["cloud_only"], 1)
+
+    def test_usage_errors(self):
+        self.write_json("local/save.json", VALID_SAVE)
+        (self.dir / "cloud").mkdir()
+        file_path = self.write_json("single.json", VALID_SAVE)
+        cases = [
+            (self.dir / "local", file_path),
+            (self.dir / "local", self.dir / "local"),
+            (self.dir / "local", self.dir / "local" / "inner"),
+            (self.dir / "missing", self.dir / "cloud"),
+            (self.dir / "local", self.dir / "cloud",
+             "--max-files", "0"),
+            (self.dir / "local", self.dir / "cloud",
+             "--exclude", "!save.json"),
+            (self.dir / "local", self.dir / "cloud",
+             "--format", "github"),
+        ]
+        (self.dir / "local" / "inner").mkdir()
+        for args in cases:
+            proc = run_cli("cloud-check", *args)
+            self.assertEqual(proc.returncode, 2, args)
+        proc = run_cli("cloud-check", self.dir / "local",
+                       self.dir / "cloud", "--max-total-mb",
+                       "0.000001")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("over the", proc.stderr)
+        # max-files counts pairs across both sides.
+        self.write_json("cloud/other.json", VALID_SAVE)
+        proc = run_cli("cloud-check", self.dir / "local",
+                       self.dir / "cloud", "--max-files", "1")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("too many files", proc.stderr)
+
+    def test_hidden_exclude_and_symlink(self):
+        self.write_json("local/save.json", VALID_SAVE)
+        self.write_json("cloud/save.json", VALID_SAVE)
+        self.write_json("local/.hidden.json", VALID_SAVE)
+        self.write_json("cloud/.hidden.json", VALID_SAVE)
+        self.write_json("local/.git/inner.json", VALID_SAVE)
+        self.write_json("cloud/.git/inner.json", VALID_SAVE)
+        self.write("local/skip.tmp", "x")
+        self.write("cloud/skip.tmp", "y")
+        proc, report = self.cloud_json(
+            self.dir / "local", self.dir / "cloud",
+            "--exclude", "*.tmp")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertEqual([p["relative_path"] for p in report["pairs"]],
+                         ["save.json"])
+        self.assertGreaterEqual(report["summary"]["hidden_skipped"],
+                                2)
+        proc, report = self.cloud_json(
+            self.dir / "local", self.dir / "cloud",
+            "--include-hidden", "--exclude", "*.tmp")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        rels = [p["relative_path"] for p in report["pairs"]]
+        self.assertIn(".hidden.json", rels)
+        self.assertNotIn(".git/inner.json", rels)
+        try:
+            os.symlink(self.dir / "local/save.json",
+                       self.dir / "local/link.json")
+            os.symlink(self.dir / "cloud/save.json",
+                       self.dir / "cloud/link.json")
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks not available")
+        proc, report = self.cloud_json(
+            self.dir / "local", self.dir / "cloud",
+            "--exclude", "*.tmp")
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        link = self.pair(report, "link.json")
+        self.assertEqual(link["local"]["kind"], "symlink")
+        self.assertEqual(link["local"]["parse_status"],
+                         "not_checked")
+        self.assertIsNone(link["hash_equal"])
+        self.assertEqual(link["status"], "differs")
+        self.assertEqual(link["safer_side"], "unclear")
+        self.assertTrue(all("not followed" in reason
+                            for reason in link["reasons"]))
+        self.assertNotIn("neither copy parses cleanly",
+                         " ".join(link["reasons"]))
+
+    def test_symlink_vs_regular_file_is_unclear(self):
+        # A symlink is recorded but never followed, so the regular
+        # file opposite it must not win as "the only copy that
+        # parses": the link target was not checked at all.
+        local_a = self.write_json("local/a.json", VALID_SAVE)
+        cloud_b = self.write_json("cloud/b.json", VALID_SAVE)
+        self.write("local/c.json", '{"version": 2,')
+        targets = {}
+        for name in ("a", "b", "c"):
+            targets[name] = self.write_json(
+                "target-%s.json" % name,
+                dict(VALID_SAVE, coins=999))
+        try:
+            os.symlink(targets["a"], self.dir / "cloud/a.json")
+            os.symlink(targets["b"], self.dir / "local/b.json")
+            os.symlink(targets["c"], self.dir / "cloud/c.json")
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks not available")
+        # The links are newer than the regular files; recency must
+        # not turn into a claim about errors the link does not have.
+        self.set_mtime(local_a, 1700000000)
+        self.set_mtime(cloud_b, 1700000000)
+        proc, report = self.cloud_json(self.dir / "local",
+                                       self.dir / "cloud")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertEqual(report["summary"]["overall_safer_side"],
+                         "unclear")
+        for rel, link_side in (("a.json", "cloud"),
+                               ("b.json", "local"),
+                               ("c.json", "cloud")):
+            pair = self.pair(report, rel)
+            self.assertEqual(pair["status"], "differs", rel)
+            self.assertIsNone(pair["hash_equal"], rel)
+            self.assertEqual(pair[link_side]["kind"], "symlink", rel)
+            self.assertEqual(pair[link_side]["parse_status"],
+                             "not_checked", rel)
+            self.assertEqual(pair[link_side]["errors"], 0, rel)
+            self.assertEqual(pair["safer_side"], "unclear", rel)
+            reasons = " ".join(pair["reasons"])
+            self.assertIn("not followed", reasons, rel)
+            self.assertIn("target contents were not checked",
+                          reasons, rel)
+            self.assertNotIn("only the", reasons, rel)
+            self.assertNotIn("its errors", reasons, rel)
+            self.assertNotIn("neither copy parses cleanly",
+                             reasons, rel)
+
+    def test_non_regular_vs_regular_file_is_unclear(self):
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("FIFOs not available")
+        self.write_json("local/save.json", VALID_SAVE)
+        (self.dir / "cloud").mkdir()
+        try:
+            os.mkfifo(self.dir / "cloud/save.json")
+        except (OSError, NotImplementedError):
+            self.skipTest("FIFOs not available")
+        proc, report = self.cloud_json(self.dir / "local",
+                                       self.dir / "cloud")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        pair = self.pair(report, "save.json")
+        self.assertEqual(pair["cloud"]["kind"], "other")
+        self.assertEqual(pair["cloud"]["parse_status"],
+                         "not_checked")
+        self.assertEqual(pair["safer_side"], "unclear")
+        self.assertEqual(report["summary"]["overall_safer_side"],
+                         "unclear")
+        reasons = " ".join(pair["reasons"])
+        self.assertIn("not a regular file", reasons)
+        self.assertIn("not read", reasons)
+        self.assertNotIn("only the", reasons)
+        self.assertNotIn("its errors", reasons)
+
+    def test_case_variant_paths_flagged(self):
+        self.write_json("local/Save.json", VALID_SAVE)
+        self.write_json("cloud/save.json", VALID_SAVE)
+        proc, report = self.cloud_json(self.dir / "local",
+                                       self.dir / "cloud")
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(report["summary"]["pairs"], 2)
+        for pair in report["pairs"]:
+            self.assertTrue(pair["case_variant"], pair)
+            self.assertTrue(any("letter case" in reason
+                                for reason in pair["reasons"]))
+
+    def test_cfg_tres_versions(self):
+        self.write("local/settings.cfg", VALID_CFG)
+        self.write("cloud/settings.cfg", VALID_CFG)
+        self.write("local/player.tres", VALID_TRES)
+        self.write("cloud/player.tres",
+                   VALID_TRES.replace("hp = 80", "hp = 81"))
+        proc, report = self.cloud_json(self.dir / "local",
+                                       self.dir / "cloud")
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(
+            self.pair(report, "settings.cfg")["local"]["version"], 2)
+        tres = self.pair(report, "player.tres")
+        self.assertEqual(tres["local"]["version"], 2)
+        self.assertEqual(tres["diff_counts"]["changed"], 1)
+        self.assertNotIn("Ada", proc.stdout)
+
+    def test_config_keys(self):
+        self.write_json("local/save.json", VALID_SAVE)
+        self.write_json("cloud/save.json", VALID_SAVE)
+        schema = self.write_json("schema.json", SCHEMA)
+        config = self.write_json("config.json", {
+            "format": "json", "schema": "schema.json",
+            "max_files": 10})
+        proc = run_cli("cloud-check", self.dir / "local",
+                       self.dir / "cloud", "--config", config)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertTrue(report["pairs"][0]["local"]["schema_pass"])
+        bad = self.write_json("bad-config.json", {"top": 3})
+        proc = run_cli("cloud-check", self.dir / "local",
+                       self.dir / "cloud", "--config", bad)
+        self.assertEqual(proc.returncode, 2)
+
+    def test_html_and_completion(self):
+        self.write_json("local/save<script>.json", VALID_SAVE)
+        self.write_json("cloud/save<script>.json",
+                        dict(VALID_SAVE, coins=1))
+        proc = run_cli("cloud-check", self.dir / "local",
+                       self.dir / "cloud", "--format", "html")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("cloud conflict report", proc.stdout)
+        self.assertIn("&lt;script&gt;", proc.stdout)
+        self.assertNotIn("<script>", proc.stdout)
+        self.assertNotIn("http://", proc.stdout)
+        self.assertNotIn("https://", proc.stdout)
+        self.assertNotIn("Ada", proc.stdout)
+        for shell in ("bash", "zsh", "fish"):
+            proc = run_cli("completion", shell)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("cloud-check", proc.stdout, shell)
+        proc = run_cli("completion", "fish")
+        fmt_lines = [line for line in proc.stdout.splitlines()
+                     if "cloud-check" in line and "-l format" in line]
+        self.assertTrue(any("-a 'text json html'" in line
+                            for line in fmt_lines))
+
+
 class TestWatch(DoctorTestCase):
     """check --watch: poll, debounce, re-run on change."""
 
@@ -5509,5 +5954,460 @@ elif _mode == "replace":
              if "godot-save-doctor-migrate" in p.name], [])
 
 
+class TestMigrateBatch(DoctorTestCase):
+    CHAIN = {
+        "version_path": "version",
+        "steps": [
+            {"from": 1, "to": 2, "operations": [
+                {"op": "rename", "from": "gold", "to": "coins"}]},
+            {"from": 2, "to": 3, "operations": [
+                {"op": "set_default", "path": "level", "value": 1}]},
+        ],
+    }
+
+    def test_directory_preview_mixed_results(self):
+        self.write_json("saves/a.json",
+                        {"version": 1, "gold": 5, "secret": "SENTINEL"})
+        self.write_json("saves/b.json", {"version": 2, "coins": 5})
+        self.write_json("saves/c.json", {"version": 9})
+        self.write("saves/bad.json", "not json")
+        rules = self.write_json("rules.json", self.CHAIN)
+        before = {p.name: p.read_bytes()
+                  for p in (self.dir / "saves").iterdir()}
+        proc = run_cli("migrate-batch", self.dir / "saves",
+                       "--rules", rules)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("2 ok, 2 failed", proc.stdout)
+        self.assertIn("preview only, nothing written", proc.stdout)
+        self.assertNotIn("SENTINEL", proc.stdout)
+        after = {p.name: p.read_bytes()
+                 for p in (self.dir / "saves").iterdir()}
+        self.assertEqual(before, after)
+
+    def test_json_all_ok_exit_zero(self):
+        a = self.write_json("a.json", {"version": 1, "gold": 5})
+        b = self.write_json("b.json", {"version": 3, "coins": 5})
+        rules = self.write_json("rules.json", self.CHAIN)
+        proc = run_cli("migrate-batch", a, b, "--rules", rules,
+                       "--format", "json")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["command"], "migrate-batch")
+        self.assertTrue(report["preview"])
+        self.assertEqual(report["summary"]["ok"], 2)
+        self.assertEqual(report["files"][0]["from_version"], 1)
+        self.assertEqual(report["files"][0]["to_version"], 3)
+        self.assertGreater(report["files"][0]["applied"], 0)
+
+    def test_single_step_rules_and_to_version(self):
+        a = self.write_json("a.json", dict(V1_SAVE))
+        rules = self.write_json("rules.json", RULES)
+        proc = run_cli("migrate-batch", a, "--rules", rules,
+                       "--format", "json")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        entry = json.loads(proc.stdout)["files"][0]
+        self.assertEqual((entry["from_version"],
+                          entry["to_version"]), (1, 2))
+        proc = run_cli("migrate-batch", a, "--rules", rules,
+                       "--to-version", "3")
+        self.assertEqual(proc.returncode, 2)
+
+    def test_schema_failure_marks_file(self):
+        a = self.write_json("a.json", {"version": 1, "gold": 5})
+        rules = self.write_json("rules.json", self.CHAIN)
+        schema = self.write_json("schema.json", {
+            "fields": {"coins": {"type": "string"}}})
+        proc = run_cli("migrate-batch", a, "--rules", rules,
+                       "--schema", schema)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("FAILED", proc.stdout)
+
+    def test_rules_required_and_config(self):
+        a = self.write_json("a.json", {"version": 1, "gold": 5})
+        proc = run_cli("migrate-batch", a)
+        self.assertEqual(proc.returncode, 2)
+        self.write_json("rules.json", self.CHAIN)
+        config = self.write_json("cfg.json", {"rules": "rules.json"})
+        proc = run_cli("migrate-batch", a, "--config", config)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        bad = self.write_json("badcfg.json", {"output": "x.json"})
+        proc = run_cli("migrate-batch", a, "--config", bad)
+        self.assertEqual(proc.returncode, 2)
+
+    def test_completion_lists_command(self):
+        for shell in ("bash", "zsh", "fish"):
+            proc = run_cli("completion", shell)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("migrate-batch", proc.stdout)
+
+    def test_fixture_gate_pass(self):
+        a = self.write_json("a.json", {"version": 1, "gold": 5,
+                                       "secret": "SENTINEL"})
+        b = self.write_json("b.json", {"version": 2, "coins": 5})
+        rules = self.write_json("rules.json", self.CHAIN)
+        schema = self.write_json("schema.json", {"fields": {
+            "coins": {"type": "integer"},
+            "level": {"type": "integer"}}})
+        before = (a.read_bytes(), b.read_bytes())
+        proc = run_cli("migrate-batch", a, b, "--rules", rules,
+                       "--schema", schema, "--expect-versions", "1,2",
+                       "--determinism-check", "--format", "json")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("SENTINEL", proc.stdout)
+        report = json.loads(proc.stdout)
+        gate = report["summary"]["gate"]
+        self.assertTrue(gate["passed"])
+        self.assertEqual(gate["coverage"]["present"], [1, 2])
+        self.assertEqual(gate["coverage"]["missing"], [])
+        self.assertEqual(gate["coverage"]["by_version"],
+                         {"1": 1, "2": 1})
+        self.assertTrue(gate["determinism"]["stable"])
+        self.assertEqual(gate["determinism"]["runs"], 2)
+        self.assertEqual(gate["schema"]["passed"], 2)
+        self.assertEqual([f["schema_status"] for f in report["files"]],
+                         ["passed", "passed"])
+        self.assertEqual([f["deterministic"] for f in report["files"]],
+                         [True, True])
+        self.assertEqual(before, (a.read_bytes(), b.read_bytes()))
+
+    def test_fixture_gate_missing_coverage_fails(self):
+        a = self.write_json("a.json", {"version": 1, "gold": 5})
+        rules = self.write_json("rules.json", self.CHAIN)
+        proc = run_cli("migrate-batch", a, "--rules", rules,
+                       "--expect-versions", "1,2")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("missing [2]", proc.stdout)
+        self.assertIn("gate: FAIL", proc.stdout)
+
+    def test_fixture_gate_schema_and_unknown_version(self):
+        a = self.write_json("a.json", {"version": 1, "gold": 5})
+        bad = self.write("bad.json", "not json")
+        rules = self.write_json("rules.json", self.CHAIN)
+        schema = self.write_json("schema.json", {"fields": {
+            "coins": {"type": "string"}}})
+        proc = run_cli("migrate-batch", a, bad, "--rules", rules,
+                       "--schema", schema, "--determinism-check",
+                       "--format", "json")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        gate = json.loads(proc.stdout)["summary"]["gate"]
+        self.assertFalse(gate["passed"])
+        self.assertEqual(gate["schema"]["failed"], 1)
+        self.assertEqual(gate["schema"]["not_checked"], 1)
+        self.assertEqual(gate["coverage"]["unknown_version"], 1)
+        self.assertTrue(gate["determinism"]["stable"])
+
+    def test_fixture_gate_config_and_bad_values(self):
+        a = self.write_json("a.json", {"version": 1, "gold": 5})
+        self.write_json("rules.json", self.CHAIN)
+        config = self.write_json("cfg.json", {
+            "rules": "rules.json", "expect_versions": [1],
+            "determinism_check": True})
+        proc = run_cli("migrate-batch", a, "--config", config)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("gate: PASS", proc.stdout)
+        bad = self.write_json("badcfg.json", {
+            "rules": "rules.json", "expect_versions": ["1"]})
+        proc = run_cli("migrate-batch", a, "--config", bad)
+        self.assertEqual(proc.returncode, 2)
+        rules = self.dir / "rules.json"
+        proc = run_cli("migrate-batch", a, "--rules", rules,
+                       "--expect-versions", "1,,2")
+        self.assertEqual(proc.returncode, 2)
+        for shell in ("bash", "zsh", "fish"):
+            proc = run_cli("completion", shell)
+            self.assertIn("expect-versions", proc.stdout)
+            self.assertIn("determinism-check", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestFromNative(DoctorTestCase):
+    DOC = {"type": "Dictionary", "args": [
+        "s:version", 2,
+        "s:pos", {"type": "Vector2", "args": [1.5, 2.5]},
+        "s:name", "s:SENTINEL_NAME",
+        "s:items", {"type": "Array", "args": [
+            {"type": "Vector2i", "args": [3, 4]}]},
+    ]}
+
+    def test_schema_variant_and_fields(self):
+        save = self.write_json("save.json", self.DOC)
+        schema = self.write_json("schema.json", {
+            "root_type": "object",
+            "version": {"path": "version", "expected": 2},
+            "fields": {
+                "pos": {"type": "variant", "variant": "Vector2"},
+                "name": {"type": "string"},
+                "items": {"type": "array", "items": {
+                    "type": "variant", "variant": "Vector2i"}},
+            }})
+        result = run_cli("check", "--schema", str(schema), str(save))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("SENTINEL_NAME", result.stdout)
+
+    def test_malformed_wrapper_gsd042(self):
+        bad = {"type": "Dictionary", "args": [
+            "s:pos", {"type": "Vector2", "args": [1]},
+            "s:evil", {"type": "Object", "args": []}]}
+        save = self.write_json("save.json", bad)
+        result = run_cli("check", str(save))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("GSD042", result.stdout)
+
+    def test_plain_json_not_rewritten(self):
+        save = self.write_json("save.json",
+                               {"type": "Vector2", "args": [1, 2],
+                                "extra": True})
+        schema = self.write_json("schema.json", {"fields": {
+            "type": {"type": "string"},
+            "args": {"type": "array"}}})
+        result = run_cli("check", "--schema", str(schema), str(save))
+        self.assertEqual(result.returncode, 0, result.stdout)
+
+    def test_diff_variant_type_change(self):
+        old = self.write_json("old.json", self.DOC)
+        new_doc = json.loads(json.dumps(self.DOC))
+        new_doc["args"][3] = {"type": "Vector3", "args": [1.5, 2.5, 0]}
+        new = self.write_json("new.json", new_doc)
+        result = run_cli("diff", str(old), str(new))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("pos", result.stdout)
+        self.assertIn("type-changed", result.stdout)
+        self.assertNotIn("SENTINEL_NAME", result.stdout)
+
+    def test_migrate_reencodes_wrapper(self):
+        doc = {"type": "Dictionary", "args": [
+            "s:version", 1,
+            "s:pos", {"type": "Vector2", "args": [1, 2]}]}
+        save = self.write_json("save.json", doc)
+        rules = self.write_json("rules.json", {
+            "from_version": 1, "to_version": 2,
+            "version_path": "version",
+            "operations": [{"op": "set_default", "path": "coins",
+                            "value": 0}]})
+        out = self.dir / "out.json"
+        result = run_cli("migrate", "--rules", str(rules),
+                         "--output", str(out), str(save))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        written = json.loads(out.read_text())
+        self.assertEqual(written["type"], "Dictionary")
+        self.assertIn({"type": "Vector2", "args": [1, 2]},
+                      written["args"])
+
+
+class TestStoreVar(DoctorTestCase):
+    # Synthetic Godot 4 store_var frames: u32 frame length + one
+    # Variant packet (header u32: type byte + flags << 16).
+    @staticmethod
+    def pkt(type_id, payload=b"", flags=0):
+        return struct.pack("<I", type_id | (flags << 16)) + payload
+
+    @staticmethod
+    def text(value):
+        raw = value.encode("utf-8")
+        return struct.pack("<I", len(raw)) + raw \
+            + b"\0" * (-len(raw) % 4)
+
+    @classmethod
+    def frame(cls, packet):
+        return struct.pack("<I", len(packet)) + packet
+
+    @classmethod
+    def string(cls, value):
+        return cls.pkt(4, cls.text(value))
+
+    @classmethod
+    def integer(cls, value):
+        return cls.pkt(2, struct.pack("<i", value))
+
+    @classmethod
+    def dictionary(cls, pairs, flags=0, typed=b""):
+        return cls.pkt(
+            27, typed + struct.pack("<I", len(pairs))
+            + b"".join(key + value for key, value in pairs),
+            flags=flags)
+
+    def save(self, *packets, name="save.bin"):
+        return self.write(
+            name, b"".join(self.frame(packet) for packet in packets))
+
+    def check_store(self, path, *extra):
+        return run_cli("check", "--input-format", "store-var",
+                       *extra, str(path))
+
+    def test_dictionary_schema_and_no_value_leak(self):
+        save = self.save(self.dictionary([
+            (self.string("version"), self.integer(2)),
+            (self.string("name"), self.string("SENTINEL_NAME")),
+            (self.string("pos"),
+             self.pkt(5, struct.pack("<2f", 1.5, 2.5))),
+            (self.string("items"), self.pkt(
+                28, struct.pack("<I", 2) + self.integer(3)
+                + self.string("SENTINEL_ITEM"))),
+        ]))
+        schema = self.write_json("schema.json", {
+            "root_type": "object",
+            "version": {"path": "version", "expected": 2},
+            "fields": {
+                "name": {"type": "string"},
+                "pos": {"type": "variant", "variant": "Vector2"},
+                "items": {"type": "array"},
+            }})
+        proc = self.check_store(save, "--schema", str(schema))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("[store-var] OK", proc.stdout)
+        self.assertIn("root Dictionary", proc.stdout)
+        self.assertNotIn("SENTINEL", proc.stdout)
+        proc = run_cli("check", "--format", "json",
+                       "--input-format", "store-var", str(save))
+        report = json.loads(proc.stdout)
+        meta = report["files"][0]["store_var"]
+        self.assertEqual(meta["frames"], 1)
+        self.assertEqual(meta["root_types"], ["Dictionary"])
+        self.assertNotIn("SENTINEL", proc.stdout)
+
+    def test_explicit_only_and_other_commands_refuse(self):
+        save = self.save(self.dictionary([]))
+        proc = run_cli("check", str(save))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("GSD006", proc.stdout)
+        for command in ("triage", "report", "migrate-batch"):
+            proc = run_cli(command, "--input-format", "store-var",
+                           str(save))
+            self.assertEqual(proc.returncode, 2, command)
+        # A directory is never scanned for store_var frames.
+        proc = self.check_store(self.dir)
+        self.assertEqual(proc.returncode, 2)
+
+    def test_config_check_only(self):
+        save = self.save(self.dictionary([]))
+        config = self.write_json(
+            "config.json", {"input_format": "store-var"})
+        proc = run_cli("check", "--config", str(config), str(save))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        proc = run_cli("triage", "--config", str(config), str(save))
+        self.assertEqual(proc.returncode, 2)
+
+    def test_multiple_frames_and_nil_root(self):
+        save = self.save(self.pkt(0), self.integer(7))
+        proc = run_cli("check", "--format", "json",
+                       "--input-format", "store-var", str(save))
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        meta = json.loads(proc.stdout)["files"][0]["store_var"]
+        self.assertEqual(meta["frames"], 2)
+        self.assertEqual(meta["root_types"], ["Nil", "int"])
+
+    def test_all_type_families_decode(self):
+        packets = [
+            self.pkt(1, struct.pack("<I", 1)),
+            self.pkt(2, struct.pack("<q", -5), flags=1),
+            self.pkt(3, struct.pack("<d", 1.25), flags=1),
+            self.pkt(6, struct.pack("<2i", 1, 2)),
+            self.pkt(11, struct.pack("<6d", *range(6)), flags=1),
+            self.pkt(19, struct.pack("<16f", *range(16))),
+            self.pkt(20, struct.pack("<4f", 1, 0, 0, 1)),
+            self.pkt(21, self.text("SENTINEL_NAME")),
+            self.pkt(22, struct.pack("<III", 0x80000001, 1, 1)
+                     + self.text("Player") + self.text("hp")),
+            self.pkt(29, struct.pack("<I", 3) + b"abc\0"),
+            self.pkt(30, struct.pack("<I2i", 2, 1, 2)),
+            self.pkt(31, struct.pack("<Iq", 1, 9)),
+            self.pkt(32, struct.pack("<If", 1, 0.5)),
+            self.pkt(33, struct.pack("<Id", 1, 0.5)),
+            self.pkt(34, struct.pack("<I", 1)
+                     + self.text("SENTINEL_PACKED")),
+            self.pkt(35, struct.pack("<I2f", 1, 1, 2)),
+            self.pkt(36, struct.pack("<I3d", 1, 1, 2, 3), flags=1),
+            self.pkt(37, struct.pack("<I4f", 1, 1, 0, 0, 1)),
+            self.pkt(38, struct.pack("<I4f", 1, 1, 2, 3, 4)),
+            # Typed Array[int] and Dictionary[String, int].
+            self.pkt(28, struct.pack("<II", 2, 1) + self.integer(4),
+                     flags=1),
+            self.dictionary(
+                [(self.string("hp"), self.integer(9))],
+                flags=1 | (1 << 2),
+                typed=struct.pack("<II", 4, 2)),
+        ]
+        save = self.save(*packets)
+        proc = self.check_store(save)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("SENTINEL", proc.stdout)
+
+    def test_object_identity_discarded_gsd044(self):
+        full = self.pkt(
+            24, self.text("SENTINEL_CLASS") + struct.pack("<i", 2)
+            + self.text("script") + self.string("res://SENTINEL.gd")
+            + self.text("hp") + self.integer(3))
+        by_id = self.pkt(24, struct.pack("<Q", 123456789), flags=1)
+        signal = self.pkt(26, self.text("SENTINEL_SIGNAL")
+                          + struct.pack("<Q", 987654321))
+        rid = self.pkt(23, struct.pack("<Q", 555000111))
+        callable_packet = self.pkt(25)
+        save = self.save(full, by_id, signal, rid, callable_packet)
+        proc = self.check_store(save)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("GSD044", proc.stdout)
+        for leaked in ("SENTINEL", "123456789", "987654321",
+                       "555000111"):
+            self.assertNotIn(leaked, proc.stdout)
+        proc = self.check_store(save, "--fail-on", "warning")
+        self.assertEqual(proc.returncode, 1)
+
+    def test_malformed_frames_gsd043(self):
+        cases = [
+            b"\x04\0\0",  # trailing bytes, no frame length
+            struct.pack("<I", 100) + self.pkt(0),  # frame overruns
+            self.frame(self.pkt(39)),  # unknown type
+            self.frame(self.pkt(4, struct.pack("<I", 999999))),
+            self.frame(self.pkt(28, struct.pack("<I", 0x7FFFFFFF))),
+            self.frame(self.pkt(30, struct.pack("<i", -1))),
+            self.frame(self.pkt(30, struct.pack("<I", 0x40000000))),
+            self.frame(self.pkt(1, struct.pack("<I", 2))),
+            self.frame(self.pkt(0) + b"\0\0\0\0"),  # frame trailing
+            self.frame(self.dictionary([
+                (self.string("hp"), self.integer(1)),
+                (self.string("hp"), self.integer(2))])),
+            # Typed Array[int] holding a String.
+            self.frame(self.pkt(
+                28, struct.pack("<II", 2, 1) + self.string("x"),
+                flags=1)),
+            self.frame(self.pkt(22, self.text("old/path"))),
+        ]
+        for index, raw in enumerate(cases):
+            with self.subTest(index=index):
+                save = self.write("bad%d.bin" % index, raw)
+                proc = self.check_store(save)
+                self.assertEqual(proc.returncode, 1, proc.stdout)
+                self.assertIn("GSD043", proc.stdout)
+
+    def test_depth_cap_gsd010(self):
+        packet = self.pkt(0)
+        for _ in range(101):
+            packet = self.pkt(
+                28, struct.pack("<I", 1) + packet)
+        save = self.save(packet)
+        proc = self.check_store(save)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("GSD010", proc.stdout)
+
+    def test_nonfinite_gsd009(self):
+        save = self.save(self.pkt(
+            3, struct.pack("<f", float("nan"))))
+        proc = self.check_store(save)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("GSD009", proc.stdout)
+
+    def test_completion_store_var_check_only(self):
+        for shell in ("bash", "zsh", "fish"):
+            proc = run_cli("completion", shell)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("store-var", proc.stdout)
+        fish = run_cli("completion", "fish").stdout
+        self.assertIn(
+            "__fish_seen_subcommand_from check' -l input-format -r "
+            "-a 'auto json config tres store-var'", fish)
+        self.assertNotIn(
+            "__fish_seen_subcommand_from triage' -l input-format -r "
+            "-a 'auto json config tres store-var'", fish)

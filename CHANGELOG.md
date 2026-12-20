@@ -5,6 +5,97 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.5.0] - 2026-12-20
+
+### Added
+
+- Release fixture gate on `migrate-batch`: `--expect-versions
+  N,N,...` fails (exit 1) unless at least one fixture save is
+  present at each listed version, reporting present/missing/
+  unexpected versions and per-version counts; `--determinism-check`
+  previews every file twice from a fresh read and fails if any
+  result differs (the comparison fingerprint is internal and
+  never printed); `--schema` now also reports a per-file
+  `schema_status` and passed/failed/not-checked counts. JSON
+  carries the gate under `summary.gate`, text ends with
+  `gate: PASS`/`gate: FAIL`, and the config keys are
+  `expect_versions` (list of numbers) and `determinism_check`.
+  Documented in all five READMEs; shell completion included.
+- `check --input-format store-var`: structural decoding of Godot 4
+  `FileAccess.store_var` frames on explicitly named files only
+  (never auto-detected, never directory-scanned, other commands
+  refuse it). Each length-prefixed frame's Variant packet decodes
+  into the internal model (Dictionary/Array, math and packed
+  Variant values, typed containers, several frames as a list) so
+  schema checks apply; declared lengths/counts are verified
+  against the bytes present before allocation, nesting is capped
+  at 100 levels (`GSD010`), the decoded value count is budgeted,
+  and save values are never printed (non-string dictionary keys
+  become type-only placeholders). Malformed frames/packets are the
+  new `GSD043` error; Object/Callable/Signal/RID content is the
+  new `GSD044` warning — objects are never instantiated and
+  identities, class names, and script paths are discarded unread.
+  JSON reports gain a `store_var` metadata object (frames, root
+  types, value/packed-element/identity counts). `--config`
+  (`check` only) and shell completion included; documented in all
+  five READMEs. Godot 3 packets, raw `var_to_bytes` packets, and
+  encrypted/compressed wrappers are not read.
+
+- `JSON.from_native()` saves (Godot 4.4+) are recognised when the
+  document root is a `{"type": ..., "args": [...]}` wrapper:
+  Dictionary/Array wrappers decode to objects/arrays, Variant
+  wrappers are arg-validated and join schema `variant` checks and
+  `diff`, `s:` strings lose the prefix, non-string keys appear as
+  constructor text, malformed wrappers are the new `GSD042` error,
+  objects are never instantiated, plain JSON with `type`/`args`
+  fields is untouched, and `migrate --output` re-encodes the
+  wrapper form. Documented in all five READMEs.
+- `migrate-batch <path...>`: preview one migration (single-step or
+  chain rules) over many saves at once — named files and/or
+  recursively scanned directories (default `--max-files` 1000) —
+  without writing anything; there is no `--output` option. Each
+  file is reported with format, version before/after,
+  applied/skipped counts, and findings; a parse failure, an
+  uncovered version, a failed operation, or a schema error fails
+  only that file while the rest of the batch continues. Exit code
+  0 only when every file previews cleanly, 1 when any file fails,
+  2 for usage errors. `--config` (common keys, `rules`, `schema`,
+  `to_version`, directory-scan keys) and shell completion included;
+  documented in all five READMEs.
+- `cloud-check LOCAL CLOUD`: local-vs-cloud save conflict diagnosis
+  (for example a Steam Cloud conflict) without syncing anything.
+  Two folders (or two single files) are paired by relative path and
+  every file is inventoried, including binary saves and checksum
+  sidecars; per pair the report shows presence, size, modified
+  time, content-hash equality (digests compared internally, never
+  printed), parse/schema/version/checksum state, changed-key-path
+  counts when both sides parse, what keeping either side would
+  overwrite, and a reasoned `safer_side` judgement that stays
+  `unclear` when signals conflict (newer but corrupt, higher
+  version but older, one-sided files that may have been deleted on
+  purpose). Case-only path variants are flagged, symlinks are
+  recorded but never followed, and nothing is synced, uploaded,
+  downloaded, deleted, or modified. Exit code 0 only when every
+  pair is identical with no error findings. Text/JSON/HTML output,
+  `--config`, and shell completion included; documented in all five
+  READMEs.
+
+
+### Fixed
+
+- Korean README wording for `--to-version` no-op success and same-format
+  rule inference pairs, found by a DeepSeek free-tier contrast pass.
+
+### Fixed
+
+- Japanese, Simplified Chinese, and Spanish README wording in
+  the GitHub Action, pre-commit, and Limitations sections now
+  matches the English text (conditional phrasing, the
+  `fail-on` fallback order, and "committed file" in the
+  filename argument-injection note).
+
 ## [0.4.2] - 2026-12-20
 
 ### Changed

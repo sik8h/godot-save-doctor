@@ -3,7 +3,8 @@
 
 Checks JSON, ConfigFile (.cfg) and text resource (.tres) save files,
 previews rule-based migrations, ranks recovery candidates (triage),
-and diffs two saves by key path.  No command ever modifies the
+diffs two saves by key path, and diagnoses local-vs-cloud folder
+conflicts (cloud-check) without syncing anything.  No command ever modifies the
 original file, and save values are never printed in reports (only key
 paths; ``diff --show-values`` is the one explicit opt-in).  Binary
 formats (.res etc.) are reported as unsupported instead of being
@@ -33,6 +34,9 @@ Finding codes:
   GSD039 .tres format/id style mismatch
   GSD040 .res header malformed
   GSD041 .res header beyond known range
+  GSD042 malformed JSON.from_native wrapper
+  GSD043 malformed store_var frame / Variant packet
+  GSD044 store_var identity/object content not inspected
 """
 
 from __future__ import annotations
@@ -58,7 +62,7 @@ import tempfile
 import time
 from urllib.parse import quote
 
-__version__ = "0.4.2"
+__version__ = "0.5.0"
 TOOL = "godot-save-doctor"
 
 MAX_DEPTH = 100
@@ -79,13 +83,25 @@ RES_STRING_MAX_BYTES = 4096
 RES_KNOWN_BINARY_FORMAT_MAX = 6
 RES_KNOWN_ENGINE_MAJOR_MAX = 4
 RES_COMPRESSION_MODES = ("FastLZ", "Deflate", "Zstd", "Gzip", "Brotli")
+# FileAccess.store_var (Godot 4) structural decoding, check only and
+# only when explicitly selected with --input-format store-var: the
+# format has no magic or version, so it is never auto-detected and
+# directory scans never discover it.  Declared lengths/counts are
+# checked against the bytes actually present before any allocation
+# proportional to them, nesting is capped like JSON, and the total
+# decoded value count is budgeted so a small file cannot expand
+# into unbounded Python objects (packed numeric arrays stay in
+# compact array/bytes form).  Object/Callable/Signal/RID identities
+# and class/script names are discarded, never reported.
+STORE_VAR_MAX_VALUES = 2000000
 # Triage tie-break rank for checksum status (lower is better).
 CHECKSUM_RANK = {"match": 0, "absent": 1, "off": 1, "malformed": 2,
                  "unreadable": 2, "mismatch": 3}
 # Directory scanning (check/triage/report positional directories).
 SCAN_SKIP_DIRS = frozenset((".godot", ".git", ".hg", ".svn"))
 MAX_SCAN_DEPTH = 64
-DEFAULT_MAX_FILES = {"check": 10000, "triage": 1000, "report": 100}
+DEFAULT_MAX_FILES = {"check": 10000, "triage": 1000, "report": 100,
+                     "cloud-check": 1000, "migrate-batch": 1000}
 DEFAULT_MAX_TOTAL_MB = 512.0
 DEFAULT_TRIAGE_TOP = 50
 # Schema inference (init-schema --from): structure only by default,
@@ -197,6 +213,9 @@ RULE_DESCRIPTIONS = {
     "GSD039": ".tres format/id style mismatch",
     "GSD040": ".res header malformed",
     "GSD041": ".res header beyond known range",
+    "GSD042": "malformed JSON.from_native wrapper",
+    "GSD043": "malformed store_var frame / Variant packet",
+    "GSD044": "store_var identity/object content not inspected",
 }
 
 
@@ -990,7 +1009,614 @@ def parse_json_text(text):
         findings.append(finding(
             "GSD008", "warning",
             "duplicate JSON key; later value wins", key=key))
+    if _is_from_native_wrapper(data) \
+            and data["type"] in _FROM_NATIVE_TYPES | {"Object"}:
+        return _decode_from_native(data, findings), findings, \
+            {"json_from_native": True}
     return data, findings, {}
+
+
+# JSON.from_native() (Godot 4.4+) wraps every container and Variant
+# value as {"type": <name>, "args": [...]} and prefixes strings with
+# "s:", so a Dictionary save looks like
+# {"type":"Dictionary","args":["s:pos",{"type":"Vector2","args":[1,2]}]}.
+# Only a wrapper at the document root opts the file into decoding, so
+# plain JSON that merely has "type"/"args" fields is never rewritten.
+_FROM_NATIVE_NUMERIC = {
+    "Vector2": (2, 2), "Vector3": (3, 3), "Vector4": (4, 4),
+    "Rect2": (4, 4), "Color": (3, 4), "Quaternion": (4, 4),
+    "Plane": (4, 4), "AABB": (6, 6), "Transform2D": (6, 6),
+    "Basis": (9, 9), "Transform3D": (12, 12), "Projection": (16, 16),
+}
+_FROM_NATIVE_INTEGER = {
+    "Vector2i": (2, 2), "Vector3i": (3, 3), "Vector4i": (4, 4),
+    "Rect2i": (4, 4),
+}
+_FROM_NATIVE_PACKED = {
+    "PackedByteArray": "int", "PackedInt32Array": "int",
+    "PackedInt64Array": "int", "PackedFloat32Array": "num",
+    "PackedFloat64Array": "num", "PackedStringArray": "str",
+    "PackedVector2Array": "variant", "PackedVector3Array": "variant",
+    "PackedColorArray": "variant", "PackedVector4Array": "variant",
+}
+_FROM_NATIVE_TYPES = (
+    set(_FROM_NATIVE_NUMERIC) | set(_FROM_NATIVE_INTEGER)
+    | set(_FROM_NATIVE_PACKED)
+    | {"Dictionary", "Array", "StringName", "NodePath", "RID"})
+
+
+def _is_from_native_wrapper(value):
+    return isinstance(value, dict) and set(value) == {"type", "args"} \
+        and isinstance(value.get("type"), str)
+
+
+def _decode_from_native(data, findings):
+    """Decode a from_native document into the internal data model.
+
+    Dictionary/Array wrappers become dict/list, Variant wrappers
+    become VariantValue (so schema variant checks and diff work as
+    they do for ConfigFile/.tres), "s:" strings lose the prefix,
+    and non-string dictionary keys become their constructor text
+    (for example "Vector2i(2, 3)") as the key path.  Malformed
+    wrappers are GSD042 errors; decoding continues leniently so the
+    rest of the file can still be checked.  Values are never put in
+    finding messages.
+    """
+    def bad(path, message):
+        if len(findings) < 100:
+            findings.append(finding(
+                "GSD042", "error", message, key=path or None))
+
+    def decode(value, path):
+        if isinstance(value, str):
+            return value[2:] if value.startswith("s:") else value
+        if isinstance(value, list):
+            return [decode(item, "%s[%d]" % (path, i))
+                    for i, item in enumerate(value)]
+        if not isinstance(value, dict):
+            return value
+        if not _is_from_native_wrapper(value):
+            bad(path, "object inside a JSON.from_native document is "
+                      "not a {\"type\", \"args\"} wrapper")
+            return {k: decode(v, path + "." + k if path else k)
+                    for k, v in value.items()}
+        name, args = value["type"], value["args"]
+        if not isinstance(args, list):
+            bad(path, "JSON.from_native %s wrapper args is not an "
+                      "array" % name)
+            return VariantValue(name, [])
+        if name == "Dictionary":
+            if len(args) % 2:
+                bad(path, "JSON.from_native Dictionary wrapper has an "
+                          "odd number of args")
+            out = {}
+            for i in range(0, len(args) - 1, 2):
+                raw_key = decode(args[i], path)
+                if isinstance(raw_key, VariantValue):
+                    key = serialize_variant(raw_key)
+                elif isinstance(raw_key, str):
+                    key = raw_key
+                elif isinstance(raw_key, bool):
+                    key = "true" if raw_key else "false"
+                elif raw_key is None:
+                    key = "null"
+                else:
+                    key = str(raw_key)
+                if key in out:
+                    findings.append(finding(
+                        "GSD008", "warning",
+                        "duplicate JSON key; later value wins",
+                        key=path + "." + key if path else key))
+                out[key] = decode(
+                    args[i + 1], path + "." + key if path else key)
+            return out
+        if name == "Array":
+            return [decode(item, "%s[%d]" % (path, i))
+                    for i, item in enumerate(args)]
+        decoded = [decode(arg, path) for arg in args]
+        if name not in _FROM_NATIVE_TYPES:
+            bad(path, "unknown JSON.from_native type %r; objects are "
+                      "never instantiated" % name)
+            return VariantValue(name, decoded)
+        spec = _FROM_NATIVE_NUMERIC.get(name) \
+            or _FROM_NATIVE_INTEGER.get(name)
+        if spec is not None:
+            lo, hi = spec
+            integer = name in _FROM_NATIVE_INTEGER
+            ok = lo <= len(decoded) <= hi and all(
+                isinstance(a, int) and not isinstance(a, bool)
+                if integer else
+                isinstance(a, (int, float))
+                and not isinstance(a, bool)
+                for a in decoded)
+            if not ok:
+                bad(path, "JSON.from_native %s wrapper needs %s %s "
+                          "args" % (name,
+                                    str(lo) if lo == hi
+                                    else "%d-%d" % (lo, hi),
+                                    "integer" if integer
+                                    else "numeric"))
+        elif name in _FROM_NATIVE_PACKED:
+            kind = _FROM_NATIVE_PACKED[name]
+            checks = {
+                "int": lambda a: isinstance(a, int)
+                and not isinstance(a, bool),
+                "num": lambda a: isinstance(a, (int, float))
+                and not isinstance(a, bool),
+                "str": lambda a: isinstance(a, str),
+                "variant": lambda a: isinstance(a, VariantValue),
+            }
+            if not all(checks[kind](a) for a in decoded):
+                bad(path, "JSON.from_native %s wrapper has args of "
+                          "the wrong type" % name)
+        elif name in ("StringName", "NodePath"):
+            if len(decoded) != 1 or not isinstance(decoded[0], str):
+                bad(path, "JSON.from_native %s wrapper needs one "
+                          "string arg" % name)
+        elif name == "RID":
+            if len(decoded) != 1 or not isinstance(decoded[0], int) \
+                    or isinstance(decoded[0], bool):
+                bad(path, "JSON.from_native RID wrapper needs one "
+                          "integer arg")
+        return VariantValue(name, decoded)
+
+    return decode(data, "")
+
+
+def _encode_from_native(value):
+    """Re-encode the internal model as a from_native document."""
+    if isinstance(value, dict):
+        args = []
+        for key, item in value.items():
+            args.append("s:" + str(key))
+            args.append(_encode_from_native(item))
+        return {"type": "Dictionary", "args": args}
+    if isinstance(value, list):
+        return {"type": "Array",
+                "args": [_encode_from_native(item) for item in value]}
+    if isinstance(value, VariantValue):
+        return {"type": value.name,
+                "args": [_encode_from_native(a)
+                         if isinstance(a, (dict, list, VariantValue))
+                         else a for a in value.args]}
+    if isinstance(value, str):
+        return "s:" + value
+    return value
+
+
+
+# ---------------------------------------------------------------------------
+# FileAccess.store_var structural decoding (Godot 4, check only)
+#
+# A store_var file is a sequence of frames: a little-endian u32
+# packet length followed by one Variant packet (4-byte header: type
+# in byte 0, byte 1 unused, flags in the upper two bytes; payload
+# little-endian, 4-byte aligned).  There is no magic or version, so
+# this is reachable only through check --input-format store-var on
+# explicitly named files; auto detection and directory scans never
+# select it, and Godot 3 packets (a different type numbering) are
+# not modelled.  Dictionary/Array decode to dict/list and math /
+# packed / StringName / NodePath values to VariantValue, so schema
+# checks work as they do for ConfigFile/.tres.  Values are held
+# internally only and never printed; non-string dictionary keys
+# become type-only placeholders, and Object/Callable/Signal/RID
+# identities plus class/script names are discarded unread (GSD044).
+# Objects are never instantiated.  Malformed frames/packets are
+# GSD043 errors; nesting past MAX_DEPTH is GSD010, as for JSON.
+# ---------------------------------------------------------------------------
+
+_STORE_VAR_TYPES = (
+    "Nil", "bool", "int", "float", "String",
+    "Vector2", "Vector2i", "Rect2", "Rect2i", "Vector3", "Vector3i",
+    "Transform2D", "Vector4", "Vector4i", "Plane", "Quaternion",
+    "AABB", "Basis", "Transform3D", "Projection",
+    "Color", "StringName", "NodePath", "RID", "Object", "Callable",
+    "Signal", "Dictionary", "Array",
+    "PackedByteArray", "PackedInt32Array", "PackedInt64Array",
+    "PackedFloat32Array", "PackedFloat64Array", "PackedStringArray",
+    "PackedVector2Array", "PackedVector3Array", "PackedColorArray",
+    "PackedVector4Array",
+)
+# Math types: type id -> (components, integer?).  Float math uses
+# f32 components, or f64 when flag bit 0 (ENCODE_FLAG_64) is set;
+# integer math is always i32.  Color is always f32 x4.
+_STORE_VAR_MATH = {
+    5: (2, False), 6: (2, True), 7: (4, False), 8: (4, True),
+    9: (3, False), 10: (3, True), 11: (6, False), 12: (4, False),
+    13: (4, True), 14: (4, False), 15: (4, False), 16: (6, False),
+    17: (9, False), 18: (12, False), 19: (16, False),
+}
+# Packed arrays with a fixed element size: type id -> (array
+# typecode, element bytes).  PackedByteArray, PackedStringArray and
+# the packed vector/color arrays are handled separately.
+_STORE_VAR_PACKED_FIXED = {
+    30: ("i", 4), 31: ("q", 8), 32: ("f", 4), 33: ("d", 8),
+}
+_STORE_VAR_PACKED_VECTOR = {35: 2, 36: 3, 38: 4}
+
+
+class _StoreVarError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class _StoreVarDecoder:
+    def __init__(self, raw):
+        self.raw = raw
+        self.pos = 0
+        self.end = len(raw)
+        self.values = 0
+        self.packed_elements = 0
+        self.identity = {}
+        self.nonfinite = False
+        self.key_ordinal = 0
+
+    def fail(self, message, code="GSD043"):
+        raise _StoreVarError(
+            code, "%s (at byte %d)" % (message, self.pos))
+
+    def remaining(self):
+        return self.end - self.pos
+
+    def ensure(self, count, what):
+        if count < 0 or count > self.remaining():
+            self.fail("store_var %s is truncated or declares more "
+                      "bytes than the frame holds" % what)
+
+    def take(self, count, what):
+        self.ensure(count, what)
+        chunk = self.raw[self.pos:self.pos + count]
+        self.pos += count
+        return chunk
+
+    def u32(self, what="value"):
+        return struct.unpack("<I", self.take(4, what))[0]
+
+    def i32(self, what="value"):
+        return struct.unpack("<i", self.take(4, what))[0]
+
+    def count_values(self, count=1):
+        self.values += count
+        if self.values > STORE_VAR_MAX_VALUES:
+            self.fail("store_var file holds more than %d values; "
+                      "refusing to decode further"
+                      % STORE_VAR_MAX_VALUES)
+
+    def note_identity(self, name):
+        self.identity[name] = self.identity.get(name, 0) + 1
+
+    def string(self, what="string"):
+        length = self.u32(what + " length")
+        if length > 0x7FFFFFFF:
+            self.fail("store_var %s length is implausible" % what)
+        padded = length + (-length % 4)
+        chunk = self.take(padded, what)
+        if any(chunk[length:]):
+            self.fail("store_var %s padding is not zero" % what)
+        try:
+            return chunk[:length].decode("utf-8")
+        except UnicodeDecodeError:
+            self.fail("store_var %s is not valid UTF-8" % what)
+
+    def container_type(self, kind):
+        """Decode one typed-container descriptor.
+
+        Returns the builtin Variant type id it declares, 24 for a
+        class/script-typed (object) container, or None when the
+        container is untyped.  Class and script names are read only
+        to advance past them and are never kept or reported.
+        """
+        if kind == 0:
+            return None
+        if kind == 1:
+            builtin = self.u32("typed container type")
+            if builtin >= len(_STORE_VAR_TYPES):
+                self.fail("store_var typed container declares unknown "
+                          "Variant type %d" % builtin)
+            if builtin == 24:
+                self.note_identity("typed Object container")
+            return builtin
+        self.string("typed container class/script name")
+        self.note_identity("typed Object container")
+        return 24
+
+    def check_typed(self, declared, actual, what):
+        if declared is not None and declared != 0 \
+                and actual != declared:
+            self.fail("store_var typed %s holds a %s value"
+                      % (what, _STORE_VAR_TYPES[actual]))
+
+    def key_text(self, key, key_type):
+        if key_type == 4:
+            return key
+        self.key_ordinal += 1
+        return "<%s key #%d>" % (_STORE_VAR_TYPES[key_type],
+                                 self.key_ordinal)
+
+    def packed_array(self, type_id, flags):
+        name = _STORE_VAR_TYPES[type_id]
+        count = self.i32("packed array count")
+        if count < 0:
+            self.fail("store_var %s count is negative" % name)
+        self.packed_elements += count
+        if type_id == 29:  # PackedByteArray
+            padded = count + (-count % 4)
+            chunk = self.take(padded, name)
+            if any(chunk[count:]):
+                self.fail("store_var %s padding is not zero" % name)
+            return VariantValue(name, [bytes(chunk[:count])])
+        if type_id in _STORE_VAR_PACKED_FIXED:
+            typecode, size = _STORE_VAR_PACKED_FIXED[type_id]
+            if count > self.remaining() // size:
+                self.fail("store_var %s count exceeds the frame"
+                          % name)
+            values = array(typecode)
+            values.frombytes(self.take(count * size, name))
+            if sys.byteorder == "big":
+                values.byteswap()
+            if typecode in ("f", "d") and any(
+                    not math.isfinite(v) for v in values):
+                self.nonfinite = True
+            return VariantValue(name, [values])
+        if type_id == 34:  # PackedStringArray
+            if count > self.remaining() // 4:
+                self.fail("store_var %s count exceeds the frame"
+                          % name)
+            self.count_values(count)
+            return VariantValue(
+                name, [[self.string("packed string")
+                        for _ in range(count)]])
+        # PackedVector2/3/4Array (flag bit 0 selects f64) and
+        # PackedColorArray (always f32).
+        components = _STORE_VAR_PACKED_VECTOR.get(type_id, 4)
+        width = 8 if flags & 1 else 4
+        if count > self.remaining() // (components * width):
+            self.fail("store_var %s count exceeds the frame" % name)
+        values = array("d" if width == 8 else "f")
+        values.frombytes(
+            self.take(count * components * width, name))
+        if sys.byteorder == "big":
+            values.byteswap()
+        if any(not math.isfinite(v) for v in values):
+            self.nonfinite = True
+        return VariantValue(name, [values])
+
+    def decode(self, depth, path):
+        """Decode one Variant packet; returns (value, type id)."""
+        if depth > MAX_DEPTH:
+            self.fail("store_var nesting deeper than %d levels"
+                      % MAX_DEPTH, code="GSD010")
+        self.count_values()
+        header = self.u32("Variant header")
+        type_id = header & 0xFF
+        flags = header >> 16
+        if type_id >= len(_STORE_VAR_TYPES):
+            self.fail("unknown store_var Variant type %d; this may "
+                      "not be a Godot 4 store_var file" % type_id)
+        if header & 0xFF00:
+            self.fail("store_var Variant header has a non-zero "
+                      "unused byte")
+        name = _STORE_VAR_TYPES[type_id]
+        # Flag bits each type may carry; anything else would change
+        # how the payload is read, so it is malformed here rather
+        # than guessed at.
+        if type_id in (2, 3) or (
+                type_id in _STORE_VAR_MATH
+                and not _STORE_VAR_MATH[type_id][1]) or \
+                type_id in _STORE_VAR_PACKED_VECTOR:
+            allowed_flags = 0x1
+        elif type_id == 24:
+            allowed_flags = 0x1
+        elif type_id == 28:
+            allowed_flags = 0x3
+        elif type_id == 27:
+            allowed_flags = 0xF
+        else:
+            allowed_flags = 0
+        if flags & ~allowed_flags:
+            self.fail("store_var %s packet has unknown flag bits"
+                      % name)
+        if type_id == 0:
+            return None, type_id
+        if type_id == 1:
+            payload = self.u32("bool payload")
+            if payload not in (0, 1):
+                self.fail("store_var bool payload is not 0 or 1")
+            return bool(payload), type_id
+        if type_id == 2:
+            if flags & 1:
+                return struct.unpack(
+                    "<q", self.take(8, "int payload"))[0], type_id
+            return self.i32("int payload"), type_id
+        if type_id == 3:
+            if flags & 1:
+                value = struct.unpack(
+                    "<d", self.take(8, "float payload"))[0]
+            else:
+                value = struct.unpack(
+                    "<f", self.take(4, "float payload"))[0]
+            if not math.isfinite(value):
+                self.nonfinite = True
+            return value, type_id
+        if type_id == 4:
+            return self.string(), type_id
+        if type_id in _STORE_VAR_MATH or type_id == 20:
+            components, integer = _STORE_VAR_MATH.get(
+                type_id, (4, False))
+            if integer:
+                fmt = "<%di" % components
+            elif flags & 1:
+                fmt = "<%dd" % components
+            else:
+                fmt = "<%df" % components
+            args = list(struct.unpack(
+                fmt, self.take(struct.calcsize(fmt), name + " payload")))
+            if not integer and any(
+                    not math.isfinite(v) for v in args):
+                self.nonfinite = True
+            return VariantValue(name, args), type_id
+        if type_id == 21:
+            return VariantValue(
+                name, [self.string("StringName")]), type_id
+        if type_id == 22:
+            first = self.u32("NodePath name count")
+            if not first & 0x80000000:
+                self.fail("store_var NodePath uses the obsolete "
+                          "string format")
+            name_count = first & 0x7FFFFFFF
+            sub_count = self.u32("NodePath sub-name count")
+            np_flags = self.u32("NodePath flags")
+            if np_flags & ~0x3:
+                self.fail("store_var NodePath has unknown flag bits")
+            if np_flags & 0x2:
+                sub_count += 1
+            total = name_count + sub_count
+            if total > self.remaining() // 4:
+                self.fail("store_var NodePath name count exceeds "
+                          "the frame")
+            self.count_values(total)
+            names = [self.string("NodePath name")
+                     for _ in range(name_count)]
+            subnames = [self.string("NodePath sub-name")
+                        for _ in range(sub_count)]
+            text = "/".join(names)
+            if np_flags & 0x1:
+                text = "/" + text
+            if subnames:
+                text += ":" + ":".join(subnames)
+            return VariantValue(name, [text]), type_id
+        if type_id == 23:
+            self.take(8, "RID payload")
+            self.note_identity("RID")
+            return VariantValue(name, []), type_id
+        if type_id == 24:
+            self.note_identity("Object")
+            if flags & 1:
+                self.take(8, "Object instance id")
+            else:
+                class_name = self.string("Object class name")
+                if class_name:
+                    count = self.i32("Object property count")
+                    if count < 0 or count > self.remaining() // 8:
+                        self.fail("store_var Object property count "
+                                  "exceeds the frame")
+                    for _ in range(count):
+                        self.string("Object property name")
+                        self.decode(depth + 1, path)
+            return VariantValue(name, []), type_id
+        if type_id == 25:
+            self.note_identity("Callable")
+            return VariantValue(name, []), type_id
+        if type_id == 26:
+            self.string("Signal name")
+            self.take(8, "Signal object id")
+            self.note_identity("Signal")
+            return VariantValue(name, []), type_id
+        if type_id == 27:
+            key_declared = self.container_type(flags & 0x3)
+            value_declared = self.container_type((flags >> 2) & 0x3)
+            count = self.u32("Dictionary count") & 0x7FFFFFFF
+            if count > self.remaining() // 8:
+                self.fail("store_var Dictionary count exceeds the "
+                          "frame")
+            out = {}
+            for _ in range(count):
+                key, key_type = self.decode(depth + 1, path)
+                self.check_typed(key_declared, key_type,
+                                 "Dictionary key")
+                text = self.key_text(key, key_type)
+                child = path + "." + text if path else text
+                if text in out:
+                    raise _StoreVarError(
+                        "GSD043",
+                        "store_var Dictionary repeats a key; a "
+                        "Dictionary written by store_var cannot "
+                        "hold duplicates")
+                value, value_type = self.decode(depth + 1, child)
+                self.check_typed(value_declared, value_type,
+                                 "Dictionary value")
+                out[text] = value
+            return out, type_id
+        if type_id == 28:
+            declared = self.container_type(flags & 0x3)
+            count = self.u32("Array count") & 0x7FFFFFFF
+            if count > self.remaining() // 4:
+                self.fail("store_var Array count exceeds the frame")
+            out = []
+            for index in range(count):
+                value, value_type = self.decode(
+                    depth + 1, "%s[%d]" % (path, index))
+                self.check_typed(declared, value_type, "Array")
+                out.append(value)
+            return out, type_id
+        return self.packed_array(type_id, flags), type_id
+
+
+def parse_store_var(raw):
+    """Decode a whole store_var file.
+
+    Returns (data, findings, extra, parse_ok).  One frame decodes to
+    its root value; several frames (repeated store_var calls) decode
+    to a list of the frame values, with the frame count and root
+    types in extra["store_var"].
+    """
+    decoder = _StoreVarDecoder(raw)
+    findings = []
+    frames = []
+    root_types = []
+    try:
+        while decoder.pos < len(raw):
+            if len(raw) - decoder.pos < 4:
+                decoder.fail("store_var file ends with %d trailing "
+                             "byte(s) that cannot hold a frame "
+                             "length" % (len(raw) - decoder.pos))
+            decoder.end = len(raw)
+            length = decoder.u32("frame length")
+            if length < 4:
+                decoder.fail("store_var frame length %d cannot hold "
+                             "a Variant packet" % length)
+            if length > len(raw) - decoder.pos:
+                decoder.fail("store_var frame declares %d bytes but "
+                             "only %d remain"
+                             % (length, len(raw) - decoder.pos))
+            decoder.end = decoder.pos + length
+            value, type_id = decoder.decode(1, "")
+            if decoder.pos != decoder.end:
+                decoder.fail("store_var frame has %d trailing "
+                             "byte(s) after its Variant packet"
+                             % (decoder.end - decoder.pos))
+            frames.append(value)
+            root_types.append(_STORE_VAR_TYPES[type_id])
+    except _StoreVarError as exc:
+        findings.append(finding(exc.code, "error", exc.message))
+        return None, findings, {"store_var": {
+            "frames": len(frames), "root_types": root_types,
+            "values": decoder.values,
+            "packed_elements": decoder.packed_elements,
+            "identity_values": sum(decoder.identity.values()),
+        }}, False
+    if decoder.nonfinite:
+        findings.append(finding(
+            "GSD009", "error",
+            "non-finite number (NaN or Infinity) in save data"))
+    if decoder.identity:
+        detail = ", ".join(
+            "%s x%d" % (name, decoder.identity[name])
+            for name in sorted(decoder.identity))
+        findings.append(finding(
+            "GSD044", "warning",
+            "store_var file contains identity/object content (%s); "
+            "objects were not instantiated and identities, class "
+            "names and script paths were not reported" % detail))
+    data = frames[0] if len(frames) == 1 else frames
+    return data, findings, {"store_var": {
+        "frames": len(frames), "root_types": root_types,
+        "values": decoder.values,
+        "packed_elements": decoder.packed_elements,
+        "identity_values": sum(decoder.identity.values()),
+    }}, True
 
 
 def _split_key_value(line):
@@ -1813,6 +2439,22 @@ def _load_save_parse(path, input_format="auto", max_mb=DEFAULT_MAX_MB,
             "file is larger than %d MB; refusing to parse"
             % (HARD_MAX_BYTES // (1024 * 1024))))
         return result
+    if fmt == "store-var":
+        # Explicitly selected binary Variant frames (check only;
+        # the parser/config/completion only offer it there).  The
+        # text checks below (NUL, BOM, UTF-8) do not apply.
+        try:
+            with open(path, "rb") as handle:
+                raw = handle.read(HARD_MAX_BYTES + 1)
+        except OSError as exc:
+            raise UsageError("cannot read %s: %s"
+                             % (path, exc.strerror or exc))
+        data, found, extra, parse_ok = parse_store_var(raw)
+        findings.extend(found)
+        result["data"] = data
+        result["extra"] = extra
+        result["parse_ok"] = parse_ok
+        return result
     if fmt == "unknown":
         if _is_res_name(path):
             # Explicitly named .res: bounded header diagnostics only.
@@ -1826,14 +2468,16 @@ def _load_save_parse(path, input_format="auto", max_mb=DEFAULT_MAX_MB,
                 "GSD006", "error",
                 "unsupported binary .res format; only JSON, "
                 "ConfigFile (.cfg) and .tres text saves are "
-                "supported; " + detail))
+                "supported (store_var only via check "
+                "--input-format store-var); " + detail))
             findings.extend(header_findings)
         else:
             findings.append(finding(
                 "GSD006", "error",
                 "unsupported file format; only JSON, ConfigFile "
                 "(.cfg) and .tres text saves are supported "
-                "(binary .res is not)"))
+                "(binary .res is not; store_var only via check "
+                "--input-format store-var)"))
         return result
     try:
         with open(path, "rb") as handle:
@@ -3189,6 +3833,8 @@ def apply_chain(data, rules, fmt, target=None):
 
 def serialize_save(data, fmt, extra=None):
     if fmt == "json":
+        if extra and extra.get("json_from_native"):
+            data = _encode_from_native(data)
         return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     if fmt == "config":
         chunks = []
@@ -3390,6 +4036,9 @@ def file_report(result):
     binary = (result.get("extra") or {}).get("binary_resource")
     if binary is not None:
         report["binary_resource"] = binary
+    store_var = (result.get("extra") or {}).get("store_var")
+    if store_var is not None:
+        report["store_var"] = store_var
     return report
 
 
@@ -3908,6 +4557,14 @@ def _checksum_text(checksum):
     return "checksum: %s%s" % (status, (" — " + detail) if detail else "")
 
 
+def _store_var_text(meta):
+    """Human store_var frame summary; values are never included."""
+    return ("store_var: %d frame(s), root %s, %d value(s)"
+            % (meta.get("frames", 0),
+               ", ".join(meta.get("root_types") or []) or "none",
+               meta.get("values", 0)))
+
+
 def _html_findings_table(findings, caption):
     if not findings:
         return '<p class="none">No findings.</p>'
@@ -3997,7 +4654,9 @@ def render_check_html(results, summary, baseline=False):
             '<p class="meta">format: %s · %s</p>%s</section>' % (
                 _esc(result["path"]),
                 _badge(status, "ok" if report["ok"] else "error"),
-                _esc(result["format"]),
+                _esc(result["format"] + (
+                    " · " + _store_var_text(report["store_var"])
+                    if report.get("store_var") else "")),
                 _esc(_checksum_text(report["checksum"])),
                 _html_findings_table(
                     result["findings"],
@@ -4136,7 +4795,13 @@ CONFIG_SPECS = {
     # config file cannot start a long-running watch (unknown-key
     # usage error), the same rule that keeps write actions and
     # diff --show-values CLI-only.
+    # check alone accepts store-var (stage 1); every other
+    # command keeps the text formats, so a config file cannot
+    # route binary Variant frames into migrate/diff/triage.
     "check": dict(_CONFIG_COMMON, **_CONFIG_SCAN,
+                  input_format=("input_format", "enum",
+                                ("auto", "json", "config", "tres",
+                                 "store-var")),
                   schema=("schema", "path", None),
                   format=("format", "enum",
                           ("text", "json", "github", "sarif", "html")),
@@ -4155,6 +4820,22 @@ CONFIG_SPECS = {
     "report": dict(_CONFIG_COMMON, **_CONFIG_SCAN,
                    schema=("schema", "path", None),
                    format=("format", "enum", ("text", "json", "html"))),
+    "cloud-check": dict(_CONFIG_COMMON, **_CONFIG_SCAN,
+                        schema=("schema", "path", None),
+                        format=("format", "enum",
+                                ("text", "json", "html"))),
+    # migrate-batch is preview-only: there is no output option at
+    # all, so a config file cannot turn it into a write either.
+    "migrate-batch": dict(_CONFIG_COMMON, **_CONFIG_SCAN,
+                          rules=("rules", "path", None),
+                          schema=("schema", "path", None),
+                          to_version=("to_version", "version", None),
+                          expect_versions=("expect_versions",
+                                           "version_list", None),
+                          determinism_check=("determinism_check",
+                                             "bool", None),
+                          format=("format", "enum",
+                                  ("text", "json"))),
     # diff: --show-values is deliberately absent, so a config file
     # cannot enable value printing (unknown-key usage error), the
     # same rule that keeps write actions CLI-only.
@@ -4237,6 +4918,13 @@ def apply_config(args):
                 if not _is_version_number(value):
                     raise UsageError(
                         "config key %r must be a finite number" % key)
+            elif kind == "version_list":
+                if not isinstance(value, list) or not all(
+                        _is_version_number(item) for item in value):
+                    raise UsageError(
+                        "config key %r must be a list of finite "
+                        "numbers" % key)
+                value = list(value)
             elif kind in ("pos_int", "nonneg_int"):
                 minimum = 1 if kind == "pos_int" else 0
                 if isinstance(value, bool) or \
@@ -4273,7 +4961,13 @@ def apply_config(args):
                 setattr(args, attr, False)
         if getattr(args, "array_mode", None) is None:
             args.array_mode = "index"
-    if args.command == "migrate" and not args.rules:
+    if args.command == "migrate-batch":
+        if getattr(args, "expect_versions", None) is None:
+            args.expect_versions = []
+        if getattr(args, "determinism_check", None) is None:
+            args.determinism_check = False
+    if args.command in ("migrate", "migrate-batch") \
+            and not args.rules:
         raise UsageError("--rules is required (or set 'rules' in "
                          "--config)")
 
@@ -4497,6 +5191,9 @@ def _run_check(args, watch_run=None):
             status = "OK" if file_report(result)["ok"] else "PROBLEMS"
             print("%s [%s] %s" % (_text_safe(result["path"]),
                                   result["format"], status))
+            store_var = (result.get("extra") or {}).get("store_var")
+            if store_var is not None:
+                print("  " + _store_var_text(store_var))
             print_findings(result["findings"])
         extra = ""
         if args.baseline or summary.get("suppressed"):
@@ -4700,6 +5397,269 @@ def cmd_migrate(args):
                 "never modified, choose a different output path")
     print(report)
     return 0 if ok else 1
+
+
+def _gate_fingerprint(value):
+    """Internal canonical form for the determinism gate.
+
+    Compared between two previews of the same file and never
+    printed: it is derived from save values, so printing it (or a
+    hash of it) would leak a value fingerprint.
+    """
+    if isinstance(value, VariantValue):
+        return ("variant", value.name,
+                tuple(_gate_fingerprint(a) for a in value.args))
+    if isinstance(value, dict):
+        return ("dict", tuple(sorted(
+            ((_gate_fingerprint(k), _gate_fingerprint(v))
+             for k, v in value.items()), key=repr)))
+    if isinstance(value, (list, tuple)):
+        return ("list", tuple(_gate_fingerprint(v) for v in value))
+    if isinstance(value, float):
+        if math.isnan(value):
+            return ("float", "nan")
+        if math.isinf(value):
+            return ("float", "inf" if value > 0 else "-inf")
+        return ("float", value + 0.0)  # normalise -0.0
+    if isinstance(value, (bytes, bytearray)):
+        return ("bytes", bytes(value))
+    return (type(value).__name__, value)
+
+
+def _migrate_batch_preview(path, args, rules, schema):
+    """Preview one file; returns (entry, internal fingerprint)."""
+    result = load_save(path, args.input_format, args.max_file_mb,
+                       args.project_root, checksum=args.checksum)
+    findings = list(result["findings"])
+    changes = []
+    chain_report = None
+    error = None
+    new_data = None
+    schema_status = "not_checked"
+    schema_warnings = 0
+    fatal = not result["parse_ok"]
+    actual_version = None
+    if result["parse_ok"]:
+        version_path = _normalize_path(
+            rules.get("version_path", "version"), result["format"])
+        current = get_path(result["data"], version_path)
+        if _is_version_number(current):
+            actual_version = current
+        try:
+            if "steps" in rules:
+                new_data, changes, mig_findings, fatal, \
+                    chain_report = apply_chain(
+                        result["data"], rules, result["format"],
+                        target=getattr(args, "to_version", None))
+            else:
+                new_data, changes, mig_findings, fatal = \
+                    apply_migration(result["data"], rules,
+                                    result["format"])
+            findings.extend(mig_findings)
+        except UsageError as exc:
+            # A version the chain does not cover is this file's
+            # failure, not a batch usage error: the other saves
+            # still get their previews.
+            fatal = True
+            error = str(exc)
+            new_data = None
+        if schema is not None and not fatal:
+            schema_findings = apply_schema(
+                new_data, schema, result["format"])
+            findings.extend(schema_findings)
+            schema_warnings = len([f for f in schema_findings
+                                   if f["severity"] == "warning"])
+            if any(f["severity"] == "error"
+                   for f in schema_findings):
+                fatal = True
+                schema_status = "failed"
+            else:
+                schema_status = "passed"
+    ok = not fatal and not any(
+        f["severity"] == "error"
+        and f["code"] not in ("GSD035", "GSD036", "GSD037")
+        for f in findings)
+    if chain_report is not None:
+        from_version = chain_report["from_version"]
+        to_version = chain_report["to_version"]
+    elif "steps" in rules:
+        from_version = actual_version
+        to_version = getattr(args, "to_version", None)
+    else:
+        from_version = rules.get("from_version")
+        to_version = rules.get("to_version")
+    entry = {
+        "path": path, "format": result["format"], "ok": ok,
+        "version": actual_version,
+        "from_version": from_version, "to_version": to_version,
+        "applied": len([c for c in changes
+                        if c["status"] == "applied"]),
+        "skipped": len([c for c in changes
+                        if c["status"] == "skipped"]),
+        "schema_status": schema_status,
+        "schema_warnings": schema_warnings,
+        "deterministic": None,
+        "chain": chain_report, "changes": changes,
+        "findings": findings, "error": error,
+        "checksum": result["checksum"],
+    }
+    fingerprint = _gate_fingerprint((
+        ok, actual_version, from_version, to_version,
+        schema_status, error, new_data, changes,
+        [(f["code"], f["severity"], f.get("key")) for f in findings]))
+    return entry, fingerprint
+
+
+def cmd_migrate_batch(args):
+    """Preview one migration over many saves; never writes.
+
+    Each file is previewed independently: a parse failure, a
+    version the rules do not cover, or a failed operation marks
+    that file not-ok but never stops the rest of the batch.
+    Exit code 0 only when every file previews cleanly, 1 when
+    any file fails, 2 for usage errors (bad rules, missing
+    inputs, scan limits) before any preview runs.
+
+    Release fixture gate options layer on top for CI: --schema
+    reports a per-file schema status, --expect-versions fails
+    the batch when no fixture save is present at a listed
+    version, and --determinism-check previews every file twice
+    from a fresh read and fails when any result differs (the
+    comparison fingerprint is internal and never printed).
+    """
+    rules = validate_rules_shape(load_json_file(args.rules, "rules"))
+    schema = None
+    if getattr(args, "schema", None):
+        schema = validate_schema_shape(
+            load_json_file(args.schema, "schema"))
+    if args.project_root and not os.path.isdir(args.project_root):
+        raise UsageError("project root is not a directory: %s"
+                         % args.project_root)
+    if "steps" not in rules and getattr(args, "to_version", None) \
+            is not None and args.to_version != rules.get("to_version"):
+        raise UsageError(
+            "--to-version only selects a target for chain "
+            "rules (with 'steps'); these rules migrate to %s"
+            % rules.get("to_version"))
+    expansion = expand_input_paths(
+        args.paths, "migrate-batch", input_format=args.input_format,
+        exclude=args.exclude, include_hidden=args.include_hidden,
+        max_files=args.max_files, max_total_mb=args.max_total_mb,
+        protected_paths=[args.rules, args.schema, args.config])
+    entries = []
+    fingerprints = []
+    for path in expansion["paths"]:
+        entry, fingerprint = _migrate_batch_preview(
+            path, args, rules, schema)
+        entries.append(entry)
+        fingerprints.append(fingerprint)
+    determinism = {"checked": bool(args.determinism_check),
+                   "runs": 2 if args.determinism_check else 1,
+                   "stable": None, "unstable": []}
+    if args.determinism_check:
+        for index, path in enumerate(expansion["paths"]):
+            _entry2, fingerprint2 = _migrate_batch_preview(
+                path, args, rules, schema)
+            stable = fingerprint2 == fingerprints[index]
+            entries[index]["deterministic"] = stable
+            if not stable:
+                determinism["unstable"].append(path)
+        determinism["stable"] = not determinism["unstable"]
+    expected = sorted(set(args.expect_versions or []))
+    present = sorted({e["version"] for e in entries
+                      if e["version"] is not None})
+    coverage = {
+        "checked": bool(expected),
+        "expected": expected,
+        "present": present,
+        "missing": [v for v in expected if v not in present],
+        "unexpected": [v for v in present if v not in expected] if expected else [],
+        "by_version": {str(v): len([e for e in entries
+                                    if e["version"] == v])
+                       for v in present},
+        "unknown_version": len([e for e in entries
+                                if e["version"] is None]),
+    }
+    schema_report = {
+        "checked": schema is not None,
+        "passed": len([e for e in entries
+                       if e["schema_status"] == "passed"]),
+        "failed": len([e for e in entries
+                       if e["schema_status"] == "failed"]),
+        "not_checked": len([e for e in entries
+                            if e["schema_status"] == "not_checked"]),
+        "warnings": sum(e["schema_warnings"] for e in entries),
+    }
+    summary = {
+        "files": len(entries),
+        "ok": len([e for e in entries if e["ok"]]),
+        "failed": len([e for e in entries if not e["ok"]]),
+        "applied": sum(e["applied"] for e in entries),
+        "skipped": sum(e["skipped"] for e in entries),
+    }
+    gate_passed = summary["failed"] == 0 \
+        and not coverage["missing"] \
+        and determinism["stable"] is not False
+    summary["gate"] = {
+        "passed": gate_passed,
+        "coverage": coverage,
+        "determinism": determinism,
+        "schema": schema_report,
+    }
+    summary.update(_scan_summary_fields(expansion))
+    if args.format == "json":
+        print(json.dumps({
+            "tool": TOOL, "version": __version__,
+            "command": "migrate-batch", "preview": True,
+            "files": entries, "summary": summary,
+        }, ensure_ascii=False, indent=2))
+    else:
+        for entry in entries:
+            version = ""
+            if entry["from_version"] is not None or \
+                    entry["to_version"] is not None:
+                version = " version %s -> %s" % (
+                    entry["from_version"], entry["to_version"])
+            print("%s [%s] %s%s: %d applied, %d skipped" % (
+                _text_safe(entry["path"]), entry["format"],
+                "OK" if entry["ok"] else "FAILED", version,
+                entry["applied"], entry["skipped"]))
+            if entry["error"]:
+                print("  error: %s" % _text_safe(entry["error"]))
+            print_findings(entry["findings"], indent="  ")
+        extra = ""
+        if expansion["has_directory"]:
+            extra = ", %d discovered in directories" % \
+                expansion["discovered_files"]
+        print("summary: %d file(s), %d ok, %d failed, "
+              "%d applied, %d skipped%s (preview only, "
+              "nothing written)" % (
+                  summary["files"], summary["ok"],
+                  summary["failed"], summary["applied"],
+                  summary["skipped"], extra))
+        if coverage["checked"] or determinism["checked"] \
+                or schema_report["checked"]:
+            if coverage["checked"]:
+                print("gate coverage: expected %s, present %s, "
+                      "missing %s" % (
+                          coverage["expected"], coverage["present"],
+                          coverage["missing"] or "none"))
+            if determinism["checked"]:
+                print("gate determinism: %d run(s), %s" % (
+                    determinism["runs"],
+                    "stable" if determinism["stable"] else
+                    "unstable: %s" % ", ".join(
+                        _text_safe(p)
+                        for p in determinism["unstable"])))
+            if schema_report["checked"]:
+                print("gate schema: %d passed, %d failed, "
+                      "%d not checked, %d warning(s)" % (
+                          schema_report["passed"],
+                          schema_report["failed"],
+                          schema_report["not_checked"],
+                          schema_report["warnings"]))
+            print("gate: %s" % ("PASS" if gate_passed else "FAIL"))
+    return 0 if gate_passed else 1
 
 
 def cmd_triage(args):
@@ -6077,6 +7037,724 @@ def cmd_report(args):
     return 0 if summary["viable"] else 1
 
 
+# ---------------------------------------------------------------------------
+# cloud-check: local-vs-cloud conflict diagnosis (Steam Cloud style)
+#
+# Two folders (a local save folder and a downloaded cloud copy), or two
+# single files, are paired by relative path and compared file by file:
+# presence, size, modified time, content-hash equality (digests are
+# compared internally and never printed), parse/schema/version state,
+# and -- when both sides parse -- changed-key-path counts.  The report
+# says which side looks safer to keep and what keeping either side
+# would overwrite, but it never syncs, uploads, downloads, deletes, or
+# modifies anything, and it never declares a winner when the evidence
+# conflicts (newer but corrupt, higher version but older, a file that
+# exists on one side only and may have been deleted on purpose).
+# Unsupported files (binary saves, screenshots, sidecars) are still
+# inventoried and hash-compared; only their contents are not parsed.
+# ---------------------------------------------------------------------------
+
+def _cloud_inventory(root, exclude, include_hidden, protected_real,
+                     protected_inodes):
+    """All entries under one cloud-check root, keyed by relative path.
+
+    Unlike the save scan, unsupported files are kept: a cloud conflict
+    is about every synced file, not only parseable saves.  Hidden
+    entries and .godot/.git/.hg/.svn below the root are skipped (the
+    same defaults as directory scanning), symlinks and non-regular
+    files are recorded but never followed or read, and schema/config
+    files inside the root are excluded.  Returns (entries, stats).
+    """
+    entries = {}
+    stats = {"hidden_skipped": 0, "excluded_skipped": 0,
+             "protected_skipped": 0, "symlinks": 0}
+    root_real = os.path.realpath(root)
+    stack = [(root, "", 0, (root_real,))]
+    while stack:
+        display, rel, depth, ancestors = stack.pop()
+        try:
+            with os.scandir(display) as iterator:
+                children = list(iterator)
+        except OSError as exc:
+            raise UsageError("cannot read directory %s: %s"
+                             % (display, exc.strerror or exc))
+        children.sort(key=lambda e: (e.name.casefold(), e.name))
+        subdirs = []
+        for entry in children:
+            child_rel = entry.name if not rel else rel + "/" + entry.name
+            child_display = os.path.join(display, entry.name)
+            if not include_hidden and _entry_is_hidden(entry):
+                stats["hidden_skipped"] += 1
+                continue
+            if _matches_exclude(child_rel, exclude):
+                stats["excluded_skipped"] += 1
+                continue
+            try:
+                lst = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                raise UsageError("cannot access %s: %s"
+                                 % (child_display, exc.strerror or exc))
+            if _entry_is_link(entry):
+                entries[child_rel] = {
+                    "path": child_display, "kind": "symlink",
+                    "size": lst.st_size, "mtime": lst.st_mtime}
+                stats["symlinks"] += 1
+                continue
+            if stat.S_ISDIR(lst.st_mode):
+                if entry.name.casefold() in SCAN_SKIP_DIRS:
+                    stats["excluded_skipped"] += 1
+                    continue
+                child_depth = depth + 1
+                if child_depth > MAX_SCAN_DEPTH:
+                    raise UsageError(
+                        "directory nesting deeper than %d levels under "
+                        "%s; check a sub-directory instead"
+                        % (MAX_SCAN_DEPTH, root))
+                real = os.path.realpath(child_display)
+                if real in ancestors:
+                    raise UsageError(
+                        "directory cycle detected at %s; refusing to "
+                        "scan" % child_display)
+                subdirs.append((child_display, child_rel, child_depth,
+                                ancestors + (real,)))
+                continue
+            real = os.path.normcase(os.path.realpath(child_display))
+            if real in protected_real or \
+                    (lst.st_dev, lst.st_ino) in protected_inodes:
+                stats["protected_skipped"] += 1
+                continue
+            kind = "file" if stat.S_ISREG(lst.st_mode) else "other"
+            entries[child_rel] = {
+                "path": child_display, "kind": kind,
+                "size": lst.st_size, "mtime": lst.st_mtime}
+        stack.extend(reversed(subdirs))
+    return entries, stats
+
+
+def _sha256_file(path):
+    """Streaming SHA-256 of one file; the digest is never printed."""
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as handle:
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+    except OSError as exc:
+        raise UsageError("cannot read %s: %s"
+                         % (path, exc.strerror or exc))
+    return digest.digest()
+
+
+def _cloud_side(entry, args, schema):
+    """Public per-side state plus the parsed result (or None).
+
+    Save values and hash digests never enter the public dict; the
+    version number is metadata and is shown, as in report.
+    """
+    if entry is None:
+        return None, None
+    side = {
+        "path": entry["path"], "kind": entry["kind"],
+        "size": entry["size"], "mtime": entry["mtime"],
+        "modified": _mtime_text(entry["mtime"]),
+        "format": "unknown", "parse_ok": False,
+        "parse_status": "not_checked", "valid": False,
+        "schema_pass": None, "schema_errors": None,
+        "version": None,
+        "checksum": {"status": "absent", "sidecars": []},
+        "errors": 0, "warnings": 0, "findings": [],
+    }
+    if entry["kind"] != "file":
+        return side, None
+    fmt = detect_format(entry["path"], args.input_format)
+    side["format"] = fmt
+    result = None
+    findings = []
+    if fmt == "unknown" and not _is_res_name(entry["path"]):
+        # Inventoried and hash-compared, but not parsed.  A checksum
+        # sidecar, when present, is still verified.
+        side["parse_status"] = "unsupported"
+        if args.checksum == "off":
+            side["checksum"] = {"status": "off", "sidecars": []}
+        else:
+            side["checksum"] = verify_checksum_sidecars(
+                entry["path"], findings)
+    else:
+        result = load_save(entry["path"], args.input_format,
+                           args.max_file_mb, args.project_root,
+                           checksum=args.checksum)
+        findings = result["findings"]
+        side["format"] = result["format"]
+        side["parse_ok"] = result["parse_ok"]
+        side["parse_status"] = ("ok" if result["parse_ok"]
+                                else "unsupported"
+                                if result["format"] == "unknown"
+                                else "failed")
+        side["checksum"] = result.get(
+            "checksum", {"status": "absent", "sidecars": []})
+        binary = (result.get("extra") or {}).get("binary_resource")
+        if binary is not None:
+            side["binary_resource"] = binary
+        if schema is not None and result["parse_ok"]:
+            schema_findings = apply_schema(
+                result["data"], schema, result["format"])
+            schema_errors = sum(
+                1 for f in schema_findings if f["severity"] == "error")
+            side["schema_pass"] = schema_errors == 0
+            side["schema_errors"] = schema_errors
+            findings = findings + schema_findings
+        side["version"] = _slot_version(result, schema)
+    side["findings"] = _public_findings(findings)
+    side["errors"] = sum(1 for f in findings
+                         if f["severity"] == "error")
+    side["warnings"] = sum(1 for f in findings
+                           if f["severity"] == "warning")
+    # "Valid" is the keep-this-side evidence bar: it parses and has
+    # no error findings (schema and checksum included).  Unsupported
+    # files are never valid or invalid here -- only unparsed.
+    side["valid"] = bool(side["parse_ok"] and side["errors"] == 0)
+    return side, result
+
+
+def _cloud_overwrite(whole_file, key_paths, only_in_other, differing):
+    return {"whole_file": whole_file, "key_paths": key_paths,
+            "only_in_other": only_in_other, "differing": differing}
+
+
+def _cloud_pair(rel, local_entry, cloud_entry, args, schema,
+                case_variant, case_collision):
+    local, local_result = _cloud_side(local_entry, args, schema)
+    cloud, cloud_result = _cloud_side(cloud_entry, args, schema)
+    reasons = []
+    hash_equal = None
+    if local_entry is not None and cloud_entry is not None \
+            and local_entry["kind"] == "file" \
+            and cloud_entry["kind"] == "file":
+        hash_equal = _sha256_file(local_entry["path"]) == \
+            _sha256_file(cloud_entry["path"])
+    if local is None:
+        status = "cloud_only"
+    elif cloud is None:
+        status = "local_only"
+    elif hash_equal:
+        status = "identical"
+    else:
+        status = "differs"
+    newer = None
+    mtime_delta = None
+    if local is not None and cloud is not None:
+        mtime_delta = cloud["mtime"] - local["mtime"]
+        newer = ("cloud" if mtime_delta > 0
+                 else "local" if mtime_delta < 0 else "same")
+    version_delta = None
+    if local is not None and cloud is not None \
+            and local["version"] is not None \
+            and cloud["version"] is not None:
+        version_delta = cloud["version"] - local["version"]
+    counts = None
+    if local_result is not None and cloud_result is not None:
+        counts = _pair_counts(local_result, cloud_result)
+    # What keeping each side would overwrite.  Diff counts run
+    # local -> cloud: "added" keys exist only in cloud, "removed"
+    # only in local, changed/type_changed differ on both sides.
+    if status == "identical":
+        keep_local = _cloud_overwrite(False, 0, 0, 0)
+        keep_cloud = _cloud_overwrite(False, 0, 0, 0)
+    elif status == "local_only":
+        keep_local = _cloud_overwrite(False, 0, 0, 0)
+        keep_cloud = _cloud_overwrite(True, None, None, None)
+    elif status == "cloud_only":
+        keep_local = _cloud_overwrite(True, None, None, None)
+        keep_cloud = _cloud_overwrite(False, 0, 0, 0)
+    elif counts is not None:
+        differing = counts["changed"] + counts["type_changed"]
+        keep_local = _cloud_overwrite(
+            False, counts["added"] + differing,
+            counts["added"], differing)
+        keep_cloud = _cloud_overwrite(
+            False, counts["removed"] + differing,
+            counts["removed"], differing)
+    else:
+        keep_local = _cloud_overwrite(True, None, None, None)
+        keep_cloud = _cloud_overwrite(True, None, None, None)
+    # Safer-side judgement: evidence only, never a declared winner
+    # when signals conflict.  Modified times can be skewed by clock
+    # or timezone differences between machines, so recency alone
+    # never overrides a parse/schema/checksum failure.
+    non_file_sides = [
+        (label, side) for label, side in
+        (("local", local), ("cloud", cloud))
+        if side is not None and side["kind"] != "file"]
+    if non_file_sides:
+        # A symlink is never followed and a non-regular file is
+        # never read, so its contents are unknown here.  It must
+        # not be treated as a copy that failed to parse, and the
+        # regular file opposite it must not win by default.
+        safer = "unclear"
+        for label, side in non_file_sides:
+            if side["kind"] == "symlink":
+                reasons.append(
+                    "the %s side is a symlink, which is not "
+                    "followed; its target contents were not "
+                    "checked, so no safer side can be judged"
+                    % label)
+            else:
+                reasons.append(
+                    "the %s side is not a regular file (kind: "
+                    "%s), which is not read; its contents were "
+                    "not checked, so no safer side can be judged"
+                    % (label, side["kind"]))
+        if status in ("local_only", "cloud_only"):
+            present = "local" if status == "local_only" else "cloud"
+            reasons.append(
+                "it exists only on the %s side and may have been "
+                "deleted on purpose on the other side" % present)
+    elif status == "identical":
+        safer = "either"
+        reasons.append("contents are byte-identical (hash match); "
+                       "keeping either side loses nothing")
+        if local["errors"] or cloud["errors"]:
+            reasons.append("but both copies carry error findings; "
+                           "identical does not mean healthy")
+    elif status in ("local_only", "cloud_only"):
+        present = "local" if status == "local_only" else "cloud"
+        safer = "unclear"
+        reasons.append(
+            "exists only on the %s side; keeping the %s side would "
+            "lose this file, but it may also have been deleted on "
+            "purpose on the other side" % (present,
+                                           "cloud" if present == "local"
+                                           else "local"))
+        side = local if present == "local" else cloud
+        if side["valid"]:
+            reasons.append("the %s copy parses and passes its checks"
+                           % present)
+        elif side["parse_status"] == "failed" or side["errors"]:
+            reasons.append("the %s copy has error findings" % present)
+    elif local["valid"] != cloud["valid"]:
+        safer = "local" if local["valid"] else "cloud"
+        other = "cloud" if safer == "local" else "local"
+        reasons.append(
+            "only the %s copy parses with no error findings "
+            "(schema/checksum included); the %s copy does not"
+            % (safer, other))
+        if newer == other:
+            reasons.append(
+                "the %s copy is newer, but recency does not "
+                "outweigh its errors; check for clock skew or a "
+                "half-written sync" % other)
+    elif not local["valid"] and not cloud["valid"] \
+            and (local["parse_status"] != "unsupported"
+                 or cloud["parse_status"] != "unsupported"):
+        safer = "unclear"
+        reasons.append("neither copy parses cleanly; compare the "
+                       "findings and consider a backup instead of "
+                       "choosing between these two")
+    else:
+        # Both valid, or both unsupported-but-hash-compared.
+        version_side = None
+        if version_delta:
+            version_side = "cloud" if version_delta > 0 else "local"
+        time_side = newer if newer in ("local", "cloud") else None
+        if version_side and time_side and version_side != time_side:
+            safer = "unclear"
+            reasons.append(
+                "the %s copy has the higher save version but the "
+                "%s copy is newer; the signals conflict"
+                % (version_side, time_side))
+        elif version_side or time_side:
+            safer = version_side or time_side
+            if version_side:
+                reasons.append("the %s copy has the higher save "
+                               "version" % version_side)
+            if time_side:
+                reasons.append(
+                    "the %s copy is newer (modified times can be "
+                    "skewed by clock differences)" % time_side)
+            reasons.append("keeping it still overwrites the other "
+                           "side's differing progress; this is "
+                           "evidence, not a verdict")
+        else:
+            safer = "unclear"
+            reasons.append(
+                "contents differ but version and modified time do "
+                "not separate the copies")
+    if case_variant:
+        reasons.append(
+            "a path differing only by letter case exists on the "
+            "other side; case-insensitive filesystems (Windows) "
+            "would treat them as the same file")
+    if case_collision:
+        reasons.append(
+            "paths differing only by letter case exist within one "
+            "side; they collide on case-insensitive filesystems")
+    return {
+        "relative_path": rel,
+        "status": status,
+        "hash_equal": hash_equal,
+        "size_delta": (cloud["size"] - local["size"]
+                       if local is not None and cloud is not None
+                       else None),
+        "mtime_delta_seconds": mtime_delta,
+        "newer_side": newer,
+        "version_delta": version_delta,
+        "diff_counts": counts,
+        "safer_side": safer,
+        "reasons": reasons,
+        "keep_local_overwrites": keep_local,
+        "keep_cloud_overwrites": keep_cloud,
+        "case_variant": case_variant,
+        "case_collision": case_collision,
+        "local": local,
+        "cloud": cloud,
+    }
+
+
+def _cloud_overwrite_text(label, overwrite):
+    if overwrite["whole_file"]:
+        return ("keeping %s would lose the whole file on the other "
+                "side" % label)
+    if not overwrite["key_paths"]:
+        return "keeping %s overwrites nothing" % label
+    return ("keeping %s overwrites %d key path(s) on the other side "
+            "(%d only there, %d differing)"
+            % (label, overwrite["key_paths"],
+               overwrite["only_in_other"], overwrite["differing"]))
+
+
+def _cloud_side_text(label, side):
+    if side is None:
+        return "  %s: absent" % label
+    schema_text = ("schema -" if side["schema_pass"] is None
+                   else "schema %s" % ("pass" if side["schema_pass"]
+                                       else "fail"))
+    return ("  %s: %s [%s/%s] size %d modified %s version %s %s %s "
+            "errors %d warnings %d" % (
+                label, _text_safe(side["path"]), side["format"],
+                side["parse_status"], side["size"], side["modified"],
+                _version_text(side["version"]),
+                _checksum_text(side["checksum"]), schema_text,
+                side["errors"], side["warnings"]))
+
+
+def render_cloud_text(pairs, summary, local_root, cloud_root):
+    lines = [
+        "cloud-check: local %s vs cloud %s"
+        % (_text_safe(local_root), _text_safe(cloud_root)),
+        "diagnosis only: nothing is synced, uploaded, downloaded, "
+        "deleted, or modified; save values and hash digests are "
+        "never printed",
+    ]
+    for pair in pairs:
+        lines.append(
+            "%s: %s hash %s newer %s safer %s" % (
+                _text_safe(pair["relative_path"]), pair["status"],
+                ("match" if pair["hash_equal"]
+                 else "differ" if pair["hash_equal"] is not None
+                 else "-"),
+                pair["newer_side"] or "-", pair["safer_side"]))
+        lines.append(_cloud_side_text("local", pair["local"]))
+        lines.append(_cloud_side_text("cloud", pair["cloud"]))
+        for label in ("local", "cloud"):
+            side = pair[label]
+            if side is None:
+                continue
+            for item in side["findings"]:
+                lines.append("    %s %s %s%s: %s" % (
+                    label, item["severity"].upper(), item["code"],
+                    " line %d" % item["line"] if "line" in item else "",
+                    _text_safe(item["message"])))
+        if pair["diff_counts"] is not None \
+                and pair["status"] == "differs":
+            counts = pair["diff_counts"]
+            lines.append(
+                "  key paths local->cloud: %d only in cloud, %d "
+                "only in local, %d changed, %d type-changed, %d "
+                "unchanged" % (counts["added"], counts["removed"],
+                               counts["changed"],
+                               counts["type_changed"],
+                               counts["unchanged"]))
+        for reason in pair["reasons"]:
+            lines.append("  reason: %s" % _text_safe(reason))
+        if pair["status"] != "identical":
+            lines.append("  warning: %s" % _cloud_overwrite_text(
+                "local", pair["keep_local_overwrites"]))
+            lines.append("  warning: %s" % _cloud_overwrite_text(
+                "cloud", pair["keep_cloud_overwrites"]))
+    if not pairs:
+        lines.append("no files on either side")
+    lines.append(
+        "overall safer side: %s (evidence across all files, not a "
+        "sync instruction)" % summary["overall_safer_side"])
+    lines.append(
+        "summary: %d pair(s), %d identical, %d differing, %d "
+        "local-only, %d cloud-only, %d error(s), %d warning(s)"
+        % (summary["pairs"], summary["identical"],
+           summary["differs"], summary["local_only"],
+           summary["cloud_only"], summary["errors"],
+           summary["warnings"]))
+    return "\n".join(lines) + "\n"
+
+
+def render_cloud_html(pairs, summary, local_root, cloud_root):
+    parts = [
+        "<h1>%s cloud conflict report</h1>" % _esc(TOOL),
+        '<p class="sub">%s %s · local <code>%s</code> vs cloud '
+        "<code>%s</code> · diagnosis only: nothing is synced, "
+        "deleted, or modified, and save values and hash digests are "
+        "never included.</p>" % (
+            _esc(TOOL), _esc(__version__), _esc(local_root),
+            _esc(cloud_root)),
+        _html_cards((
+            ("pairs", summary["pairs"]),
+            ("identical", summary["identical"]),
+            ("differing", summary["differs"]),
+            ("local-only", summary["local_only"]),
+            ("cloud-only", summary["cloud_only"]),
+            ("errors", summary["errors"]),
+        )),
+        '<div class="banner"><p>Overall safer side: %s (evidence '
+        "across all files, not a sync instruction).</p></div>"
+        % _esc(summary["overall_safer_side"]),
+    ]
+    for pair in pairs:
+        rows = []
+        for label in ("local", "cloud"):
+            side = pair[label]
+            if side is None:
+                rows.append("<p class=\"meta\">%s: absent</p>" % label)
+                continue
+            schema_text = (
+                "schema: not checked" if side["schema_pass"] is None
+                else "schema: %s" % ("pass" if side["schema_pass"]
+                                     else "fail"))
+            rows.append(
+                '<p class="meta">%s: <code>%s</code> · %s/%s · size '
+                "%d bytes · modified %s · version %s · %s · %s · "
+                "errors %d · warnings %d</p>%s" % (
+                    label, _esc(side["path"]), _esc(side["format"]),
+                    _esc(side["parse_status"]), side["size"],
+                    _esc(side["modified"]),
+                    _esc(_version_text(side["version"])),
+                    _esc(_checksum_text(side["checksum"])),
+                    _esc(schema_text), side["errors"],
+                    side["warnings"],
+                    _html_findings_table(
+                        side["findings"],
+                        "Findings for %s" % side["path"])))
+        reasons = "".join("<li>%s</li>" % _esc(reason)
+                          for reason in pair["reasons"])
+        warnings = ""
+        if pair["status"] != "identical":
+            warnings = "<p>%s<br>%s</p>" % (
+                _esc(_cloud_overwrite_text(
+                    "local", pair["keep_local_overwrites"])),
+                _esc(_cloud_overwrite_text(
+                    "cloud", pair["keep_cloud_overwrites"])))
+        parts.append(
+            '<section class="candidate"><h2><code>%s</code> %s '
+            "%s</h2>%s<ul>%s</ul>%s</section>" % (
+                _esc(pair["relative_path"]),
+                _badge(pair["status"], pair["status"]),
+                _badge("safer: %s" % pair["safer_side"],
+                       pair["safer_side"]),
+                "".join(rows), reasons, warnings))
+    return _html_shell("%s cloud conflict report" % TOOL,
+                       "\n".join(parts))
+
+
+def cmd_cloud_check(args):
+    for pattern in args.exclude:
+        if not pattern or pattern.startswith("!"):
+            raise UsageError(
+                "invalid --exclude pattern %r (negation patterns are "
+                "not supported)" % (pattern,))
+    schema = None
+    if args.schema:
+        schema = validate_schema_shape(
+            load_json_file(args.schema, "schema"))
+    if args.project_root and not os.path.isdir(args.project_root):
+        raise UsageError("project root is not a directory: %s"
+                         % args.project_root)
+    roots = {}
+    for label, path in (("local", args.local), ("cloud", args.cloud)):
+        try:
+            st = os.stat(path)
+        except OSError as exc:
+            raise UsageError("cannot access %s: %s"
+                             % (path, exc.strerror or exc))
+        if stat.S_ISDIR(st.st_mode):
+            roots[label] = "directory"
+        elif stat.S_ISREG(st.st_mode):
+            roots[label] = "file"
+        else:
+            raise UsageError("not a regular file or directory: %s"
+                             % path)
+    if roots["local"] != roots["cloud"]:
+        raise UsageError(
+            "local and cloud must both be directories or both be "
+            "files (got %s and %s)"
+            % (roots["local"], roots["cloud"]))
+    local_real = os.path.realpath(args.local)
+    cloud_real = os.path.realpath(args.cloud)
+    if os.path.normcase(local_real) == os.path.normcase(cloud_real):
+        raise UsageError(
+            "local and cloud are the same %s; point cloud-check at "
+            "two different copies" % roots["local"])
+    if roots["local"] == "directory":
+        for inner, outer in ((local_real, cloud_real),
+                             (cloud_real, local_real)):
+            try:
+                common = os.path.commonpath((inner, outer))
+            except ValueError:
+                common = None
+            if common is not None and \
+                    os.path.normcase(common) == \
+                    os.path.normcase(outer):
+                raise UsageError(
+                    "one folder is inside the other; cloud-check "
+                    "needs two separate copies")
+    protected_real = set()
+    protected_inodes = set()
+    for protected in (args.schema, args.config):
+        if not protected:
+            continue
+        protected_real.add(
+            os.path.normcase(os.path.realpath(protected)))
+        try:
+            st = os.stat(protected)
+        except OSError:
+            continue
+        protected_inodes.add((st.st_dev, st.st_ino))
+    inventories = {}
+    scan_stats = {}
+    if roots["local"] == "directory":
+        for label, path in (("local", args.local),
+                            ("cloud", args.cloud)):
+            inventories[label], scan_stats[label] = \
+                _cloud_inventory(path, args.exclude,
+                                 args.include_hidden, protected_real,
+                                 protected_inodes)
+        total_bytes = sum(
+            entry["size"] for inventory in inventories.values()
+            for entry in inventory.values()
+            if entry["kind"] == "file")
+        if total_bytes > args.max_total_mb * 1024 * 1024:
+            raise UsageError(
+                "files on both sides total %.3g MB, over the %.3g "
+                "MB limit; raise --max-total-mb or narrow the scan "
+                "with --exclude"
+                % (total_bytes / (1024 * 1024), args.max_total_mb))
+    else:
+        for label, path in (("local", args.local),
+                            ("cloud", args.cloud)):
+            st = os.stat(path)
+            rel = os.path.basename(args.local)
+            inventories[label] = {rel: {
+                "path": path, "kind": "file",
+                "size": st.st_size, "mtime": st.st_mtime}}
+            scan_stats[label] = {"hidden_skipped": 0,
+                                 "excluded_skipped": 0,
+                                 "protected_skipped": 0,
+                                 "symlinks": 0}
+    rels = sorted(
+        set(inventories["local"]) | set(inventories["cloud"]),
+        key=lambda rel: tuple((part.casefold(), part)
+                              for part in rel.split("/")))
+    if len(rels) > args.max_files:
+        raise UsageError(
+            "too many files: %d pair(s) found, limit is %d; raise "
+            "--max-files or narrow the scan with --exclude"
+            % (len(rels), args.max_files))
+    # Case-only path variants: exact pairing above, but flagged,
+    # because Windows filesystems would merge them.
+    casefold_owners = {}
+    for label in ("local", "cloud"):
+        for rel in inventories[label]:
+            casefold_owners.setdefault(rel.casefold(), set()).add(
+                (label, rel))
+    pairs = []
+    for rel in rels:
+        owners = casefold_owners.get(rel.casefold(), set())
+        exact = {(label, rel) for label in ("local", "cloud")}
+        case_variant = bool(owners - exact) and not (
+            rel in inventories["local"]
+            and rel in inventories["cloud"])
+        case_collision = any(
+            sum(1 for owner_label, _r in owners
+                if owner_label == label) > 1
+            for label in ("local", "cloud"))
+        pairs.append(_cloud_pair(
+            rel, inventories["local"].get(rel),
+            inventories["cloud"].get(rel), args, schema,
+            case_variant, case_collision))
+    summary = {
+        "pairs": len(pairs),
+        "identical": sum(1 for p in pairs
+                         if p["status"] == "identical"),
+        "differs": sum(1 for p in pairs if p["status"] == "differs"),
+        "local_only": sum(1 for p in pairs
+                          if p["status"] == "local_only"),
+        "cloud_only": sum(1 for p in pairs
+                          if p["status"] == "cloud_only"),
+        "local_files": len(inventories["local"]),
+        "cloud_files": len(inventories["cloud"]),
+        "errors": sum((p["local"] or {}).get("errors", 0)
+                      + (p["cloud"] or {}).get("errors", 0)
+                      for p in pairs),
+        "warnings": sum((p["local"] or {}).get("warnings", 0)
+                        + (p["cloud"] or {}).get("warnings", 0)
+                        for p in pairs),
+        "unsupported": sum(
+            1 for p in pairs for label in ("local", "cloud")
+            if p[label] is not None
+            and p[label]["parse_status"] == "unsupported"),
+        "parse_failed": sum(
+            1 for p in pairs for label in ("local", "cloud")
+            if p[label] is not None
+            and p[label]["parse_status"] == "failed"),
+    }
+    summary["conflicts"] = (summary["differs"]
+                            + summary["local_only"]
+                            + summary["cloud_only"])
+    for safer in ("local", "cloud", "either", "unclear"):
+        summary["safer_" + safer] = sum(
+            1 for p in pairs if p["safer_side"] == safer)
+    conflict_sides = {p["safer_side"] for p in pairs
+                      if p["status"] != "identical"}
+    if summary["conflicts"] == 0:
+        summary["overall_safer_side"] = (
+            "either" if summary["errors"] == 0 else "unclear")
+    elif len(conflict_sides) == 1 and \
+            conflict_sides <= {"local", "cloud"}:
+        summary["overall_safer_side"] = next(iter(conflict_sides))
+    else:
+        summary["overall_safer_side"] = "unclear"
+    if roots["local"] == "directory":
+        summary["directories_scanned"] = 2
+        for key in ("hidden_skipped", "excluded_skipped",
+                    "protected_skipped", "symlinks"):
+            summary[key] = sum(scan_stats[label][key]
+                               for label in ("local", "cloud"))
+    if args.format == "json":
+        print(json.dumps({
+            "tool": TOOL, "version": __version__,
+            "command": "cloud-check",
+            "local_root": args.local, "cloud_root": args.cloud,
+            "pairs": pairs, "summary": summary,
+        }, ensure_ascii=False, indent=2))
+    elif args.format == "html":
+        print(render_cloud_html(pairs, summary, args.local,
+                                args.cloud))
+    else:
+        sys.stdout.write(render_cloud_text(
+            pairs, summary, args.local, args.cloud))
+    return 0 if summary["conflicts"] == 0 \
+        and summary["errors"] == 0 else 1
+
+
 _UUID_KEY_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -7333,7 +9011,9 @@ def cmd_init(template):
     return run
 
 
-COMPLETION_COMMANDS = ("check", "migrate", "triage", "report", "diff",
+COMPLETION_COMMANDS = ("check", "migrate", "migrate-batch",
+                       "triage", "report",
+                       "cloud-check", "diff",
                        "init-schema", "init-rules", "init-config",
                        "completion")
 COMPLETION_SHELLS = ("bash", "zsh", "fish")
@@ -7348,6 +9028,14 @@ COMPLETION_OPTIONS = {
                 "--output", "--force",
                 "--input-format", "--format", "--max-file-mb",
                 "--project-root", "--checksum", "--help", "-h"),
+    "migrate-batch": ("--config", "--rules", "--to-version",
+                      "--schema", "--expect-versions",
+                      "--determinism-check",
+                      "--input-format", "--format",
+                      "--max-file-mb", "--project-root",
+                      "--checksum", "--exclude", "--include-hidden",
+                      "--max-files", "--max-total-mb",
+                      "--help", "-h"),
     "triage": ("--config", "--schema", "--input-format", "--format",
                "--max-file-mb", "--project-root", "--checksum",
                "--exclude", "--include-hidden", "--max-files",
@@ -7356,6 +9044,10 @@ COMPLETION_OPTIONS = {
                "--max-file-mb", "--project-root", "--checksum",
                "--exclude", "--include-hidden", "--max-files",
                "--max-total-mb", "--help", "-h"),
+    "cloud-check": ("--config", "--schema", "--input-format",
+                    "--format", "--max-file-mb", "--project-root",
+                    "--checksum", "--exclude", "--include-hidden",
+                    "--max-files", "--max-total-mb", "--help", "-h"),
     "diff": ("--config", "--format", "--show-values", "--ignore",
              "--max-changes", "--stat", "--exit-zero",
              "--input-format", "--input-format-old",
@@ -7380,6 +9072,7 @@ COMPLETION_VALUE_OPTIONS = frozenset((
     "--ignore", "--max-changes", "--input-format-old",
     "--input-format-new", "--from", "--from-diff", "--version-field",
     "--unknown-keys", "--array-mode", "--to-version",
+    "--expect-versions",
     "--watch-interval", "--watch-max-runs",
 ))
 COMPLETION_PATH_OPTIONS = (
@@ -7393,19 +9086,27 @@ COMPLETION_OTHER_VALUE_OPTIONS = (
     "--max-file-mb", "--exclude", "--max-files", "--max-total-mb",
     "--top", "--ignore", "--max-changes", "--version-field",
     "--to-version", "--watch-interval", "--watch-max-runs",
+    "--expect-versions",
 )
 # --format choices differ per command: only check has github/sarif;
 # migrate has neither github/sarif nor html.
 COMPLETION_FORMATS = {
     "check": "text json github sarif html",
     "migrate": "text json",
+    "migrate-batch": "text json",
     "triage": "text json html",
     "report": "text json html",
+    "cloud-check": "text json html",
     "diff": "text json",
+}
+# --input-format choices differ per command: only check accepts
+# store-var (stage 1), like --format choices above.
+COMPLETION_INPUT_FORMATS = {
+    "check": "auto json config tres store-var",
+    "other": "auto json config tres",
 }
 COMPLETION_CHOICES = {
     "--fail-on": "error warning never",
-    "--input-format": "auto json config tres",
     "--input-format-old": "auto json config tres",
     "--input-format-new": "auto json config tres",
     "--checksum": "auto off",
@@ -7439,12 +9140,24 @@ def render_completion(shell):
             "                    COMPREPLY=( $(compgen -W "
             "\"%s\" -- \"$cur\") )" % COMPLETION_FORMATS["check"],
             "                elif [ \"$cmd\" = \"triage\" ] || "
-            "[ \"$cmd\" = \"report\" ]; then",
+            "[ \"$cmd\" = \"report\" ] || "
+                "[ \"$cmd\" = \"cloud-check\" ]; then",
             "                    COMPREPLY=( $(compgen -W "
             "\"%s\" -- \"$cur\") )" % COMPLETION_FORMATS["triage"],
             "                else",
             "                    COMPREPLY=( $(compgen -W "
             "\"%s\" -- \"$cur\") )" % COMPLETION_FORMATS["migrate"],
+            "                fi",
+            "                return 0 ;;",
+        ]
+        lines += [
+            "            --input-format)",
+            "                if [ \"$cmd\" = \"check\" ]; then",
+            "                    COMPREPLY=( $(compgen -W "
+            "\"%s\" -- \"$cur\") )" % COMPLETION_INPUT_FORMATS["check"],
+            "                else",
+            "                    COMPREPLY=( $(compgen -W "
+            "\"%s\" -- \"$cur\") )" % COMPLETION_INPUT_FORMATS["other"],
             "                fi",
             "                return 0 ;;",
         ]
@@ -7472,7 +9185,8 @@ def render_completion(shell):
             % " ".join("=" + c
                        for c in COMPLETION_FORMATS["check"].split()),
             "                elif [ \"$cmd\" = \"triage\" ] || "
-            "[ \"$cmd\" = \"report\" ]; then",
+            "[ \"$cmd\" = \"report\" ] || "
+                "[ \"$cmd\" = \"cloud-check\" ]; then",
             "                    COMPREPLY=( $(compgen -W \"%s\" "
             "-- \"$cur\") )"
             % " ".join("=" + c
@@ -7487,12 +9201,36 @@ def render_completion(shell):
             "                COMPREPLY=( $(compgen -W "
             "\"%s\" -- \"$cur\") )" % COMPLETION_FORMATS["check"],
             "            elif [ \"$cmd\" = \"triage\" ] || "
-            "[ \"$cmd\" = \"report\" ]; then",
+            "[ \"$cmd\" = \"report\" ] || "
+                "[ \"$cmd\" = \"cloud-check\" ]; then",
             "                COMPREPLY=( $(compgen -W "
             "\"%s\" -- \"$cur\") )" % COMPLETION_FORMATS["triage"],
             "            else",
             "                COMPREPLY=( $(compgen -W "
             "\"%s\" -- \"$cur\") )" % COMPLETION_FORMATS["migrate"],
+            "            fi",
+            "            return 0 ;;",
+        ]
+        lines += [
+            "        --input-format)",
+            "            if [ \"$cur\" = \"=\" ]; then",
+            "                if [ \"$cmd\" = \"check\" ]; then",
+            "                    COMPREPLY=( $(compgen -W \"%s\" "
+            "-- \"$cur\") )"
+            % " ".join("=" + c
+                       for c in COMPLETION_INPUT_FORMATS["check"].split()),
+            "                else",
+            "                    COMPREPLY=( $(compgen -W \"%s\" "
+            "-- \"$cur\") )"
+            % " ".join("=" + c
+                       for c in COMPLETION_INPUT_FORMATS["other"].split()),
+            "                fi",
+            "            elif [ \"$cmd\" = \"check\" ]; then",
+            "                COMPREPLY=( $(compgen -W "
+            "\"%s\" -- \"$cur\") )" % COMPLETION_INPUT_FORMATS["check"],
+            "            else",
+            "                COMPREPLY=( $(compgen -W "
+            "\"%s\" -- \"$cur\") )" % COMPLETION_INPUT_FORMATS["other"],
             "            fi",
             "            return 0 ;;",
         ]
@@ -7525,7 +9263,8 @@ def render_completion(shell):
             % " ".join("--format=" + c
                        for c in COMPLETION_FORMATS["check"].split()),
             "            elif [ \"$cmd\" = \"triage\" ] || "
-            "[ \"$cmd\" = \"report\" ]; then",
+            "[ \"$cmd\" = \"report\" ] || "
+                "[ \"$cmd\" = \"cloud-check\" ]; then",
             "                COMPREPLY=( $(compgen -W \"%s\" "
             "-- \"$cur\") )"
             % " ".join("--format=" + c
@@ -7535,6 +9274,21 @@ def render_completion(shell):
             "-- \"$cur\") )"
             % " ".join("--format=" + c
                        for c in COMPLETION_FORMATS["migrate"].split()),
+            "            fi",
+            "            return 0 ;;",
+        ]
+        lines += [
+            "        --input-format=*)",
+            "            if [ \"$cmd\" = \"check\" ]; then",
+            "                COMPREPLY=( $(compgen -W \"%s\" "
+            "-- \"$cur\") )"
+            % " ".join("--input-format=" + c
+                       for c in COMPLETION_INPUT_FORMATS["check"].split()),
+            "            else",
+            "                COMPREPLY=( $(compgen -W \"%s\" "
+            "-- \"$cur\") )"
+            % " ".join("--input-format=" + c
+                       for c in COMPLETION_INPUT_FORMATS["other"].split()),
             "            fi",
             "            return 0 ;;",
         ]
@@ -7624,7 +9378,8 @@ def render_completion(shell):
             % " ".join("--format=" + c
                        for c in COMPLETION_FORMATS["check"].split()),
             "            elif [[ \"${words[2]}\" == \"triage\" || "
-            "\"${words[2]}\" == \"report\" ]]; then",
+            "\"${words[2]}\" == \"report\" || "
+            "\"${words[2]}\" == \"cloud-check\" ]]; then",
             "                compadd -- %s"
             % " ".join("--format=" + c
                        for c in COMPLETION_FORMATS["triage"].split()),
@@ -7632,6 +9387,19 @@ def render_completion(shell):
             "                compadd -- %s"
             % " ".join("--format=" + c
                        for c in COMPLETION_FORMATS["migrate"].split()),
+            "            fi",
+            "            return ;;",
+        ]
+        lines += [
+            "        --input-format=*)",
+            "            if [[ \"${words[2]}\" == \"check\" ]]; then",
+            "                compadd -- %s"
+            % " ".join("--input-format=" + c
+                       for c in COMPLETION_INPUT_FORMATS["check"].split()),
+            "            else",
+            "                compadd -- %s"
+            % " ".join("--input-format=" + c
+                       for c in COMPLETION_INPUT_FORMATS["other"].split()),
             "            fi",
             "            return ;;",
         ]
@@ -7658,10 +9426,20 @@ def render_completion(shell):
             "            if [[ \"${words[2]}\" == \"check\" ]]; then",
             "                compadd -- %s" % COMPLETION_FORMATS["check"],
             "            elif [[ \"${words[2]}\" == \"triage\" || "
-            "\"${words[2]}\" == \"report\" ]]; then",
+            "\"${words[2]}\" == \"report\" || "
+            "\"${words[2]}\" == \"cloud-check\" ]]; then",
             "                compadd -- %s" % COMPLETION_FORMATS["triage"],
             "            else",
             "                compadd -- %s" % COMPLETION_FORMATS["migrate"],
+            "            fi",
+            "            return ;;",
+        ]
+        lines += [
+            "        --input-format)",
+            "            if [[ \"${words[2]}\" == \"check\" ]]; then",
+            "                compadd -- %s" % COMPLETION_INPUT_FORMATS["check"],
+            "            else",
+            "                compadd -- %s" % COMPLETION_INPUT_FORMATS["other"],
             "            fi",
             "            return ;;",
         ]
@@ -7720,7 +9498,8 @@ def render_completion(shell):
             "and not __fish_seen_subcommand_from %s' -a '%s'"
             % (TOOL, shells, shells),
             "complete -c %s -n '__fish_seen_subcommand_from "
-            "check migrate triage report diff init-schema init-rules "
+            "check migrate triage report cloud-check diff init-schema "
+            "init-rules "
             "init-config' -F" % TOOL,
         ]
         for command in COMPLETION_COMMANDS:
@@ -7738,6 +9517,11 @@ def render_completion(shell):
                         line += " -F"
                     if option == "--format":
                         line += " -a '%s'" % COMPLETION_FORMATS[command]
+                    elif option == "--input-format":
+                        line += " -a '%s'" % (
+                            COMPLETION_INPUT_FORMATS["check"]
+                            if command == "check" else
+                            COMPLETION_INPUT_FORMATS["other"])
                     elif option in COMPLETION_CHOICES:
                         line += " -a '%s'" % COMPLETION_CHOICES[option]
                 lines.append(line)
@@ -7789,6 +9573,27 @@ def _version_arg(text):
     return value
 
 
+def _expect_versions_arg(text):
+    """Parse --expect-versions "1,2,3" into a list of numbers."""
+    versions = []
+    for part in str(text).split(","):
+        part = part.strip()
+        if not part:
+            raise argparse.ArgumentTypeError(
+                "--expect-versions needs comma-separated version "
+                "numbers, got %r" % text)
+        try:
+            value = float(part)
+        except ValueError:
+            raise argparse.ArgumentTypeError(
+                "--expect-versions version is not a number: %r" % part)
+        if not math.isfinite(value):
+            raise argparse.ArgumentTypeError(
+                "--expect-versions version is not finite: %r" % part)
+        versions.append(int(value) if value.is_integer() else value)
+    return versions
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog=TOOL,
@@ -7809,7 +9614,14 @@ def build_parser():
                               "against the config folder)")
     p_check.add_argument("--schema", metavar="FILE")
     p_check.add_argument("--input-format", default=None,
-                         choices=("auto", "json", "config", "tres"))
+                         choices=("auto", "json", "config", "tres",
+                                 "store-var"),
+                         help="input format (default auto from "
+                              "the extension; store-var reads "
+                              "Godot 4 FileAccess.store_var "
+                              "frames and must be named "
+                              "explicitly, it is never "
+                              "auto-detected or scanned)")
     p_check.add_argument("--format", default=None,
                          choices=("text", "json", "github", "sarif",
                                   "html"),
@@ -7892,6 +9704,61 @@ def build_parser():
                           "present (default auto; off skips them)")
     p_mig.set_defaults(func=cmd_migrate)
 
+    p_batch = sub.add_parser(
+        "migrate-batch",
+        help="preview a migration over many saves (files and/or "
+             "directories); preview only, nothing is ever written")
+    p_batch.add_argument("paths", nargs="+", metavar="path",
+                         help="save files and/or directories "
+                              "(directories are scanned "
+                              "recursively)")
+    p_batch.add_argument("--config", metavar="FILE",
+                         help="read settings from config FILE "
+                              "(JSON; CLI options win, relative "
+                              "paths resolve against the config "
+                              "folder)")
+    p_batch.add_argument("--rules", metavar="FILE",
+                         help="migration rules FILE (or 'rules' "
+                              "in --config); either single-step "
+                              "rules or chain rules with 'steps'")
+    p_batch.add_argument("--to-version", type=_version_arg,
+                         default=None, metavar="N",
+                         help="chain rules only: migrate up to "
+                              "version N (default: latest "
+                              "reachable version)")
+    p_batch.add_argument("--schema", metavar="FILE",
+                         help="validate each migrated result "
+                              "against schema FILE; schema "
+                              "errors mark that file failed")
+    p_batch.add_argument("--input-format", default=None,
+                         choices=("auto", "json", "config", "tres"))
+    p_batch.add_argument("--format", default=None,
+                         choices=("text", "json"))
+    p_batch.add_argument("--max-file-mb", type=float,
+                         default=None, metavar="N")
+    p_batch.add_argument("--project-root", metavar="DIR")
+    p_batch.add_argument("--checksum", default=None,
+                         choices=("auto", "off"),
+                         help="verify <file>.sha256/.md5 "
+                              "sidecars when present (default "
+                              "auto; off skips them; a mismatch "
+                              "is shown but does not fail the "
+                              "preview)")
+    p_batch.add_argument("--expect-versions", type=_expect_versions_arg,
+                         default=None, metavar="N,N,...",
+                         help="release fixture gate: fail (exit 1) "
+                              "unless at least one fixture save is "
+                              "present at each listed version")
+    p_batch.add_argument("--determinism-check", action="store_true",
+                         default=None,
+                         help="release fixture gate: preview every "
+                              "file twice from a fresh read and fail "
+                              "(exit 1) if any result differs; the "
+                              "comparison fingerprint is internal "
+                              "and never printed")
+    _add_scan_arguments(p_batch, "migrate-batch")
+    p_batch.set_defaults(func=cmd_migrate_batch)
+
     p_tri = sub.add_parser(
         "triage", help="rank recovery candidates without modifying them")
     p_tri.add_argument("paths", nargs="+", metavar="path",
@@ -7953,6 +9820,40 @@ def build_parser():
                             "present (default auto; off skips them)")
     _add_scan_arguments(p_rep, "report")
     p_rep.set_defaults(func=cmd_report)
+
+    p_cloud = sub.add_parser(
+        "cloud-check",
+        help="diagnose a local-vs-cloud save conflict (two folders "
+             "or two files) without syncing or modifying anything")
+    p_cloud.add_argument("local",
+                         help="local save folder (or single file)")
+    p_cloud.add_argument("cloud",
+                         help="cloud copy folder (or single file), "
+                              "for example a downloaded Steam Cloud "
+                              "snapshot")
+    p_cloud.add_argument("--config", metavar="FILE",
+                         help="read settings from config FILE (JSON; "
+                              "CLI options win, relative paths "
+                              "resolve against the config folder)")
+    p_cloud.add_argument("--schema", metavar="FILE",
+                         help="validate parseable saves on both "
+                              "sides against schema FILE")
+    p_cloud.add_argument("--input-format", default=None,
+                         choices=("auto", "json", "config", "tres"))
+    p_cloud.add_argument("--format", default=None,
+                         choices=("text", "json", "html"),
+                         help="report format (default text; html "
+                              "prints a single-file HTML report)")
+    p_cloud.add_argument("--max-file-mb", type=float,
+                         default=None, metavar="N")
+    p_cloud.add_argument("--project-root", metavar="DIR")
+    p_cloud.add_argument("--checksum", default=None,
+                         choices=("auto", "off"),
+                         help="verify <file>.sha256/.md5 sidecars "
+                              "when present (default auto; off "
+                              "skips them)")
+    _add_scan_arguments(p_cloud, "cloud-check")
+    p_cloud.set_defaults(func=cmd_cloud_check)
 
     p_diff = sub.add_parser(
         "diff", help="compare two save files by key path")

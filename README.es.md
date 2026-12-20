@@ -32,10 +32,13 @@ cuenta con su respaldo.
   los caracteres de control en rutas, nombres de clave y mensajes,
   para que una clave manipulada no pueda repintar la terminal ni
   falsificar líneas del informe.
-- **Los formatos binarios no están soportados.** Solo se leen formatos
+- **Los formatos binarios casi no están soportados.** Se leen formatos
   de texto: JSON, ConfigFile (`.cfg`) y recursos de texto (`.tres`).
-  Los archivos binarios como `.res` se reportan como no soportados en
-  lugar de provocar un fallo. Un archivo `.res` nombrado
+  La única excepción son los marcos `FileAccess.store_var` de Godot 4,
+  leídos estructuralmente con `check --input-format store-var` solo en
+  archivos nombrados explícitamente (nunca se detectan automáticamente
+  ni se escanean directorios). Otros archivos binarios como `.res` se
+  reportan como no soportados en lugar de provocar un fallo. Un archivo `.res` nombrado
   explícitamente (incluidos los sufijos de copia) solo recibe un
   diagnóstico acotado de la cabecera: contenedor (`RSRC`/`RSCC`),
   versiones del motor y del formato binario y tipo raíz, o la
@@ -75,8 +78,10 @@ godot-save-doctor check save.json
 ```text
 godot-save-doctor check <path...> [options]
 godot-save-doctor migrate <file> [--rules FILE] [--to-version N] [--schema FILE] [--output FILE] [--force] [--input-format auto|json|config|tres] [--format text|json] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE]
+godot-save-doctor migrate-batch <path...> [--rules FILE] [--to-version N] [--schema FILE] [--expect-versions N,N,...] [--determinism-check] [--input-format auto|json|config|tres] [--format text|json] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N]
 godot-save-doctor triage <path...> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N] [--top N]
 godot-save-doctor report <path...> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N]
+godot-save-doctor cloud-check <local> <cloud> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N]
 godot-save-doctor diff <old> <new> [--format text|json] [--show-values] [--ignore PATH] [--max-changes N] [--stat] [--exit-zero] [--input-format auto|json|config|tres] [--input-format-old auto|json|config|tres] [--input-format-new auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--strict-number-types] [--array-mode index|sequence] [--config FILE]
 godot-save-doctor init-schema [path] [--from FILE ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--infer-enums] [--unknown-keys warn|error|ignore]
 godot-save-doctor init-rules [path] [--from-diff OLD NEW ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--copy-values]
@@ -94,7 +99,7 @@ Comprueba uno o más archivos de guardado en busca de corrupción y, con
 | Opción | Significado |
 | --- | --- |
 | `--schema FILE` | Validar contra un archivo JSON de esquema (ver abajo) |
-| `--input-format auto\|json\|config\|tres` | Formato de entrada; `auto` (por defecto) decide por la extensión interior tras quitar un sufijo de copia (`.bak`, `.old`, `.tmp`, `.corrupt.bak`), así que `save.json.bak` se lee como JSON |
+| `--input-format auto\|json\|config\|tres\|store-var` | Formato de entrada; `auto` (por defecto) decide por la extensión interior tras quitar un sufijo de copia (`.bak`, `.old`, `.tmp`, `.corrupt.bak`), así que `save.json.bak` se lee como JSON. `store-var` (solo `check`) lee marcos `FileAccess.store_var` de Godot 4 en archivos nombrados explícitamente; nunca se detecta automáticamente ni se busca en directorios |
 | `--format text\|json\|github\|sarif\|html` | Formato de salida (por defecto `text`); `github` imprime anotaciones de GitHub Actions (`::error file=...,line=...,title=GSD...::...`), una por hallazgo, para CI; `sarif` imprime un informe JSON SARIF 2.1.0 puro (ruleId = código GSD, resumen en `runs[0].properties.summary`) para subir a code scanning; `html` imprime un informe HTML de un solo archivo (ver abajo). Nunca incluye valores del guardado |
 | `--fail-on error\|warning\|never` | Severidad mínima que hace que el código de salida sea 1 (por defecto `error`) |
 | `--max-file-mb N` | Señalar archivos de más de `N` MB (por defecto `16`; superar el límite es una advertencia y el análisis continúa, pero los archivos de más de 64 MB son un error y no se analizan) |
@@ -143,6 +148,39 @@ omitidos) y nunca valores del guardado; JSON añade un objeto
 escribir nada, y los errores de esquema abortan la escritura. Los
 archivos de reglas de un solo paso siguen funcionando igual.
 
+### `migrate-batch`
+
+Previsualiza la misma migración sobre muchas partidas a la vez:
+archivos nombrados y/o directorios (escaneo recursivo,
+`--max-files` por defecto 1000), y nunca escribe nada: no existe
+la opción `--output`. Cada archivo se previsualiza por separado y
+se informa con su formato, la versión antes/después, el número de
+operaciones aplicadas/omitidas y los hallazgos; un archivo que no
+se analiza, una versión que las reglas no cubren, una operación
+fallida o un error de esquema marca solo ese archivo como fallido
+y el resto continúa. `--rules`, `--to-version` y `--schema`
+funcionan como en `migrate`, igual que `--config` (claves comunes,
+`rules`, `schema`, `to_version` y las claves de escaneo de
+directorios) y los archivos de suma (se muestran, nunca bloquean).
+Código de salida 0 solo si todos los archivos se previsualizan sin
+problemas, 1 si alguno falla y 2 para errores de uso antes de
+empezar. Úselo para comprobar una nueva cadena de migración contra
+toda una carpeta de partidas antes de publicarla.
+
+Como puerta de compatibilidad de fixtures en CI, añade
+`--expect-versions 1,2,3` (falla con código de salida 1 salvo que
+haya al menos un fixture en cada versión listada; se informan las
+versiones presentes, ausentes e inesperadas y el conteo por
+versión), `--determinism-check` (previsualiza cada archivo dos
+veces desde una lectura nueva y falla si algún resultado difiere;
+la huella de comparación es interna y nunca se imprime) y
+`--schema` (`schema_status` por archivo y conteos de
+aprobados/fallidos/no comprobados). El informe JSON lleva los
+mismos datos en `summary.gate` y la salida de texto termina con
+`gate: PASS` o `gate: FAIL`. Las claves de configuración son
+`expect_versions` (lista de números) y `determinism_check`
+(true/false).
+
 ### `triage`
 
 Ordena varios archivos candidatos (por ejemplo `save.json`,
@@ -187,6 +225,56 @@ par, `--max-files` vale `100` por defecto en `report`. Las opciones
 son las de `triage`: `--schema`, `--format text|json|html`, las
 opciones de escaneo de directorios y `--config` (claves: las
 comunes, `schema` y las de escaneo de directorios).
+
+### `cloud-check`
+
+Diagnostica un conflicto de guardado local frente a nube —por
+ejemplo, cuando Steam Cloud pregunta qué copia conservar— sin
+sincronizar nada:
+
+```bash
+godot-save-doctor cloud-check saves-local/ saves-cloud-download/ --schema schema.json
+```
+
+Ambos argumentos son carpetas o ambos son archivos únicos; mezclar,
+repetir la misma carpeta o anidar una dentro de otra es un error de
+uso (código de salida 2). El contenido se empareja por ruta relativa
+y se inventaría **cada** archivo, incluidos guardados binarios,
+capturas y sidecars de checksum (las entradas ocultas y
+`.godot`/`.git`/`.hg`/`.svn` bajo la raíz se omiten como en el
+escaneo de directorios; se aplican `--exclude`, `--include-hidden`,
+`--max-files` —1000 pares por defecto— y `--max-total-mb`, y un
+archivo de esquema/config dentro de una carpeta se excluye). Los
+enlaces simbólicos se registran pero nunca se siguen.
+
+Por par, el informe muestra presencia (`identical`, `differs`,
+`local_only`, `cloud_only`), tamaño, hora de modificación, si el
+contenido coincide por hash (los resúmenes se comparan internamente
+y nunca se imprimen), estado de análisis, paso/fallo de esquema con
+`--schema`, versión del guardado, estado de checksum y recuentos de
+errores/avisos. Los archivos no compatibles se comparan por hash
+pero no se analizan. Cuando ambos lados se analizan, se incluyen los
+recuentos de rutas de clave cambiadas (local -> nube) y se advierte
+qué sobrescribiría conservar cada lado: pérdida del archivo entero
+en pares de un solo lado o no analizables; en caso contrario, el
+número de rutas que solo existen en el otro lado más las que
+difieren. Nunca se imprimen valores del guardado.
+
+Cada par recibe además un juicio `safer_side` (`local`, `cloud`,
+`either`, `unclear`) con sus razones, y un lado global cuando todo
+conflicto se inclina igual. Es evidencia, no un veredicto: una copia
+que se analiza sin errores (esquema/checksum incluidos) gana a una
+más nueva pero corrupta, pero una versión mayor frente a una hora
+más nueva, o un archivo que solo existe en un lado (pudo borrarse a
+propósito), se informa como `unclear`. Las horas pueden desviarse
+por diferencias de reloj entre máquinas. Las rutas que solo difieren
+en mayúsculas se señalan, porque chocan en sistemas de archivos que
+no las distinguen. Nada se sincroniza, sube, descarga, borra ni
+modifica. El código de salida es 0 solo cuando cada par es idéntico
+y ningún lado tiene errores (copias corruptas idénticas también dan
+1); cualquier diferencia, archivo de un solo lado o error da 1. Las
+opciones coinciden con `report`, incluidos
+`--format text|json|html` y `--config`.
 
 ### `diff`
 
@@ -331,8 +419,8 @@ partida también puede editar el archivo. Los resúmenes nunca se
 imprimen. En `triage` la tabla de puntos no cambia, pero una
 discrepancia bloquea el veredicto `viable` y desempata (coincide,
 sin archivo, formato incorrecto, discrepancia). `migrate` solo
-muestra los hallazgos de suma; nunca crea ni actualiza el archivo
-del resultado.
+muestra los hallazgos de suma; nunca crea ni actualiza un archivo
+de suma para el archivo del resultado.
 
 ### Supresión por línea base
 
@@ -399,7 +487,8 @@ pedirla es un error de uso (código de salida 2).
 ### Archivo de configuración
 
 `check`, `migrate`, `triage`, `report` y `diff` aceptan `--config FILE`, un objeto
-JSON con ajustes. Las opciones de la línea de comandos ganan sobre
+JSON con ajustes, para que los scripts de CI y de soporte no repitan
+listas largas de opciones. Las opciones de la línea de comandos ganan sobre
 los valores de configuración. Las rutas relativas de la configuración
 se resuelven contra la carpeta del archivo de configuración, no contra
 la carpeta de trabajo. Las claves desconocidas, las que no pertenecen
@@ -419,7 +508,7 @@ mismas opciones que la opción correspondiente. `init-config` imprime
 una plantilla con las claves comunes o la escribe en una ruta sin
 sobrescribir un archivo existente.
 
-Claves de escaneo de directorios para `check` y `triage`:
+Claves de escaneo de directorios para `check`, `triage` y `report`:
 `exclude` (lista de cadenas glob; un `--exclude` de CLI reemplaza
 la lista de configuración), `include_hidden` (booleano),
 `max_files` (entero positivo) y `max_total_mb` (número positivo);
@@ -522,8 +611,27 @@ sugieren nombres de archivo.
 
 ## Qué comprueba
 
-Los hallazgos llevan un código de comprobación (`GSD001`–`GSD041`,
-tabla siguiente; en 0.4.2 la tabla aún puede cambiar) y una severidad
+Los guardados JSON escritos con `JSON.from_native()` de Godot 4.4+ se reconocen cuando la raíz del documento es un envoltorio `{"type": ..., "args": [...]}`: los envoltorios Dictionary/Array se convierten en objetos/arrays, los envoltorios Variant (por ejemplo `Vector2`) se validan en número y tipo de argumentos y participan en las comprobaciones de esquema `variant` y en `diff` como valores Variant, las cadenas con prefijo `s:` pierden el prefijo y las claves de diccionario no textuales aparecen como su texto de constructor. Los envoltorios mal formados son errores `GSD042` y los objetos nunca se instancian. El JSON normal que solo tiene campos `type`/`args` no se reescribe, y `migrate --output` vuelve a codificar la forma de envoltorio.
+
+Los guardados `FileAccess.store_var` de Godot 4 se comprueban
+estructuralmente con `check --input-format store-var`: se decodifica
+el paquete Variant de cada marco con prefijo de longitud
+(Dictionary/Array se convierten en objetos/arrays, los valores
+matemáticos y packed en valores Variant para el esquema, varios
+marcos se decodifican como lista), las longitudes y conteos
+declarados se verifican contra los bytes presentes, el anidamiento
+se limita a 100 niveles y los valores guardados nunca se imprimen
+(las claves de diccionario no textuales aparecen como marcadores
+solo de tipo). Los marcos o paquetes mal formados son errores
+`GSD043`. El contenido Object/Callable/Signal/RID se reporta como
+`GSD044` (advertencia): los objetos nunca se instancian y las
+identidades, nombres de clase y rutas de script se descartan sin
+leerse. No se leen paquetes de Godot 3, paquetes `var_to_bytes` sin
+el prefijo de longitud de `store_var`, ni envoltorios cifrados o
+comprimidos. Otros comandos aún no aceptan `store-var`.
+
+Los hallazgos llevan un código de comprobación (`GSD001`–`GSD044`,
+tabla siguiente; en 0.5.0 la tabla aún puede cambiar) y una severidad
 `error`, `warning` o `info`. Las categorías incluyen:
 
 - Archivos vacíos, contenido binario / bytes NUL, UTF-8 no válido, un
@@ -584,19 +692,24 @@ duplicadas y propiedades `.tres` duplicadas).
 | `GSD032` | warning | recurso ext/sub sin id |
 | `GSD033` | error | propiedad fuera de toda sección, o bajo la cabecera `[gd_resource]`/`[ext_resource]` (esas cabeceras no tienen cuerpo de propiedades) |
 | `GSD034` | warning | referencia ExtResource/SubResource desconocida |
-| `GSD035` | error | discrepancia con el archivo de suma (partida corrupta o archivo obsoleto) |
+| `GSD035` | error | discrepancia con el archivo de suma (la partida puede estar corrupta o el archivo de suma puede estar obsoleto) |
 | `GSD036` | warning | archivo de suma con formato incorrecto; no verificado |
 | `GSD037` | warning | archivo de suma ilegible o demasiado grande; no verificado |
 | `GSD038` | info | entradas de línea base obsoletas sin hallazgo coincidente; regenere la línea base |
 | `GSD039` | warning | discrepancia entre el formato `.tres` y el estilo de id (p. ej. id de texto o `uid` en `format=2`, id entero en `format=3`) |
 | `GSD040` | error | cabecera `.res` dañada (magic incorrecto, truncada, longitud de cadena implausible o aritmética de tamaños `RSCC` incorrecta) |
 | `GSD041` | warning | cabecera `.res` fuera del rango conocido (motor/formato binario más nuevo o flags de cabecera desconocidos) |
+| `GSD042` | error | envoltorio `JSON.from_native` mal formado (tipo desconocido, número/tipo de argumentos incorrecto, args de Dictionary impares) |
+| `GSD043` | error | marco `store_var` / paquete Variant mal formado (truncado, tipo/flags desconocidos, conteo que supera el marco, clave de Dictionary duplicada) |
+| `GSD044` | warning | contenido de identidad/objeto en `store_var`; no se instancia ni se inspecciona, identidades no reportadas |
 
 Con `--format json`, el informe es un único objeto JSON:
 `{tool, version, command, files: [{path, format, ok,
 checksum: {status, sidecars: [{file, algorithm, status}]},
 findings: [{code, severity, message, line?, key?}], suppressed: [...],
-binary_resource?: {container, header_ok, ...}}],
+binary_resource?: {container, header_ok, ...},
+store_var?: {frames, root_types, values, packed_elements,
+identity_values}}],
 summary: {files, errors, warnings, infos, suppressed}}`.
 
 ## Formato del esquema
@@ -793,13 +906,14 @@ También se ofrece un hook de pre-commit:
       files: ^saves/
 ```
 
-Las opciones extra de `check` van en `args`. Por defecto coincide con todos los archivos `.json`, `.cfg` y `.tres` (incluidos sufijos de copia, sin distinguir mayúsculas), así que acótalo con `files:` a tus fixtures de guardado; un JSON ajeno como un tsconfig con comentarios se reportaría como corrupto. Ten en cuenta el compromiso: para que `args` siga siendo usable, no se puede poner un separador `--` antes de los nombres que pre-commit añade, así que un archivo llamado como una opción (por ejemplo `--config=evil.json`) se interpretaría como opción. No uses este hook con nombres no confiables; para contenido de pull requests usa la GitHub Action anterior, que sí usa `--`.
+Las opciones extra de `check` van en `args`. Por defecto coincide con todos los archivos `.json`, `.cfg` y `.tres` (incluidos sufijos de copia, sin distinguir mayúsculas), así que acótalo con `files:` a tus fixtures de guardado; un JSON ajeno como un tsconfig con comentarios, si no se acota, se reportaría como corrupto. Ten en cuenta el compromiso: para que `args` siga siendo usable, no se puede poner un separador `--` antes de los nombres que pre-commit añade, así que un archivo confirmado (committed) cuyo nombre parece una opción (por ejemplo `--config=evil.json`) se interpretaría como opción. No uses este hook con nombres no confiables; para contenido de pull requests usa la GitHub Action anterior, que sí usa `--`.
 
 ## Limitaciones
 
-- Solo formatos de texto (JSON, ConfigFile `.cfg`, `.tres`). Los
-  guardados binarios (`.res`, la serialización Variant binaria de Godot,
-  guardados cifrados) se reportan como no soportados; no se analizan ni
+- Formatos de texto (JSON, ConfigFile `.cfg`, `.tres`), más marcos
+  `store_var` de Godot 4 solo en `check`. Otros guardados binarios
+  (`.res`, paquetes Variant binarios de Godot 3, guardados cifrados o
+  comprimidos) se reportan como no soportados; no se analizan ni
   se convierten. En un `.res` nombrado explícitamente solo se
   ejecuta el diagnóstico acotado de cabecera descrito arriba; una
   cabecera sana no significa que el cuerpo esté intacto.

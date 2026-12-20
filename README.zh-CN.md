@@ -22,8 +22,11 @@
   例外是配置文件无法启用的 `diff --show-values`。）纯文本输出还会
   转义路径、键名和消息中的控制字符，因此伪造的键无法重绘终端或
   伪造报告行。
-- **不支持二进制格式。** 只读取文本格式：JSON、ConfigFile
-  （`.cfg`）和文本资源（`.tres`）。`.res` 等二进制文件会被报告为
+- **基本不支持二进制格式。** 读取文本格式：JSON、ConfigFile
+  （`.cfg`）和文本资源（`.tres`）。唯一例外是 Godot 4
+  `FileAccess.store_var` 帧，仅对显式指定的文件用
+  `check --input-format store-var` 做结构读取（永不自动检测，
+  也不扫描目录）。`.res` 等其他二进制文件会被报告为
   不支持，而不是导致崩溃。显式指定的 `.res` 文件（包括备份
   后缀）只会接受有界的头部诊断：容器（`RSRC`/`RSCC`）、引擎与
   二进制格式版本、根类型，或 `RSCC` 压缩包装的大小运算；但
@@ -60,8 +63,10 @@ godot-save-doctor check save.json
 ```text
 godot-save-doctor check <path...> [options]
 godot-save-doctor migrate <file> [--rules FILE] [--to-version N] [--schema FILE] [--output FILE] [--force] [--input-format auto|json|config|tres] [--format text|json] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE]
+godot-save-doctor migrate-batch <path...> [--rules FILE] [--to-version N] [--schema FILE] [--expect-versions N,N,...] [--determinism-check] [--input-format auto|json|config|tres] [--format text|json] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N]
 godot-save-doctor triage <path...> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N] [--top N]
 godot-save-doctor report <path...> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N]
+godot-save-doctor cloud-check <local> <cloud> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N]
 godot-save-doctor diff <old> <new> [--format text|json] [--show-values] [--ignore PATH] [--max-changes N] [--stat] [--exit-zero] [--input-format auto|json|config|tres] [--input-format-old auto|json|config|tres] [--input-format-new auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--strict-number-types] [--array-mode index|sequence] [--config FILE]
 godot-save-doctor init-schema [path] [--from FILE ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--infer-enums] [--unknown-keys warn|error|ignore]
 godot-save-doctor init-rules [path] [--from-diff OLD NEW ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--copy-values]
@@ -79,7 +84,7 @@ godot-save-doctor --help
 | 选项 | 含义 |
 | --- | --- |
 | `--schema FILE` | 按架构 JSON 文件校验（见下文） |
-| `--input-format auto\|json\|config\|tres` | 输入格式；默认 `auto` 先去掉备份后缀（`.bak`、`.old`、`.tmp`、`.corrupt.bak`），再按内层扩展名判断，因此 `save.json.bak` 按 JSON 读取 |
+| `--input-format auto\|json\|config\|tres\|store-var` | 输入格式；默认 `auto` 先去掉备份后缀（`.bak`、`.old`、`.tmp`、`.corrupt.bak`），再按内层扩展名判断，因此 `save.json.bak` 按 JSON 读取. `store-var`（仅 `check`）读取显式指定文件中的 Godot 4 `FileAccess.store_var` 帧，永不自动检测，也不在目录中扫描 |
 | `--format text\|json\|github\|sarif\|html` | 输出格式（默认 `text`）；`github` 为 CI 输出 GitHub Actions 注释（`::error file=...,line=...,title=GSD...::...`），每条 finding 一行；`sarif` 输出纯 SARIF 2.1.0 JSON 报告（ruleId = GSD 代码，摘要在 `runs[0].properties.summary`），供代码扫描上传；`html` 输出单文件 HTML 报告（见下文）。永不包含存档值 |
 | `--fail-on error\|warning\|never` | 使退出码为 1 的最低严重程度（默认 `error`） |
 | `--max-file-mb N` | 标记大于 `N` MB 的文件（默认 `16`；超过上限时警告并继续解析，超过 64MB 时为错误且不解析） |
@@ -113,12 +118,34 @@ godot-save-doctor --help
 "operations": [...]}, {"from": 2, "to": 3, "operations": [...]}]}`
 形式。存档版本决定起始步骤，各步骤在内存中依次应用，只有最终结果
 写入 `--output`。`--to-version N` 在版本 `N` 处停止（默认：可达的
-最新版本；已是最新则不做任何事并成功）。缺口、分支（两个步骤从同一
+最新版本；已达到目标版本则不做任何事并成功）。缺口、分支（两个步骤从同一
 版本出发）、降级步骤，以及低于存档版本的 `--to-version` 都是用法
 错误（退出码 2）；版本字段缺失或不是数字时以退出码 1 中止。预览
 打印每步摘要（已应用/已跳过计数），从不打印存档值；JSON 另有
 `chain` 对象。`--schema FILE` 在写入前校验迁移结果，模式错误时
 不写入。现有的单步规则文件保持不变、照常工作。
+
+### `migrate-batch`
+
+对多个存档一次性预览同一迁移：可混合指定文件与目录（递归扫描，
+`--max-files` 默认为 1000），且没有 `--output` 选项，永远不写入
+任何文件。每个文件单独报告格式、迁移前后的版本、已应用/已跳过的
+操作数和发现项；解析失败、规则未覆盖的版本、操作失败或模式错误
+只会把该文件标记为失败，其余文件继续。`--rules`、`--to-version`、
+`--schema` 与 `migrate` 相同，`--config`（通用键、`rules`、
+`schema`、`to_version` 和目录扫描键）与校验和附属文件（仅显示、
+不阻止）也相同。全部文件预览干净时退出码为 0，任一文件失败为 1，
+预览前的用法错误为 2。适合在发布前用整个玩家存档文件夹检验新的
+迁移链。
+
+用作 CI 发布夹具门禁时，可加 `--expect-versions 1,2,3`（列出的每个
+版本至少要有一份夹具存档，否则以退出码 1 失败，并报告存在、缺失、
+意外版本及各版本数量）、`--determinism-check`（重新读取每个文件预览
+两次，结果不同则失败；比较指纹仅供内部使用，绝不输出）和
+`--schema`（每份文件的 `schema_status` 及通过、失败、未检查数量）。
+JSON 报告在 `summary.gate` 中包含相同内容，文本输出以
+`gate: PASS` 或 `gate: FAIL` 结尾。配置键为 `expect_versions`
+（数字列表）和 `determinism_check`（true/false）。
 
 ### `triage`
 
@@ -154,6 +181,43 @@ godot-save-doctor --help
 比较每一对，`report` 的 `--max-files` 默认值为 `100`。选项与
 `triage` 相同：`--schema`、`--format text|json|html`、目录扫描
 选项和 `--config`（键：通用键、`schema` 和目录扫描键）。
+
+### `cloud-check`
+
+诊断本地与云端存档冲突——例如 Steam Cloud 询问保留哪一份——
+而不进行任何同步。
+
+```bash
+godot-save-doctor cloud-check saves-local/ saves-cloud-download/ --schema schema.json
+```
+
+两个参数须同为文件夹或同为单个文件；混合、相同或嵌套文件夹为
+用法错误（退出码 2）。文件夹内容按相对路径配对，并清点**所有**
+文件，包括二进制存档、截图和校验和附属文件（隐藏项以及根目录下
+的 `.godot`/`.git`/`.hg`/`.svn` 与目录扫描一样跳过；
+`--exclude`、`--include-hidden`、`--max-files`（默认 1000 对）、
+`--max-total-mb` 适用，文件夹内的模式/配置文件会被排除）。
+符号链接只记录、不跟随。
+
+每对显示存在状态（`identical`、`differs`、`local_only`、
+`cloud_only`）、大小、修改时间、内容哈希是否一致（摘要仅内部
+比较、从不打印）、解析状态、使用 `--schema` 时的模式通过与否、
+存档版本、校验和状态以及错误/警告数。不支持的文件只做哈希
+比较、不解析。两侧都能解析时，包含变更键路径计数（本地 ->
+云端），并警告保留每一侧会覆盖什么：单侧存在或无法解析时为
+整个文件丢失，否则为仅存在于另一侧的键路径数加不同的键路径数。
+从不打印存档值。
+
+每对还给出附理由的 `safer_side` 判断（`local`、`cloud`、
+`either`、`unclear`），当所有冲突都倾向同一侧时还给出整体判断。
+这是证据而非裁决：无错误解析的一侧（含模式/校验和）胜过更新的
+损坏副本，但版本更高与修改时间更新相冲突，或文件仅存在于一侧
+（可能被有意删除）时报告 `unclear`。修改时间可能因机器间时钟
+差异而偏移。仅大小写不同的路径会被标记，因为它们在不区分
+大小写的文件系统上冲突。不进行同步、上传、下载、删除或修改。
+仅当每对都相同且两侧均无错误时退出码为 0（相同的损坏副本仍为
+1）；任何差异、单侧文件或错误均为 1。选项与 `report` 相同，
+包括 `--format text|json|html` 和 `--config`。
 
 ### `diff`
 
@@ -325,7 +389,7 @@ godot-save-doctor report saves/ --format html > report.html
 选项相同。`init-config` 打印
 通用键模板，或写入路径且不覆盖已有文件。
 
-目录扫描键（`check`、`triage`）：`exclude`（glob 字符串列表；
+目录扫描键（`check`、`triage`、`report`）：`exclude`（glob 字符串列表；
 CLI 的 `--exclude` 替换配置列表）、`include_hidden`（布尔值）、
 `max_files`（正整数）、`max_total_mb`（正数）；`triage` 另有
 `top`（0 或更大的整数）。
@@ -365,7 +429,7 @@ Variant、其他样本中是普通值的字段会放宽为 `any`。带错误或�
 范围。
 
 使用 `--from-diff OLD NEW`（可重复指定同一步骤的存档对）时，
-`init-rules` 会从正常的新旧存档对推断迁移规则草案。只有结构
+`init-rules` 会从正常的新旧同格式存档对推断迁移规则草案。只有结构
 变化会成为操作：`rename` 仅在严格条件下生成（同一父路径和类型
 类别、单对中值相等且对应唯一，或每一对中都有相同的删除/新增
 对应）；新增的叶节点成为带 null 占位符的 `set_default`，供检查
@@ -402,7 +466,20 @@ Variant、其他样本中是普通值的字段会放宽为 `any`。带错误或�
 
 ## 检查内容
 
-每条发现都带有检查代码（`GSD001`–`GSD041`，见下表；0.4.2 阶段
+使用 Godot 4.4+ `JSON.from_native()` 写入的 JSON 存档，在文档根为 `{"type": ..., "args": [...]}` 包装器时会被识别：Dictionary/Array 包装器变为对象/数组，Variant 包装器（例如 `Vector2`）会校验参数数量与类型，并作为 Variant 值参与模式 `variant` 检查和 `diff`，`s:` 前缀字符串会去掉前缀，非字符串字典键以构造器文本形式出现。格式错误的包装器是 `GSD042` 错误，且永不实例化对象。仅带有 `type`/`args` 字段的普通 JSON 不会被改写，`migrate --output` 会重新编码为包装器形式。
+
+Godot 4 `FileAccess.store_var` 存档使用
+`check --input-format store-var` 做结构检查：解码每个带长度前缀的
+帧中的 Variant 包（Dictionary/Array 变为对象/数组，数学与 packed
+值变为供模式检查的 Variant 值，多个帧解码为列表），核对声明的
+长度与数量是否与实际字节相符，嵌套上限为 100 层，且永不打印存档
+值（非字符串字典键显示为仅含类型的占位符）。格式错误的帧或包是
+`GSD043` 错误。Object/Callable/Signal/RID 内容以 `GSD044`（警告）
+报告：永不实例化对象，标识、类名与脚本路径会被丢弃且不读取。
+Godot 3 包、没有 `store_var` 长度前缀的 `var_to_bytes` 包以及
+加密/压缩包装器不会被读取。其他命令尚不接受 `store-var`。
+
+每条发现都带有检查代码（`GSD001`–`GSD044`，见下表；0.5.0 阶段
 代码表仍可能变化）和严重程度（`error`、`warning` 或 `info`）。
 类别包括：
 
@@ -465,12 +542,17 @@ Variant、其他样本中是普通值的字段会放宽为 `any`。带错误或�
 | `GSD039` | warning | `.tres` format 与 id 风格不一致（如 `format=2` 中使用字符串 id 或 `uid`，`format=3` 中使用整数 id） |
 | `GSD040` | error | `.res` 头部损坏（魔数不符、截断、字符串长度异常，或 `RSCC` 大小运算不符） |
 | `GSD041` | warning | `.res` 头部超出已知范围（更新的引擎/二进制格式，或未知的头部标志） |
+| `GSD042` | error | `JSON.from_native` 包装器格式错误（未知类型、参数数量/类型错误、Dictionary 参数为奇数） |
+| `GSD043` | error | `store_var` 帧 / Variant 包格式错误（截断、未知类型/标志、数量超出帧、Dictionary 键重复） |
+| `GSD044` | warning | 存在 `store_var` 标识/对象内容；不实例化、不检查，也不报告标识 |
 
 使用 `--format json` 时，报告是一个 JSON 对象：
 `{tool, version, command, files: [{path, format, ok,
 checksum: {status, sidecars: [{file, algorithm, status}]},
 findings: [{code, severity, message, line?, key?}], suppressed: [...],
-binary_resource?: {container, header_ok, ...}}],
+binary_resource?: {container, header_ok, ...},
+store_var?: {frames, root_types, values, packed_elements,
+identity_values}}],
 summary: {files, errors, warnings, infos, suppressed}}`。
 
 ## 架构格式
@@ -620,11 +702,11 @@ godot-save-doctor check save-v2.json --schema schema-v2.json
 | --- | --- |
 | `paths` | 必填。要检查的存档文件和/或目录路径，以空白分隔；目录会递归扫描。不展开 glob 模式，此处不支持含空格的路径 |
 | `schema` | 可选。架构 JSON 文件路径 |
-| `fail-on` | 可选：`error`、`warning` 或 `never`。留空则使用配置文件的值，否则使用工具默认值 `error` |
+| `fail-on` | 可选：`error`、`warning` 或 `never`。留空则使用配置文件中的值；若配置文件未设置，则使用工具默认值 `error` |
 | `baseline` | 可选。基线 JSON 文件路径；记录的发现会被抑制并在摘要中计数 |
 | `config` | 可选。配置 JSON 文件路径；上述输入优先于其中的值 |
 
-输入通过环境变量传递，绝不直接拼进 shell 脚本；`paths` 的每一项
+输入通过环境变量传递，绝不拼进 shell 脚本；`paths` 的每一项
 都放在 `--` 分隔符之后传给工具，因此形如 `--fail-on` 的路径也会
 被当作文件路径，无法削弱检查或写入文件。即便如此，也不要把
 PR 标题等不可信文本喂给这些输入。
@@ -642,12 +724,13 @@ PR 标题等不可信文本喂给这些输入。
       files: ^saves/
 ```
 
-额外的 `check` 选项放在 `args` 中。默认匹配所有 `.json`、`.cfg`、`.tres` 文件（包括备份后缀，不区分大小写），请用 `files:` 缩小到存档夹具目录；带注释的 tsconfig 等无关 JSON 否则会被报告为损坏。注意取舍：为了让 `args` 可用，无法在 pre-commit 追加的文件名之前放 `--` 分隔符，因此形如 `--config=evil.json` 的文件名会被解析为选项。不要对不可信文件名使用此钩子；拉取请求内容请使用上面带 `--` 的 GitHub Action。
+额外的 `check` 选项放在 `args` 中。默认匹配所有 `.json`、`.cfg`、`.tres` 文件（包括备份后缀，不区分大小写），请用 `files:` 缩小到存档夹具；带注释的 tsconfig 等无关 JSON 否则会被报告为损坏。注意取舍：为了让 `args` 可用，无法在 pre-commit 追加的文件名之前放 `--` 分隔符，因此已提交的、形如 `--config=evil.json` 的文件名会被解析为选项。不要对不可信文件名使用此钩子；拉取请求内容请使用上面带 `--` 的 GitHub Action。
 
 ## 限制
 
-- 仅支持文本格式（JSON、ConfigFile `.cfg`、`.tres`）。二进制存档
-  （`.res`、Godot 二进制 Variant 序列化、加密存档）会被报告为
+- 支持文本格式（JSON、ConfigFile `.cfg`、`.tres`），以及仅限
+  `check` 的 Godot 4 `store_var` 帧。其他二进制存档
+  （`.res`、Godot 3 二进制 Variant 包、加密/压缩存档）会被报告为
   不支持，不会被解析或转换。显式指定的 `.res` 只运行上述有界
   头部诊断；头部完好并不意味着正文完好。
 - `triage` 只对候选排序；不修复损坏文件，也不合并多个文件的
@@ -655,7 +738,7 @@ PR 标题等不可信文本喂给这些输入。
 - 架构和规则文件描述的是你游戏的存档结构。
   `init-schema --from` 可以从正常的样本存档推断架构草案
   （使用前需检查），`init-rules --from-diff` 可以从旧/新存档对推断迁移规则草案
-  （标有 `"draft": true`，检查前 `migrate` 会拒绝）。
+  （标有 `"draft": true`，在人工检查并移除该标记之前，`migrate` 会拒绝）。
 - 通过全部检查的文件在游戏语义上仍可能是错的（例如一个数值正常
   但游戏状态不可能）。架构能降低这种风险，但不能消除。
 - 在 Windows 上，如果未为 Python 启用长路径支持，超过经典

@@ -28,8 +28,11 @@ Godot 저장 파일을 오프라인으로 검사하는 CLI입니다. 스키마 �
   유일한 예외는 설정 파일로 켤 수 없는 `diff --show-values`입니다.)
   일반 텍스트 출력에서는 경로·키 이름·메시지의 제어문자를 이스케이프하므로,
   조작된 키가 터미널을 다시 칠하거나 보고서 줄을 위조할 수 없습니다.
-- **바이너리 형식은 지원하지 않습니다.** 텍스트 형식인 JSON,
-  ConfigFile(`.cfg`), 텍스트 리소스(`.tres`)만 읽습니다. `.res` 같은
+- **바이너리 형식은 대부분 지원하지 않습니다.** 텍스트 형식인 JSON,
+  ConfigFile(`.cfg`), 텍스트 리소스(`.tres`)를 읽습니다. 유일한
+  예외는 Godot 4 `FileAccess.store_var` 프레임으로, 명시적으로
+  지정한 파일에 `check --input-format store-var`로만 구조를
+  읽습니다(자동 판정·디렉터리 스캔 없음). `.res` 같은 다른
   바이너리 파일은 크래시 없이 미지원으로 보고됩니다. 명시적으로
   지정한 `.res` 파일(백업 접미사 포함)은 제한된 헤더 진단만
   받습니다. 컨테이너(`RSRC`/`RSCC`), 엔진·바이너리 포맷 버전,
@@ -68,8 +71,10 @@ godot-save-doctor check save.json
 ```text
 godot-save-doctor check <path...> [options]
 godot-save-doctor migrate <file> [--rules FILE] [--to-version N] [--schema FILE] [--output FILE] [--force] [--input-format auto|json|config|tres] [--format text|json] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE]
+godot-save-doctor migrate-batch <path...> [--rules FILE] [--to-version N] [--schema FILE] [--expect-versions N,N,...] [--determinism-check] [--input-format auto|json|config|tres] [--format text|json] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N]
 godot-save-doctor triage <path...> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N] [--top N]
 godot-save-doctor report <path...> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N]
+godot-save-doctor cloud-check <local> <cloud> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N]
 godot-save-doctor diff <old> <new> [--format text|json] [--show-values] [--ignore PATH] [--max-changes N] [--stat] [--exit-zero] [--input-format auto|json|config|tres] [--input-format-old auto|json|config|tres] [--input-format-new auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--strict-number-types] [--array-mode index|sequence] [--config FILE]
 godot-save-doctor init-schema [path] [--from FILE ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--infer-enums] [--unknown-keys warn|error|ignore]
 godot-save-doctor init-rules [path] [--from-diff OLD NEW ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--copy-values]
@@ -87,7 +92,7 @@ godot-save-doctor --help
 | 옵션 | 의미 |
 | --- | --- |
 | `--schema FILE` | 스키마 JSON 파일 기준으로 검사 (아래 참조) |
-| `--input-format auto\|json\|config\|tres` | 입력 형식. 기본값 `auto`는 백업 접미사(`.bak`, `.old`, `.tmp`, `.corrupt.bak`)를 벗긴 안쪽 확장자로 판정하므로 `save.json.bak`는 JSON으로 읽힘 |
+| `--input-format auto\|json\|config\|tres\|store-var` | 입력 형식. 기본값 `auto`는 백업 접미사(`.bak`, `.old`, `.tmp`, `.corrupt.bak`)를 벗긴 안쪽 확장자로 판정하므로 `save.json.bak`는 JSON으로 읽힘. `store-var`(`check` 전용)는 명시적으로 지정한 파일의 Godot 4 `FileAccess.store_var` 프레임을 읽으며, 자동 판정하거나 디렉터리에서 찾지 않습니다 |
 | `--format text\|json\|github\|sarif\|html` | 출력 형식 (기본값 `text`). `github`는 CI용 GitHub Actions 주석(`::error file=...,line=...,title=GSD...::...`)을 finding마다 한 줄씩 출력. `sarif`는 코드 스캐닝 업로드용 순수 SARIF 2.1.0 JSON 보고서(ruleId = GSD 코드, 요약은 `runs[0].properties.summary`)를 출력. `html`은 단일 파일 HTML 보고서(아래 참조)를 출력. 저장 값은 포함되지 않음 |
 | `--fail-on error\|warning\|never` | 종료코드 1이 되는 최소 심각도 (기본값 `error`) |
 | `--max-file-mb N` | `N` MB보다 큰 파일을 표시 (기본값 `16`. 한도 초과는 경고 후 파싱을 계속하고, 64MB 초과는 오류이며 파싱하지 않음) |
@@ -122,7 +127,7 @@ godot-save-doctor --help
 "operations": [...]}, {"from": 2, "to": 3, "operations": [...]}]}`
 형식을 쓸 수 있습니다. 저장 버전이 시작 단계를 정하고, 단계는 메모리에서
 순서대로 적용되며, 최종 결과만 `--output`에 씁니다. `--to-version N`은
-버전 `N`에서 멈춥니다(기본값: 도달 가능한 최신 버전. 이미 최신이면
+버전 `N`에서 멈춥니다(기본값: 도달 가능한 최신 버전. 이미 목표 버전에 도달했으면
 아무것도 하지 않고 성공). 간격, 분기(같은 버전에서 시작하는 단계 2개),
 다운그레이드 단계, 저장 버전보다 낮은 `--to-version`은 사용법 오류
 (종료코드 2)이고, 버전 필드가 없거나 숫자가 아니면 종료코드 1로
@@ -131,6 +136,30 @@ godot-save-doctor --help
 `--schema FILE`은 쓰기 전에 마이그레이션 결과를 검증하고, 스키마
 오류가 있으면 쓰지 않습니다. 기존 단일 단계 규칙 파일은 그대로
 동작합니다.
+
+### `migrate-batch`
+
+같은 마이그레이션을 여러 저장 파일에 한 번에 미리 봅니다. 파일 목록과
+디렉터리(재귀 스캔, `--max-files` 기본 1000)를 함께 받을 수 있으며,
+`--output` 옵션이 없어 아무것도 쓰지 않습니다. 파일마다 형식, 전후
+버전, 적용/건너뜀 연산 수, 발견 항목을 따로 보고합니다. 파싱 실패,
+규칙이 다루지 않는 버전, 연산 실패, 스키마 오류는 그 파일만 실패로
+표시하고 나머지는 계속 진행합니다. `--rules`, `--to-version`,
+`--schema`는 `migrate`와 같고, `--config`(공통 키, `rules`,
+`schema`, `to_version`, 디렉터리 스캔 키)와 체크섬 사이드카(표시만,
+차단 없음)도 같습니다. 모든 파일이 깨끗할 때만 종료 코드 0, 하나라도
+실패하면 1, 미리보기 전 사용법 오류는 2입니다. 새 마이그레이션
+체인을 배포 전에 플레이어 저장 폴더 전체로 점검할 때 쓰십시오.
+
+CI 릴리스 픽스처 게이트로 쓰려면 `--expect-versions 1,2,3`(나열한
+버전마다 픽스처 저장 파일이 최소 1개 없으면 종료 코드 1로 실패하며,
+존재·누락·예상 밖 버전과 버전별 개수를 보고), `--determinism-check`
+(모든 파일을 새로 읽어 두 번 미리보기하고 결과가 다르면 실패하며,
+비교 지문은 내부용이라 출력하지 않음), `--schema`(파일별
+`schema_status`와 통과·실패·미검사 개수)를 추가합니다. JSON 보고서는
+같은 내용을 `summary.gate`에 담고, 텍스트 출력은 `gate: PASS` 또는
+`gate: FAIL`로 끝납니다. 설정 키는 `expect_versions`(숫자 목록)와
+`determinism_check`(true/false)입니다.
 
 ### `triage`
 
@@ -169,6 +198,46 @@ godot-save-doctor --help
 기본값은 `100`입니다. 옵션은 `triage`와 같습니다: `--schema`,
 `--format text|json|html`, 디렉터리 스캔 옵션, `--config`(키:
 공통 키, `schema`, 디렉터리 스캔 키).
+
+### `cloud-check`
+
+Steam Cloud처럼 어느 복사본을 남길지 묻는 로컬-클라우드 세이브 충돌을,
+아무것도 동기화하지 않고 진단합니다.
+
+```bash
+godot-save-doctor cloud-check saves-local/ saves-cloud-download/ --schema schema.json
+```
+
+두 인자는 모두 폴더이거나 모두 단일 파일이어야 하며, 섞인 경우·같은
+폴더·한쪽이 다른 쪽 안에 있는 경우는 사용법 오류(종료 코드 2)입니다.
+폴더 내용은 상대 경로로 쌍을 이루고 바이너리 세이브·스크린샷·체크섬
+사이드카를 포함해 **모든** 파일을 목록화합니다(숨김 항목과 루트 아래
+`.godot`/`.git`/`.hg`/`.svn`은 디렉터리 스캔과 같이 건너뛰고,
+`--exclude`, `--include-hidden`, `--max-files`(기본 1000쌍),
+`--max-total-mb`가 적용되며, 폴더 안의 스키마/설정 파일은 제외됩니다).
+심볼릭 링크는 기록만 하고 따라가지 않습니다.
+
+쌍마다 존재 여부(`identical`, `differs`, `local_only`, `cloud_only`),
+크기, 수정 시각, 내용 해시 일치 여부(다이제스트는 내부 비교만 하고
+출력하지 않음), 파싱 상태, `--schema` 시 스키마 통과 여부, 세이브
+버전, 체크섬 상태, 오류/경고 수를 보여줍니다. 미지원 파일은 해시만
+비교하고 파싱하지 않습니다. 양쪽이 파싱되면 변경된 키 경로 수
+(로컬 -> 클라우드)를 포함하고, 각 쪽을 남기면 무엇이 덮이는지
+경고합니다. 한쪽에만 있거나 파싱 불가면 파일 전체 소실, 그 외에는
+반대쪽에만 있는 키 경로 수와 달라진 키 경로 수입니다. 세이브 값은
+출력하지 않습니다.
+
+쌍마다 근거와 함께 `safer_side` 판정(`local`, `cloud`, `either`,
+`unclear`)을 내고, 모든 충돌이 같은 쪽으로 기울면 전체 판정도 냅니다.
+이는 판정이 아니라 근거입니다. 오류 없이 파싱되는 쪽(스키마/체크섬
+포함)이 더 최신인 손상본보다 우선하지만, 높은 버전과 최신 수정 시각이
+엇갈리거나 한쪽에만 있는 파일(일부러 지웠을 수 있음)은 `unclear`로
+보고합니다. 수정 시각은 기기 간 시계 차이로 어긋날 수 있습니다.
+대소문자만 다른 경로는 대소문자를 구분하지 않는 파일시스템에서
+충돌하므로 표시합니다. 동기화·업로드·다운로드·삭제·수정은 하지
+않습니다. 모든 쌍이 동일하고 양쪽에 오류가 없을 때만 종료 코드 0이며
+(동일한 손상본도 1), 차이·한쪽 파일·오류가 있으면 1입니다. 옵션은
+`--format text|json|html`과 `--config`를 포함해 `report`와 같습니다.
 
 ### `diff`
 
@@ -405,7 +474,7 @@ Variant 값은 `variant` 타입으로 추론되며, 모든 샘플에서 같은
 범위를 직접 추가하세요(샘플이 하나면 전부 required입니다).
 
 `--from-diff OLD NEW`(같은 버전 단계의 쌍을 반복 지정 가능)를 쓰면
-`init-rules`가 정상인 구/신 저장 파일 쌍에서 마이그레이션 규칙
+`init-rules`가 정상인 같은 형식의 구/신 저장 파일 쌍에서 마이그레이션 규칙
 초안을 추론합니다. 구조 변경만 연산이 됩니다. `rename`은 엄격한
 기준(같은 부모·타입 범주, 값 동등과 유일한 대응인 단일 쌍, 또는
 모든 쌍에서 같은 삭제/추가 대응)을満た할 때만 만들고, 추가된
@@ -446,7 +515,21 @@ ext/sub 리소스 섹션 변경은 제외하고 표준 오류에 건수를 알�
 
 ## 검사 항목
 
-발견 항목에는 검사 코드(`GSD001`~`GSD041`, 아래 표. 0.4.2이라 표는
+Godot 4.4+ `JSON.from_native()`로 쓴 JSON 저장은 문서 루트가 `{"type": ..., "args": [...]}` 래퍼일 때 인식합니다. Dictionary/Array 래퍼는 객체/배열이 되고, Variant 래퍼(예: `Vector2`)는 인자 수·타입을 검증받아 스키마 `variant` 검사와 `diff`에 Variant 값으로 참여하며, `s:` 접두 문자열은 접두사가 제거되고, 문자열이 아닌 딕셔너리 키는 생성자 표기로 나타납니다. 잘못된 래퍼는 `GSD042` 오류이고 객체는 절대 인스턴스화하지 않습니다. `type`/`args` 필드가 있는 일반 JSON은 다시 쓰지 않으며, `migrate --output`은 래퍼 형태로 다시 인코딩합니다.
+
+Godot 4 `FileAccess.store_var` 저장은 `check --input-format store-var`로
+구조를 검사합니다. 길이 접두사가 있는 각 프레임의 Variant 패킷을
+디코딩하고(Dictionary/Array는 객체/배열, 수학·packed 값은 스키마
+검사용 Variant 값, 여러 프레임은 목록), 선언된 길이·개수가 실제
+바이트와 맞는지 확인하며, 중첩은 100단계로 제한하고, 저장 값은
+출력하지 않습니다(문자열이 아닌 딕셔너리 키는 타입만 있는 자리표시자).
+손상된 프레임·패킷은 `GSD043` 오류입니다. Object/Callable/Signal/RID
+내용은 `GSD044`(경고)로 보고합니다. 객체는 인스턴스화하지 않고
+식별자·클래스명·스크립트 경로는 읽지 않고 버립니다. Godot 3 패킷,
+`store_var` 길이 접두사가 없는 `var_to_bytes` 패킷, 암호화·압축
+래퍼는 읽지 않습니다. 다른 명령은 아직 `store-var`를 받지 않습니다.
+
+발견 항목에는 검사 코드(`GSD001`~`GSD044`, 아래 표. 0.5.0이라 표는
 바뀔 수 있음)와 심각도(`error`, `warning`, `info`)가 붙습니다. 범주는
 다음과 같습니다.
 
@@ -508,12 +591,17 @@ ConfigFile 중복 섹션·키, `.tres` 속성 중복).
 | `GSD039` | warning | `.tres` 형식·id 양식 불일치(예: `format=2`에 문자열 id·`uid`, `format=3`에 정수 id) |
 | `GSD040` | error | `.res` 헤더 손상(매직 불일치, 절단, 비정상 문자열 길이, `RSCC` 크기 산술 불일치) |
 | `GSD041` | warning | `.res` 헤더가 알려진 범위 초과(더 새 엔진·바이너리 포맷 또는 알 수 없는 헤더 플래그) |
+| `GSD042` | error | 잘못된 `JSON.from_native` 래퍼(알 수 없는 타입, 인자 수·타입 오류, Dictionary 인자 홀수) |
+| `GSD043` | error | 손상된 `store_var` 프레임 / Variant 패킷(절단, 알 수 없는 타입·플래그, 프레임을 넘는 개수, Dictionary 키 중복) |
+| `GSD044` | warning | `store_var` 식별자/객체 내용 있음. 인스턴스화·검사하지 않고 식별자도 출력하지 않음 |
 
 `--format json`이면 보고서는 JSON 객체 하나로 나옵니다:
 `{tool, version, command, files: [{path, format, ok,
 checksum: {status, sidecars: [{file, algorithm, status}]},
 findings: [{code, severity, message, line?, key?}], suppressed: [...],
-binary_resource?: {container, header_ok, ...}}],
+binary_resource?: {container, header_ok, ...},
+store_var?: {frames, root_types, values, packed_elements,
+identity_values}}],
 summary: {files, errors, warnings, infos, suppressed}}`.
 
 ## 스키마 형식
@@ -696,8 +784,9 @@ pre-commit 훅도 제공합니다.
 
 ## 한계
 
-- 텍스트 형식만 지원합니다(JSON, ConfigFile `.cfg`, `.tres`). 바이너리
-  저장(`.res`, Godot 바이너리 Variant 직렬화, 암호화 저장)은 미지원으로
+- 텍스트 형식(JSON, ConfigFile `.cfg`, `.tres`)과 `check` 전용
+  Godot 4 `store_var` 프레임을 지원합니다. 다른 바이너리
+  저장(`.res`, Godot 3 바이너리 Variant 패킷, 암호화·압축 저장)은 미지원으로
   보고되며 파싱·변환하지 않습니다. 명시적으로 지정한 `.res`는
   위의 제한된 헤더 진단만 실행되며, 헤더가 정상이어도 본문이
   온전하다는 뜻은 아닙니다.

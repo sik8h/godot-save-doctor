@@ -27,9 +27,12 @@ Godot のセーブファイルをオフラインで検査する CLI です。ス
   できない `diff --show-values` です。）プレーンテキスト出力では
   パス、キー名、メッセージ中の制御文字をエスケープするので、細工された
   キーがターミナルを塗り替えたりレポート行を偽造したりできません。
-- **バイナリ形式は未対応です。** テキスト形式の JSON、ConfigFile
-  （`.cfg`）、テキストリソース（`.tres`）のみを読みます。`.res` の
-  ようなバイナリファイルはクラッシュせず未対応として報告されます。
+- **バイナリ形式はほぼ未対応です。** テキスト形式の JSON、ConfigFile
+  （`.cfg`）、テキストリソース（`.tres`）を読みます。唯一の例外は
+  Godot 4 の `FileAccess.store_var` フレームで、明示的に指定した
+  ファイルに対して `check --input-format store-var` でのみ構造を
+  読みます（自動判定・ディレクトリスキャンなし）。`.res` のような
+  他のバイナリファイルはクラッシュせず未対応として報告されます。
   明示的に指定した `.res` ファイル（バックアップ接尾辞を含む）は
   制限付きのヘッダー診断のみを受けます。コンテナ
   （`RSRC`/`RSCC`）、エンジンとバイナリ形式のバージョン、
@@ -68,8 +71,10 @@ godot-save-doctor check save.json
 ```text
 godot-save-doctor check <path...> [options]
 godot-save-doctor migrate <file> [--rules FILE] [--to-version N] [--schema FILE] [--output FILE] [--force] [--input-format auto|json|config|tres] [--format text|json] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE]
+godot-save-doctor migrate-batch <path...> [--rules FILE] [--to-version N] [--schema FILE] [--expect-versions N,N,...] [--determinism-check] [--input-format auto|json|config|tres] [--format text|json] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N]
 godot-save-doctor triage <path...> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N] [--top N]
 godot-save-doctor report <path...> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N]
+godot-save-doctor cloud-check <local> <cloud> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N]
 godot-save-doctor diff <old> <new> [--format text|json] [--show-values] [--ignore PATH] [--max-changes N] [--stat] [--exit-zero] [--input-format auto|json|config|tres] [--input-format-old auto|json|config|tres] [--input-format-new auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--strict-number-types] [--array-mode index|sequence] [--config FILE]
 godot-save-doctor init-schema [path] [--from FILE ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--infer-enums] [--unknown-keys warn|error|ignore]
 godot-save-doctor init-rules [path] [--from-diff OLD NEW ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--copy-values]
@@ -87,7 +92,7 @@ godot-save-doctor --help
 | オプション | 意味 |
 | --- | --- |
 | `--schema FILE` | スキーマ JSON ファイルに対して検証（後述） |
-| `--input-format auto\|json\|config\|tres` | 入力形式。デフォルトの `auto` はバックアップ接尾辞（`.bak`、`.old`、`.tmp`、`.corrupt.bak`）を取り除いた内側の拡張子で判定するため、`save.json.bak` は JSON として読まれる |
+| `--input-format auto\|json\|config\|tres\|store-var` | 入力形式。デフォルトの `auto` はバックアップ接尾辞（`.bak`、`.old`、`.tmp`、`.corrupt.bak`）を取り除いた内側の拡張子で判定するため、`save.json.bak` は JSON として読まれる. `store-var`（`check` 専用）は明示的に指定したファイルの Godot 4 `FileAccess.store_var` フレームを読み、自動判定もディレクトリ検索もしません |
 | `--format text\|json\|github\|sarif\|html` | 出力形式（デフォルト `text`）。`github` は CI 向けに GitHub Actions の注釈（`::error file=...,line=...,title=GSD...::...`）を finding ごとに 1 行出力。`sarif` はコードスキャン用に純粋な SARIF 2.1.0 JSON レポート（ruleId = GSD コード、要約は `runs[0].properties.summary`）を出力。`html` は単一ファイルの HTML レポート（下記参照）を出力。セーブ値は含まれない |
 | `--fail-on error\|warning\|never` | 終了コード 1 になる最低の重大度（デフォルト `error`） |
 | `--max-file-mb N` | `N` MB より大きいファイルを報告（デフォルト `16`。上限超過は警告してパースを続け、64MB 超過はエラーでパースしない） |
@@ -124,7 +129,7 @@ godot-save-doctor --help
 形式を使えます。セーブのバージョンが開始ステップを決め、ステップは
 メモリ上で順に適用され、最終結果だけが `--output` に書かれます。
 `--to-version N` はバージョン `N` で止まります（デフォルト：到達可能な
-最新バージョン。すでに最新なら何もせず成功）。ギャップ、分岐（同じ
+最新バージョン。すでに目標バージョンに達していれば何もせず成功）。ギャップ、分岐（同じ
 バージョンから始まるステップが2つ）、ダウングレードステップ、セーブ
 バージョンより低い `--to-version` は使用法エラー（終了コード 2）で、
 バージョンフィールドがないか数値でない場合は終了コード 1 で中止します。
@@ -133,6 +138,35 @@ godot-save-doctor --help
 `--schema FILE` は書き込み前にマイグレーション結果を検証し、スキーマ
 エラーがあれば書き込みません。既存の単一ステップのルールファイルは
 そのまま動作します。
+
+### `migrate-batch`
+
+同じマイグレーションを多数のセーブファイルに対して一度に
+プレビューします。ファイル一覧とディレクトリ（再帰スキャン、
+`--max-files` の既定値は 1000）を混在でき、`--output` オプションが
+ないため何も書き込みません。ファイルごとに形式、移行前後の
+バージョン、適用/スキップした操作数、検出項目を報告します。
+パース失敗、ルールが扱わないバージョン、操作失敗、スキーマ
+エラーはそのファイルだけを失敗とし、残りは続行します。
+`--rules`、`--to-version`、`--schema` は `migrate` と同じで、
+`--config`（共通キー、`rules`、`schema`、`to_version`、
+ディレクトリスキャンキー）とチェックサムサイドカー（表示のみ、
+ブロックなし）も同じです。全ファイルが正常な場合のみ終了コード
+0、1つでも失敗すれば 1、プレビュー前の用法エラーは 2 です。
+新しいマイグレーションチェーンを配布前にプレイヤーのセーブ
+フォルダ全体で確認するために使ってください。
+
+CI のリリースフィクスチャゲートとして使う場合は
+`--expect-versions 1,2,3`（列挙した各バージョンのフィクスチャが
+最低1つなければ終了コード1で失敗し、存在・不足・想定外の
+バージョンとバージョン別件数を報告）、`--determinism-check`
+（全ファイルを読み直して2回プレビューし、結果が異なれば失敗。
+比較用フィンガープリントは内部用で出力しない）、`--schema`
+（ファイルごとの `schema_status` と合格・不合格・未検査の件数）を
+追加します。JSON レポートでは同じ内容が `summary.gate` に入り、
+テキスト出力は `gate: PASS` または `gate: FAIL` で終わります。
+設定キーは `expect_versions`（数値のリスト）と
+`determinism_check`（true/false）です。
 
 ### `triage`
 
@@ -172,6 +206,48 @@ JSON の `pairs` にあり、パースできないスロットは `-`／`null`�
 `triage` と同じです: `--schema`、`--format text|json|html`、
 ディレクトリスキャンのオプション、`--config`（キー: 共通キー、
 `schema`、ディレクトリスキャンキー）。
+
+### `cloud-check`
+
+Steam Cloud のようにどちらのコピーを残すか問われるローカル対クラウドの
+セーブ競合を、何も同期せずに診断します。
+
+```bash
+godot-save-doctor cloud-check saves-local/ saves-cloud-download/ --schema schema.json
+```
+
+両引数はどちらもフォルダか、どちらも単一ファイルです。混在・同一・
+入れ子のフォルダは使用法エラー（終了コード 2）です。フォルダ内容は
+相対パスで対にし、バイナリセーブ・スクリーンショット・チェックサム
+サイドカーを含む**すべての**ファイルを一覧化します（隠し項目と
+ルート下の `.godot`/`.git`/`.hg`/`.svn` はディレクトリスキャンと
+同様にスキップし、`--exclude`、`--include-hidden`、
+`--max-files`（既定 1000 組）、`--max-total-mb` が適用され、
+フォルダ内のスキーマ/設定ファイルは除外されます）。シンボリック
+リンクは記録のみで辿りません。
+
+組ごとに存在状態（`identical`、`differs`、`local_only`、
+`cloud_only`）、サイズ、更新時刻、内容ハッシュの一致（ダイジェストは
+内部比較のみで表示しません）、パース状態、`--schema` 時のスキーマ
+合否、セーブバージョン、チェックサム状態、エラー/警告数を示します。
+未対応ファイルはハッシュ比較のみでパースしません。両側がパース
+できる場合は変更キーパス数（ローカル -> クラウド）を含み、各側を
+残すと何が上書きされるか警告します。片側のみ・パース不可なら
+ファイル全体の喪失、それ以外は反対側にのみあるキーパス数と異なる
+キーパス数です。セーブ値は表示しません。
+
+組ごとに理由付きで `safer_side` 判定（`local`、`cloud`、`either`、
+`unclear`）を出し、すべての競合が同じ側に傾けば全体判定も出します。
+これは判定ではなく根拠です。エラーなくパースできる側（スキーマ/
+チェックサム含む）が新しい破損コピーに勝ちますが、高いバージョンと
+新しい更新時刻が食い違う場合や、片側にのみあるファイル（意図的に
+削除された可能性）は `unclear` と報告します。更新時刻は機器間の
+時計差でずれることがあります。大文字小文字のみ異なるパスは、
+区別しないファイルシステムで衝突するため表示します。同期・
+アップロード・ダウンロード・削除・変更はしません。すべての組が
+同一で両側にエラーがない場合のみ終了コード 0（同一の破損コピーも
+1）、差異・片側ファイル・エラーがあれば 1 です。オプションは
+`--format text|json|html` と `--config` を含め `report` と同じです。
 
 ### `diff`
 
@@ -470,7 +546,24 @@ bash と zsh では選択肢オプションの等号形式（例: `--format=json
 
 ## チェック内容
 
-指摘にはチェックコード（`GSD001`〜`GSD041`、下表。0.4.2 のため表は
+Godot 4.4+ の `JSON.from_native()` で書かれた JSON セーブは、ドキュメントのルートが `{"type": ..., "args": [...]}` ラッパーのときに認識されます。Dictionary/Array ラッパーはオブジェクト/配列になり、Variant ラッパー（例: `Vector2`）は引数の数と型を検証され、スキーマの `variant` チェックと `diff` に Variant 値として参加します。`s:` 接頭辞の文字列は接頭辞が外れ、文字列でない辞書キーはコンストラクタ表記で現れます。不正なラッパーは `GSD042` エラーで、オブジェクトは決してインスタンス化されません。`type`/`args` フィールドがあるだけの通常の JSON は書き換えられず、`migrate --output` はラッパー形式に再エンコードします。
+
+Godot 4 の `FileAccess.store_var` セーブは
+`check --input-format store-var` で構造をチェックします。長さ
+プレフィックス付きの各フレームの Variant パケットをデコードし
+（Dictionary/Array はオブジェクト/配列、数学・packed 値はスキーマ
+チェック用の Variant 値、複数フレームはリスト）、宣言された
+長さと個数が実際のバイトと合うか確認し、ネストは 100 段までに
+制限し、セーブ値は表示しません（文字列でない辞書キーは型のみの
+プレースホルダー）。壊れたフレームやパケットは `GSD043` エラーです。
+Object/Callable/Signal/RID の内容は `GSD044`（警告）として報告
+します。オブジェクトはインスタンス化せず、識別子・クラス名・
+スクリプトパスは読まずに破棄します。Godot 3 のパケット、
+`store_var` の長さプレフィックスがない `var_to_bytes` パケット、
+暗号化・圧縮ラッパーは読みません。他のコマンドはまだ
+`store-var` を受け付けません。
+
+指摘にはチェックコード（`GSD001`〜`GSD044`、下表。0.5.0 のため表は
 変わる場合がある）と重大度（`error`、`warning`、`info`）が付きます。
 カテゴリは次のとおりです。
 
@@ -535,12 +628,17 @@ bash と zsh では選択肢オプションの等号形式（例: `--format=json
 | `GSD039` | warning | `.tres` の format と id 形式の不一致（例：`format=2` に文字列 id・`uid`、`format=3` に整数 id） |
 | `GSD040` | error | `.res` ヘッダーの破損（マジック不一致、切断、不正な文字列長、`RSCC` サイズ計算の不一致） |
 | `GSD041` | warning | `.res` ヘッダーが既知の範囲外（より新しいエンジン／バイナリ形式、または不明なヘッダーフラグ） |
+| `GSD042` | error | 不正な `JSON.from_native` ラッパー（不明な型、引数の数・型の誤り、Dictionary 引数が奇数） |
+| `GSD043` | error | 不正な `store_var` フレーム / Variant パケット（切断、不明な型・フラグ、フレームを超える個数、Dictionary キーの重複） |
+| `GSD044` | warning | `store_var` の識別子/オブジェクト内容あり。インスタンス化も検査もせず、識別子も表示しない |
 
 `--format json` の場合、レポートは 1 つの JSON オブジェクトです：
 `{tool, version, command, files: [{path, format, ok,
 checksum: {status, sidecars: [{file, algorithm, status}]},
 findings: [{code, severity, message, line?, key?}], suppressed: [...],
-binary_resource?: {container, header_ok, ...}}],
+binary_resource?: {container, header_ok, ...},
+store_var?: {frames, root_types, values, packed_elements,
+identity_values}}],
 summary: {files, errors, warnings, infos, suppressed}}`。
 
 ## スキーマ形式
@@ -704,7 +802,7 @@ godot-save-doctor check save-v2.json --schema schema-v2.json
 | `baseline` | 任意。ベースライン JSON ファイルのパス。記録された指摘は抑制され、要約に件数が表示されます |
 | `config` | 任意。設定 JSON ファイルのパス。上記の入力が設定ファイルの値より優先されます |
 
-入力はシェルスクリプトに直接埋め込まず環境変数で渡し、`paths`
+入力はシェルスクリプトに埋め込まず環境変数で渡し、`paths`
 の各項目は `--` 区切りの後ろでツールに渡されるため、`--fail-on`
 のようにオプションに見えるパスもファイルパスとして扱われ、
 チェックを弱めたりファイルを書いたりできません。それでも、
@@ -724,12 +822,13 @@ pre-commit フックも提供しています。
       files: ^saves/
 ```
 
-追加の `check` オプションは `args` に入れます。既定ではすべての `.json`・`.cfg`・`.tres` ファイル（バックアップ接尾辞含む、大文字小文字を区別しない）に一致するので、`files:` でセーブフィクスチャに絞ってください。コメント付き tsconfig のような無関係な JSON が破損として報告されることがあります。トレードオフに注意: `args` を使えるようにするため、pre-commit が後ろに付けるファイル名の前に `--` 区切りを置けず、`--config=evil.json` のようなオプション形式のファイル名はオプションとして解釈されます。信頼できないファイル名にはこのフックを使わず、プルリクエストの内容には `--` を使う上記の GitHub Action を使ってください。
+追加の `check` オプションは `args` に入れます。既定ではすべての `.json`・`.cfg`・`.tres` ファイル（バックアップ接尾辞含む、大文字小文字を区別しない）に一致するので、`files:` でセーブフィクスチャに絞ってください。コメント付き tsconfig のような無関係な JSON は、絞らなければ破損として報告されます。トレードオフに注意: `args` を使えるようにするため、pre-commit が後ろに付けるファイル名の前に `--` 区切りを置けず、`--config=evil.json` のようなオプション形式の名前でコミットされたファイルはオプションとして解釈されます。信頼できないファイル名にはこのフックを使わず、プルリクエストの内容には `--` を使う上記の GitHub Action を使ってください。
 
 ## 制限事項
 
-- テキスト形式のみ対応（JSON、ConfigFile `.cfg`、`.tres`）。バイナリ
-  セーブ（`.res`、Godot のバイナリ Variant シリアライズ、暗号化
+- テキスト形式（JSON、ConfigFile `.cfg`、`.tres`）と、`check` 専用の
+  Godot 4 `store_var` フレームに対応します。他のバイナリ
+  セーブ（`.res`、Godot 3 のバイナリ Variant パケット、暗号化・圧縮
   セーブ）は未対応として報告され、パースも変換もされません。
   明示的に指定した `.res` では上記の制限付きヘッダー診断のみが
   行われ、ヘッダーが正常でも本体が無事とは限りません。
@@ -742,7 +841,7 @@ pre-commit フックも提供しています。
   確認するまで `migrate` が拒否します）。
 - すべてのチェックに合格しても、ゲームの意味上は誤ったファイルの
   場合があります（例：到達不能なゲーム状態にある正常範囲の数値）。
-  スキーマはこのリスクを減らしますが、なくしはしません。
+  スキーマはこのリスクを減らしますが、なくすことはできません。
 - Windows では、Python で長いパスが有効化されていない場合、
   従来の 260 文字制限を超えるパスを開けないことがあります。
   深いセーブフォルダーで使用法エラーが出たら、パスを短くするか

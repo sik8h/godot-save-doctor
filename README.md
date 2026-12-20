@@ -5,7 +5,9 @@
 An offline CLI that inspects Godot save files: it checks them against a
 schema, previews rule-based migrations, ranks recovery candidates when
 several save or backup files exist, summarizes save slots in a
-`report`, and diffs two saves by key path. It is meant for CI, customer support,
+`report`, diffs two saves by key path, and diagnoses local-vs-cloud
+save conflicts with `cloud-check` (for example a Steam Cloud conflict,
+without syncing anything). It is meant for CI, customer support,
 and debugging a player's save file without running the game.
 
 This is an unofficial tool. It is not affiliated with or endorsed by the
@@ -16,8 +18,9 @@ Godot project.
 - **It does not automatically recover or repair saves.** `triage` only
   ranks candidate files and explains why; choosing and restoring a file
   is still your decision.
-- **It never modifies the original file.** `check`, `triage`, `report`, and
-  `diff` are read-only. `migrate` prints a preview by default and writes only to a
+- **It never modifies the original file.** `check`, `triage`, `report`,
+  `cloud-check`, and `diff` are read-only; `cloud-check` also never
+  syncs, uploads, downloads, or deletes. `migrate` prints a preview by default and writes only to a
   new file you name with `--output`; writing over the original is refused
   even with `--force`.
 - **It never prints save values.** Reports contain file paths, check
@@ -28,9 +31,13 @@ Godot project.
   from a config file.) Plain-text output also escapes control
   characters in paths, key names, and messages, so a crafted key
   cannot repaint the terminal or forge report lines.
-- **Binary formats are not supported.** Only text formats are read:
-  JSON, ConfigFile (`.cfg`), and text resources (`.tres`). Binary files
-  such as `.res` are reported as unsupported instead of crashing.
+- **Binary formats are mostly not supported.** Text formats are read:
+  JSON, ConfigFile (`.cfg`), and text resources (`.tres`). The one
+  exception is Godot 4 `FileAccess.store_var` frames, read
+  structurally by `check --input-format store-var` on explicitly
+  named files only (never auto-detected or directory-scanned).
+  Other binary files such as `.res` are reported as unsupported
+  instead of crashing.
   An explicitly named `.res` file (backup suffixes included) still
   gets bounded header diagnostics — container (`RSRC`/`RSCC`),
   engine and binary-format versions, and root type, or the `RSCC`
@@ -69,8 +76,10 @@ godot-save-doctor check save.json
 ```text
 godot-save-doctor check <path...> [options]
 godot-save-doctor migrate <file> [--rules FILE] [--to-version N] [--schema FILE] [--output FILE] [--force] [--input-format auto|json|config|tres] [--format text|json] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE]
+godot-save-doctor migrate-batch <path...> [--rules FILE] [--to-version N] [--schema FILE] [--expect-versions N,N,...] [--determinism-check] [--input-format auto|json|config|tres] [--format text|json] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N]
 godot-save-doctor triage <path...> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N] [--top N]
 godot-save-doctor report <path...> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N]
+godot-save-doctor cloud-check <local> <cloud> [--schema FILE] [--input-format auto|json|config|tres] [--format text|json|html] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--config FILE] [--exclude GLOB] [--include-hidden] [--max-files N] [--max-total-mb N]
 godot-save-doctor diff <old> <new> [--format text|json] [--show-values] [--ignore PATH] [--max-changes N] [--stat] [--exit-zero] [--input-format auto|json|config|tres] [--input-format-old auto|json|config|tres] [--input-format-new auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--strict-number-types] [--array-mode index|sequence] [--config FILE]
 godot-save-doctor init-schema [path] [--from FILE ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--infer-enums] [--unknown-keys warn|error|ignore]
 godot-save-doctor init-rules [path] [--from-diff OLD NEW ...] [--input-format auto|json|config|tres] [--max-file-mb N] [--project-root DIR] [--checksum auto|off] [--version-field PATH | --no-version] [--copy-values]
@@ -88,7 +97,7 @@ schema violations.
 | Option | Meaning |
 | --- | --- |
 | `--schema FILE` | Validate against a schema JSON file (see below) |
-| `--input-format auto\|json\|config\|tres` | Input format; `auto` (default) decides from the file extension after stripping a backup suffix (`.bak`, `.old`, `.tmp`, `.corrupt.bak`), so `save.json.bak` is read as JSON |
+| `--input-format auto\|json\|config\|tres\|store-var` | Input format; `auto` (default) decides from the file extension after stripping a backup suffix (`.bak`, `.old`, `.tmp`, `.corrupt.bak`), so `save.json.bak` is read as JSON. `store-var` (`check` only) reads Godot 4 `FileAccess.store_var` frames from explicitly named files; it is never auto-detected and directories are not scanned for it |
 | `--format text\|json\|github\|sarif\|html` | Output format (default `text`); `github` prints GitHub Actions annotations (`::error file=...,line=...,title=GSD...::...`), one per finding, for CI; `sarif` prints a pure SARIF 2.1.0 JSON report (ruleId = GSD code, summary in `runs[0].properties.summary`) for code-scanning upload; `html` prints a single-file HTML report (see below). Save values are never included |
 | `--fail-on error\|warning\|never` | Lowest severity that makes the exit code 1 (default `error`) |
 | `--max-file-mb N` | Flag files larger than `N` MB (default `16`; over the limit is a warning and parsing continues, but files over 64 MB are an error and are not parsed) |
@@ -134,6 +143,36 @@ summary (applied/skipped counts) and never save values; JSON adds a
 anything is written, and schema errors abort the write. Existing
 single-step rules files keep working unchanged.
 
+### `migrate-batch`
+
+Previews the same migration over many saves at once — named files
+and/or directories (scanned recursively, default `--max-files`
+1000) — and never writes anything: there is no `--output` option.
+Each file is previewed independently and reported with its format,
+version before/after, applied/skipped operation counts, and any
+findings; a file that does not parse, a version the rules do not
+cover, a failed operation, or a schema error marks only that file
+failed and the rest of the batch still runs. `--rules`,
+`--to-version`, and `--schema` work as in `migrate`, as do
+`--config` (keys: the common keys, `rules`, `schema`, `to_version`,
+and the directory-scan keys) and checksum sidecars (shown, never
+blocking). Exit code 0 only when every file previews cleanly, 1
+when any file fails, 2 for usage errors before any preview runs.
+Use it to check a new migration chain against a whole folder of
+player saves before shipping it.
+
+For a release fixture gate in CI, add `--expect-versions 1,2,3`
+(fail with exit code 1 unless at least one fixture save is present
+at each listed version; present/missing/unexpected versions and
+per-version counts are reported), `--determinism-check` (preview
+every file twice from a fresh read and fail if any result differs;
+the comparison fingerprint is internal and never printed), and
+`--schema` (per-file `schema_status` plus passed/failed/not-checked
+counts). JSON reports carry the same data under `summary.gate`;
+text output ends with `gate: PASS` or `gate: FAIL`. The config
+keys are `expect_versions` (a list of numbers) and
+`determinism_check` (true/false).
+
 ### `triage`
 
 Ranks several candidate files (for example `save.json`, `save.json.bak`,
@@ -173,6 +212,50 @@ shown. Nothing is modified or restored. Exit code matches `triage`:
 `triage`: `--schema`, `--format text|json|html`, the directory-scan
 options, and `--config` (keys: the common keys, `schema`, and the
 directory-scan keys).
+
+### `cloud-check`
+
+Diagnoses a local-vs-cloud save conflict — for example Steam Cloud
+asking which copy to keep — without syncing anything:
+
+```bash
+godot-save-doctor cloud-check saves-local/ saves-cloud-download/ --schema schema.json
+```
+
+Both arguments are folders, or both are single files; mixed, identical,
+or nested folders are usage errors (exit code 2). Folder contents are
+paired by relative path and **every** file is inventoried, including
+binary saves, screenshots, and checksum sidecars (hidden entries and
+`.godot`/`.git`/`.hg`/`.svn` below the root are skipped as in directory
+scanning; `--exclude`, `--include-hidden`, `--max-files` — default
+1000 pairs — and `--max-total-mb` apply, and a schema/config file inside
+a folder is excluded). Symlinks are recorded but never followed.
+
+Per pair the report shows presence (`identical`, `differs`,
+`local_only`, `cloud_only`), size, modified time, whether the contents
+hash-match (digests are compared internally and never printed),
+parse status, schema pass/fail with `--schema`, save version, checksum
+status, and error/warning counts. Unsupported files are hash-compared
+but not parsed. When both sides parse, changed-key-path counts
+(local -> cloud) are included, and the report warns what keeping each
+side would overwrite: whole-file loss for one-sided or unparseable
+pairs, otherwise the number of key paths that exist only on the other
+side plus those that differ. Save values are never printed.
+
+Each pair also gets a `safer_side` judgement (`local`, `cloud`,
+`either`, `unclear`) with its reasons, plus an overall side when every
+conflict leans the same way. It is evidence, not a verdict: a copy that
+parses with no errors (schema/checksum included) beats a newer corrupt
+one, but a higher version against a newer modified time, or a file that
+exists on one side only (it may have been deleted on purpose), is
+reported `unclear`. Modified times can be skewed by clock differences
+between machines. Paths differing only by letter case are flagged,
+because they collide on case-insensitive filesystems. Nothing is
+synced, uploaded, downloaded, deleted, or modified. Exit code is 0
+only when every pair is identical and neither side has error findings
+(identical corrupt copies still exit 1); any difference, one-sided
+file, or error exits 1. Options mirror `report`, including
+`--format text|json|html` and `--config`.
 
 ### `diff`
 
@@ -343,8 +426,8 @@ and `migrate` have no baseline, so triage verdicts are unaffected.
 
 ### HTML reports
 
-`check --format html`, `triage --format html`, and
-`report --format html` print one
+`check --format html`, `triage --format html`,
+`report --format html`, and `cloud-check --format html` print one
 self-contained HTML report to stdout; redirect it to a file to keep
 or share it:
 
@@ -352,6 +435,7 @@ or share it:
 godot-save-doctor check save.json save.json.bak --format html > report.html
 godot-save-doctor triage save.json save.json.bak --format html > report.html
 godot-save-doctor report saves/ --format html > report.html
+godot-save-doctor cloud-check saves-local/ saves-cloud/ --format html > report.html
 ```
 
 The report has no JavaScript and no external resources (inline CSS
@@ -366,7 +450,7 @@ usage error (exit code 2).
 
 ### Config file
 
-`check`, `migrate`, `triage`, `report`, and `diff` accept `--config FILE`, a JSON object
+`check`, `migrate`, `triage`, `report`, `cloud-check`, and `diff` accept `--config FILE`, a JSON object
 with settings so CI and support scripts do not repeat long option
 lists. Command-line options win over config values. Relative paths in
 the config resolve against the config file's folder, not the working
@@ -378,7 +462,7 @@ config file.
 
 Keys: common `input_format`, `format`, `checksum`, `max_file_mb`,
 `project_root`; `check` adds `schema`, `fail_on`, `baseline`;
-`triage` and `report` add `schema`; `migrate` adds `rules`, `schema`, `to_version` (so `--rules` may be
+`triage`, `report`, and `cloud-check` add `schema`; `migrate` adds `rules`, `schema`, `to_version` (so `--rules` may be
 omitted when the config provides it); `diff` adds
 `input_format_old`, `input_format_new`, `ignore` (list of paths),
 `max_changes`, `stat`, `exit_zero`, `strict_number_types`, and
@@ -386,7 +470,7 @@ omitted when the config provides it); `diff` adds
 the matching options. `init-config` prints a template with the common
 keys, or writes it to a path without overwriting an existing file.
 
-Directory-scan keys for `check`, `triage`, and `report`: `exclude` (list of
+Directory-scan keys for `check`, `triage`, `report`, and `cloud-check`: `exclude` (list of
 glob strings; a CLI `--exclude` replaces the config list),
 `include_hidden` (boolean), `max_files` (positive integer), and
 `max_total_mb` (positive number); `triage` adds `top` (integer,
@@ -477,13 +561,30 @@ names.
 
 | Code | Meaning |
 | --- | --- |
-| 0 | No findings at or above the `--fail-on` severity (for `triage`/`report`: at least one `viable` candidate/slot; for `diff`: no differences, or differences with `--exit-zero`; for `check --watch`: stopped with Ctrl-C) |
-| 1 | Findings at or above the `--fail-on` severity; for `triage`/`report`, no `viable` candidate/slot; for `migrate`, a version mismatch, a migration operation failure (`GSD027`), or a schema-validation abort before writing; for `diff`, differences found or a file that did not parse |
+| 0 | No findings at or above the `--fail-on` severity (for `triage`/`report`: at least one `viable` candidate/slot; for `diff`: no differences, or differences with `--exit-zero`; for `cloud-check`: every pair identical with no error findings; for `check --watch`: stopped with Ctrl-C) |
+| 1 | Findings at or above the `--fail-on` severity; for `triage`/`report`, no `viable` candidate/slot; for `migrate`, a version mismatch, a migration operation failure (`GSD027`), or a schema-validation abort before writing; for `diff`, differences found or a file that did not parse; for `cloud-check`, any differing or one-sided file, or error findings on either side |
 | 2 | Usage or I/O error, including a missing input file |
 
 ## What it checks
 
-Findings carry a check code (`GSD001`–`GSD041`, table below; at 0.4.2
+JSON saves written with Godot 4.4+ `JSON.from_native()` are recognised when the document root is a `{"type": ..., "args": [...]}` wrapper: Dictionary/Array wrappers become objects/arrays, Variant wrappers (for example `Vector2`) are validated for arg count and type and take part in schema `variant` checks and `diff` as Variant values, `s:`-prefixed strings lose the prefix, and non-string dictionary keys appear as their constructor text. Malformed wrappers are `GSD042` errors and objects are never instantiated. Plain JSON that merely has `type`/`args` fields is not rewritten, and `migrate --output` re-encodes the wrapper form.
+
+Godot 4 `FileAccess.store_var` saves are checked structurally with
+`check --input-format store-var`: each length-prefixed frame's Variant
+packet is decoded (Dictionary/Array become objects/arrays, math and
+packed values become Variant values for schema checks, several frames
+decode as a list), declared lengths and counts are verified against
+the bytes present, nesting is capped at 100 levels, and save values
+are never printed (non-string dictionary keys appear as type-only
+placeholders). Malformed frames or packets are `GSD043` errors.
+Object/Callable/Signal/RID content is reported as `GSD044`
+(warning): objects are never instantiated and identities, class
+names, and script paths are discarded unread. Godot 3 packets,
+`var_to_bytes` packets without the `store_var` length prefix, and
+encrypted/compressed wrappers are not read. Other commands do not
+accept `store-var` yet.
+
+Findings carry a check code (`GSD001`–`GSD044`, table below; at 0.5.0
 the table may still change) and a severity of `error`, `warning`, or
 `info`. Categories include:
 
@@ -549,12 +650,17 @@ Duplicate keys and sections are warnings, and the later value wins
 | `GSD039` | warning | `.tres` format/id style mismatch (e.g. string id or `uid` in `format=2`, integer id in `format=3`) |
 | `GSD040` | error | `.res` header malformed (bad magic, truncated, implausible string length, or `RSCC` size arithmetic mismatch) |
 | `GSD041` | warning | `.res` header beyond the known range (newer engine/binary format or unknown header flags) |
+| `GSD042` | error | malformed `JSON.from_native` wrapper (unknown type, wrong arg count/type, odd Dictionary args) |
+| `GSD043` | error | malformed `store_var` frame / Variant packet (truncated, unknown type/flags, count overrunning the frame, duplicate Dictionary key) |
+| `GSD044` | warning | `store_var` identity/object content present; not instantiated or inspected, identities not reported |
 
 With `--format json`, the report is a single JSON object:
 `{tool, version, command, files: [{path, format, ok,
 checksum: {status, sidecars: [{file, algorithm, status}]},
 findings: [{code, severity, message, line?, key?}], suppressed: [...],
-binary_resource?: {container, header_ok, ...}}],
+binary_resource?: {container, header_ok, ...},
+store_var?: {frames, root_types, values, packed_elements,
+identity_values}}],
 summary: {files, errors, warnings, infos, suppressed}}`.
 
 ## Schema format
@@ -755,8 +861,9 @@ this hook on untrusted filenames; use the GitHub Action above
 
 ## Limitations
 
-- Text formats only (JSON, ConfigFile `.cfg`, `.tres`). Binary saves
-  (`.res`, Godot's binary Variant serialization, encrypted saves) are
+- Text formats (JSON, ConfigFile `.cfg`, `.tres`), plus Godot 4
+  `store_var` frames in `check` only. Other binary saves (`.res`,
+  Godot 3 binary Variant packets, encrypted/compressed saves) are
   reported as unsupported; they are not parsed or converted. For an
   explicitly named `.res`, only the bounded header diagnostics
   above run; a sound header does not mean the body is intact.
