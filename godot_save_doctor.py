@@ -62,7 +62,7 @@ import tempfile
 import time
 from urllib.parse import quote
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 TOOL = "godot-save-doctor"
 
 MAX_DEPTH = 100

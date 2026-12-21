@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-21
+
+### Fixed
+
+- Version expectation in tests and a Spanish README wording
+  correction for the release fixture gate.
+
 ## [0.5.0] - 2026-12-20
 
 ### Added

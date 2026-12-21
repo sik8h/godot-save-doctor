@@ -150,7 +150,7 @@ class TestMeta(DoctorTestCase):
     def test_version(self):
         proc = run_cli("--version")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("0.4.2", proc.stdout)
+        self.assertIn("0.5.1", proc.stdout)
 
     def test_help_lists_commands(self):
         proc = run_cli("--help")
@@ -5918,7 +5918,7 @@ elif _mode == "replace":
         self.write_json("save.json", save)
         self.write_json("schema.json", SCHEMA)
         self.write_json("base.json", {
-            "tool": "godot-save-doctor", "version": "0.4.2",
+            "tool": "godot-save-doctor", "version": "0.5.1",
             "findings": [{"path": "Save.json", "code": "GSD022",
                           "key": "player.hp", "severity": "error"}]})
         proc = self.run_patched(

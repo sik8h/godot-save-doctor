@@ -529,7 +529,7 @@ Godot 4 `FileAccess.store_var` 저장은 `check --input-format store-var`로
 `store_var` 길이 접두사가 없는 `var_to_bytes` 패킷, 암호화·압축
 래퍼는 읽지 않습니다. 다른 명령은 아직 `store-var`를 받지 않습니다.
 
-발견 항목에는 검사 코드(`GSD001`~`GSD044`, 아래 표. 0.5.0이라 표는
+발견 항목에는 검사 코드(`GSD001`~`GSD044`, 아래 표. 0.5.1이라 표는
 바뀔 수 있음)와 심각도(`error`, `warning`, `info`)가 붙습니다. 범주는
 다음과 같습니다.
 

@@ -479,7 +479,7 @@ Godot 4 `FileAccess.store_var` 存档使用
 Godot 3 包、没有 `store_var` 长度前缀的 `var_to_bytes` 包以及
 加密/压缩包装器不会被读取。其他命令尚不接受 `store-var`。
 
-每条发现都带有检查代码（`GSD001`–`GSD044`，见下表；0.5.0 阶段
+每条发现都带有检查代码（`GSD001`–`GSD044`，见下表；0.5.1 阶段
 代码表仍可能变化）和严重程度（`error`、`warning` 或 `info`）。
 类别包括：
 

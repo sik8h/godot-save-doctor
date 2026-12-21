@@ -167,7 +167,7 @@ problemas, 1 si alguno falla y 2 para errores de uso antes de
 empezar. Úselo para comprobar una nueva cadena de migración contra
 toda una carpeta de partidas antes de publicarla.
 
-Como puerta de compatibilidad de fixtures en CI, añade
+Como puerta de fixtures de lanzamiento en CI, añade
 `--expect-versions 1,2,3` (falla con código de salida 1 salvo que
 haya al menos un fixture en cada versión listada; se informan las
 versiones presentes, ausentes e inesperadas y el conteo por
@@ -631,7 +631,7 @@ el prefijo de longitud de `store_var`, ni envoltorios cifrados o
 comprimidos. Otros comandos aún no aceptan `store-var`.
 
 Los hallazgos llevan un código de comprobación (`GSD001`–`GSD044`,
-tabla siguiente; en 0.5.0 la tabla aún puede cambiar) y una severidad
+tabla siguiente; en 0.5.1 la tabla aún puede cambiar) y una severidad
 `error`, `warning` o `info`. Las categorías incluyen:
 
 - Archivos vacíos, contenido binario / bytes NUL, UTF-8 no válido, un

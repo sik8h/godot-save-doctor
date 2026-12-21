@@ -584,7 +584,7 @@ names, and script paths are discarded unread. Godot 3 packets,
 encrypted/compressed wrappers are not read. Other commands do not
 accept `store-var` yet.
 
-Findings carry a check code (`GSD001`–`GSD044`, table below; at 0.5.0
+Findings carry a check code (`GSD001`–`GSD044`, table below; at 0.5.1
 the table may still change) and a severity of `error`, `warning`, or
 `info`. Categories include:
 
