@@ -2677,7 +2677,8 @@ class TestGithubFormat(DoctorTestCase):
         path = self.write("save.json", '{\n  "version": 2,\n  "coins": 15')
         proc = run_cli("check", "--format", "github", path)
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        self.assertIn("::error file=%s,line=" % path, proc.stdout)
+        self.assertIn("::error file=%s,line=" % str(path).replace(":", "%3A"),
+                      proc.stdout)
         self.assertIn(",title=GSD", proc.stdout)
         self.assertIn("summary: 1 file(s), 1 error(s)", proc.stdout)
 
@@ -2693,7 +2694,8 @@ class TestGithubFormat(DoctorTestCase):
         path = self.write("save.json", '{"version": 2, "version": 2}')
         proc = run_cli("check", "--format", "github", path)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("::warning file=%s" % path, proc.stdout)
+        self.assertIn("::warning file=%s" % str(path).replace(":", "%3A"),
+                      proc.stdout)
         proc = run_cli("check", "--format", "github",
                        "--fail-on", "warning", path)
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
@@ -3415,7 +3417,7 @@ class TestBaseline(DoctorTestCase):
         data = json.loads(base.read_text(encoding="utf-8"))
         self.assertEqual(data["tool"], "godot-save-doctor")
         self.assertEqual(data["findings"], [{
-            "path": str(save), "code": "GSD022", "key": "player.hp",
+            "path": save.as_posix(), "code": "GSD022", "key": "player.hp",
             "severity": "error"}])
         self.assertNotIn(self.SECRET, base.read_text(encoding="utf-8"))
         proc, report = self.check_json(
@@ -3457,7 +3459,7 @@ class TestBaseline(DoctorTestCase):
         save = self.write("dup.cfg", "[s]\nx=1\nx=2\nx=3\n")
         base = self.write_json("base.json", {
             "tool": "godot-save-doctor", "version": "0.1.0",
-            "findings": [{"path": str(save), "code": "GSD013",
+            "findings": [{"path": save.as_posix(), "code": "GSD013",
                           "key": "s.x", "severity": "warning"}]})
         proc, report = self.check_json(save, "--baseline", base)
         self.assertEqual(len(self.findings(report)), 1)
