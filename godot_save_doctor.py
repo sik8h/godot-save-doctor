@@ -889,7 +889,7 @@ _NON_DELIMITER_BYTES = bytes(
 # delimiter status is in doubt. The string-literal regex is the
 # fallback for escape-dense text where resolving these one by one
 # would cost more than removing every string at once.
-_ESCAPED_QUOTE_CANDIDATE_RE = re.compile(r'\\+"')
+_ESCAPED_QUOTE_CANDIDATE_RE = re.compile(r'(?<!\\)\\+"')
 _JSON_STRING_RE = re.compile(r'"(?:\\[\s\S]|[^"\\])*(?:"|\\?\Z)')
 
 
@@ -1744,7 +1744,7 @@ def _parse_header_attrs(rest):
         attrs[name] = parser.parse_value(0)
 
 
-_TRES_HEADER_RE = re.compile(r"^\[([A-Za-z_][A-Za-z0-9_]*)(?:\s+(.*?))?\]\s*$")
+_TRES_HEADER_RE = re.compile(r"^\[([A-Za-z_][A-Za-z0-9_]*)(?:\s+((?:\S.*?)?))?\]\s*$")
 _UID_RE = re.compile(r"^(uid://)?[a-z0-9_]+$")
 
 
@@ -4200,6 +4200,32 @@ def _replace_with_retry(src, dst):
             delay *= 2
 
 
+def _is_own_baseline(path):
+    """True for a baseline written by any version of this tool."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError, RecursionError):
+        return False
+    return (isinstance(data, dict) and data.get("tool") == TOOL
+            and isinstance(data.get("findings"), list))
+
+
+def check_baseline_target(path, force=False):
+    """Refuse to replace a file that is not an earlier baseline.
+
+    A mistyped path could name any save or project file; only a new
+    path, an empty file, or this tool's own baseline is written
+    without --force.
+    """
+    if force or not os.path.isfile(path) or os.path.getsize(path) == 0:
+        return
+    if not _is_own_baseline(path):
+        raise UsageError(
+            "file already exists and is not a baseline of this tool "
+            "(use --force to overwrite it): %s" % path)
+
+
 def write_baseline(path, results, protected_paths):
     """Atomically write active+suppressed findings as a baseline.
 
@@ -5135,6 +5161,7 @@ def _run_check(args, watch_run=None):
         if not os.path.isdir(parent):
             raise UsageError(
                 "baseline directory does not exist: %s" % parent)
+        check_baseline_target(args.write_baseline, args.force)
     results = []
     for path in input_paths:
         result = load_save(path, args.input_format, args.max_file_mb,
@@ -9021,7 +9048,7 @@ COMPLETION_OPTIONS = {
     "check": ("--config", "--schema", "--input-format", "--format",
               "--fail-on", "--max-file-mb", "--project-root",
               "--checksum", "--baseline", "--write-baseline",
-              "--exclude", "--include-hidden", "--max-files",
+              "--force", "--exclude", "--include-hidden", "--max-files",
               "--max-total-mb", "--watch", "--watch-interval",
               "--watch-max-runs", "--help", "-h"),
     "migrate": ("--config", "--rules", "--to-version", "--schema",
@@ -9646,6 +9673,10 @@ def build_parser():
                          help="record current findings to baseline FILE "
                               "(active+suppressed; exit code still "
                               "reflects active findings)")
+    p_check.add_argument("--force", action="store_true",
+                         help="let --write-baseline overwrite an "
+                              "existing file that is not a baseline "
+                              "(never an input file)")
     _add_scan_arguments(p_check, "check")
     p_check.add_argument(
         "--watch", action="store_true",

@@ -92,7 +92,8 @@ godot-save-doctor --help
 | `--checksum auto\|off` | 存在校验和附属文件（`<file>.sha256` / `<file>.md5`）时进行验证（默认 `auto`）；`migrate`、`triage`、`report`、`diff`、`init-schema` 与 `init-rules` 也有此选项 |
 | `--config FILE` | 从配置 JSON 文件读取设置（见下；`migrate`、`triage`、`report`、`diff` 也可用） |
 | `--baseline FILE` | 抑制基线 `FILE` 中记录的已知 finding（仅 `check`，见下） |
-| `--write-baseline FILE` | 将当前 finding 记录到基线 `FILE`（活跃+已抑制；退出码仍按活跃 finding） |
+| `--write-baseline FILE` | 将当前 finding 记录到基线 `FILE`（活跃+已抑制；退出码仍按活跃 finding；已有文件若不是基线，不加 `--force` 会被拒绝） |
+| `--force` | 允许 `--write-baseline` 覆盖并非本工具基线的已有文件（输入文件始终拒绝） |
 | `--exclude GLOB` | 扫描目录时排除与 `GLOB` 匹配的发现路径（可重复，`triage` 与 `report` 也有；见下文目录扫描） |
 | `--include-hidden` | 扫描目录时包含隐藏文件/目录（`triage` 与 `report` 也有） |
 | `--max-files N` | 处理的存档文件最大数量（默认 `check` 10000、`triage` 1000, `report` 100；超过为用法错误） |

@@ -107,7 +107,8 @@ Comprueba uno o más archivos de guardado en busca de corrupción y, con
 | `--checksum auto\|off` | Verificar los archivos de suma de comprobación (`<file>.sha256` / `<file>.md5`) si existen (por defecto `auto`); también en `migrate`, `triage`, `report`, `diff`, `init-schema` e `init-rules` |
 | `--config FILE` | Leer ajustes de un archivo JSON de configuración (ver abajo; también en `migrate`, `triage`, `report` y `diff`) |
 | `--baseline FILE` | Suprimir los hallazgos conocidos registrados en la línea base `FILE` (solo `check`; ver abajo) |
-| `--write-baseline FILE` | Registrar los hallazgos actuales en la línea base `FILE` (activos + suprimidos; el código de salida sigue reflejando los activos) |
+| `--write-baseline FILE` | Registrar los hallazgos actuales en la línea base `FILE` (activos + suprimidos; el código de salida sigue reflejando los activos; un archivo existente que no sea una línea base se rechaza salvo que se dé `--force`) |
+| `--force` | Permitir que `--write-baseline` sobrescriba un archivo existente que no sea una línea base de esta herramienta (un archivo de entrada siempre se rechaza) |
 | `--exclude GLOB` | Excluir rutas descubiertas que coincidan con `GLOB` al escanear directorios (repetible; también en `triage` y `report`; ver Escaneo de directorios) |
 | `--include-hidden` | Incluir archivos/directorios ocultos al escanear directorios (también en `triage` y `report`) |
 | `--max-files N` | Número máximo de archivos de guardado a procesar (por defecto `10000` en `check`, `1000` en `triage`, `100` en `report`; superarlo es un error de uso) |

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `check --write-baseline` refuses to overwrite an existing file that
+  is not a baseline of this tool (exit 2, file untouched); the new
+  `check --force` option overrides that. Input files are still always
+  refused, and regenerating a baseline works as before.
+- The GitHub Action uses `actions/setup-python@v7` (needs runner
+  2.327.1 or newer on self-hosted runners).
+
+### Fixed
+
+- Very long backslash runs in JSON and very long blank runs in `.tres`
+  section headers no longer take minutes to scan.
+- `SECURITY.md` names 0.5.x as the supported release.
+
+### Added
+
+- CI runs the tests on Linux and Windows with Python 3.9 and 3.13.
+
 ## [0.5.1] - 2026-12-21
 
 ### Fixed

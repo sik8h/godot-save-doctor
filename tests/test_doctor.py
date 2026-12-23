@@ -9,12 +9,12 @@ the implementation.
 import hashlib
 import json
 import os
-import select
 import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -110,7 +110,7 @@ inventory = ["potion", "key"]
 def run_cli(*args):
     return subprocess.run(
         [sys.executable, str(CLI), *[str(a) for a in args]],
-        capture_output=True, text=True, timeout=60,
+        capture_output=True, text=True, encoding="utf-8", timeout=60,
     )
 
 
@@ -2677,7 +2677,8 @@ class TestGithubFormat(DoctorTestCase):
         path = self.write("save.json", '{\n  "version": 2,\n  "coins": 15')
         proc = run_cli("check", "--format", "github", path)
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        self.assertIn("::error file=%s,line=" % path, proc.stdout)
+        self.assertIn("::error file=%s,line=" % str(path).replace(":", "%3A"),
+                      proc.stdout)
         self.assertIn(",title=GSD", proc.stdout)
         self.assertIn("summary: 1 file(s), 1 error(s)", proc.stdout)
 
@@ -2693,11 +2694,13 @@ class TestGithubFormat(DoctorTestCase):
         path = self.write("save.json", '{"version": 2, "version": 2}')
         proc = run_cli("check", "--format", "github", path)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("::warning file=%s" % path, proc.stdout)
+        self.assertIn("::warning file=%s" % str(path).replace(":", "%3A"),
+                      proc.stdout)
         proc = run_cli("check", "--format", "github",
                        "--fail-on", "warning", path)
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
 
+    @unittest.skipIf(os.name == "nt", "Windows cannot create these names")
     def test_annotation_escapes_path_and_hides_values(self):
         secret = "SECRET-TOKEN-9f27-do-not-print"
         save = dict(VALID_SAVE)
@@ -2716,6 +2719,7 @@ class TestGithubFormat(DoctorTestCase):
         proc = run_cli("triage", "--format", "github", path)
         self.assertEqual(proc.returncode, 2)
 
+    @unittest.skipIf(os.name == "nt", "Windows cannot create these names")
     def test_annotation_escapes_control_and_bidi_characters(self):
         # Regression: ESC/bidi/U+2028/U+0085 in a key (and path)
         # reached CI logs raw; only CR/LF were percent-encoded.
@@ -2848,7 +2852,8 @@ class TestSarifFormat(DoctorTestCase):
         path = self.write("save.json", '{"version": 2,')
         proc = subprocess.run(
             [sys.executable, str(CLI), "check", "--format", "sarif",
-             str(path)], capture_output=True, text=True, timeout=60,
+             str(path)],
+            capture_output=True, text=True, encoding="utf-8", timeout=60,
             cwd=str(self.dir))
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         report = json.loads(proc.stdout)
@@ -2926,6 +2931,8 @@ class TestCompletion(DoctorTestCase):
         self.assertEqual(proc.returncode, 2)
 
     def bash_complete(self, words, cword, cwd=None):
+        if os.name == "nt":
+            self.skipTest("bash on Windows may be the WSL launcher")
         proc = run_cli("completion", "bash")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         script = self.write("completion.bash", proc.stdout)
@@ -2937,7 +2944,8 @@ class TestCompletion(DoctorTestCase):
             done = subprocess.run(
                 ["bash", "-c", driver, "bash", str(script),
                  str(cword)] + words,
-                capture_output=True, text=True, cwd=cwd, timeout=30)
+                capture_output=True, text=True, encoding="utf-8",
+                cwd=cwd, timeout=30)
         except FileNotFoundError:
             self.skipTest("bash not available")
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -3014,7 +3022,7 @@ class TestCompletion(DoctorTestCase):
             done = subprocess.run(
                 ["zsh", "-f", "-c",
                  'source "$1"; echo sourced=$?', "zsh", str(script)],
-                capture_output=True, text=True, timeout=30)
+                capture_output=True, text=True, encoding="utf-8", timeout=30)
         except FileNotFoundError:
             self.skipTest("zsh not available")
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -3028,7 +3036,7 @@ class TestCompletion(DoctorTestCase):
              'compinit -u -C -d "$2"; source "$1"; '
              'print "comps=${_comps[godot-save-doctor]}"',
              "zsh", str(script), str(dump)],
-            capture_output=True, text=True, timeout=60)
+            capture_output=True, text=True, encoding="utf-8", timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("comps=_godot_save_doctor", done.stdout)
 
@@ -3232,6 +3240,7 @@ class TestHtmlFormat(DoctorTestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("GSD007", proc.stdout)
 
+    @unittest.skipIf(os.name == "nt", "Windows cannot create these names")
     def test_xss_in_filename_and_key_is_escaped(self):
         path = self.write_json("<script>alert(1)</script>.json",
                                {"version": 2})
@@ -3243,6 +3252,7 @@ class TestHtmlFormat(DoctorTestCase):
         self.assertNotIn("<script>key", proc.stdout)
         self.assertIn("&lt;script&gt;", proc.stdout)
 
+    @unittest.skipIf(os.name == "nt", "Windows cannot create these names")
     def test_control_and_bidi_characters_are_visible_escapes(self):
         # Regression: ESC/bidi/U+2028/U+0085 in a key or filename
         # were emitted raw into HTML, where a bidi override can
@@ -3379,7 +3389,8 @@ class TestBaseline(DoctorTestCase):
     def run_cwd(self, *args):
         return subprocess.run(
             [sys.executable, str(CLI), *[str(a) for a in args]],
-            capture_output=True, text=True, timeout=60, cwd=self.dir)
+            capture_output=True, text=True, encoding="utf-8",
+            timeout=60, cwd=self.dir)
 
     def bad_save(self, name="save.json", hp=-1):
         save = json.loads(json.dumps(VALID_SAVE))
@@ -3406,7 +3417,7 @@ class TestBaseline(DoctorTestCase):
         data = json.loads(base.read_text(encoding="utf-8"))
         self.assertEqual(data["tool"], "godot-save-doctor")
         self.assertEqual(data["findings"], [{
-            "path": str(save), "code": "GSD022", "key": "player.hp",
+            "path": save.as_posix(), "code": "GSD022", "key": "player.hp",
             "severity": "error"}])
         self.assertNotIn(self.SECRET, base.read_text(encoding="utf-8"))
         proc, report = self.check_json(
@@ -3448,7 +3459,7 @@ class TestBaseline(DoctorTestCase):
         save = self.write("dup.cfg", "[s]\nx=1\nx=2\nx=3\n")
         base = self.write_json("base.json", {
             "tool": "godot-save-doctor", "version": "0.1.0",
-            "findings": [{"path": str(save), "code": "GSD013",
+            "findings": [{"path": save.as_posix(), "code": "GSD013",
                           "key": "s.x", "severity": "warning"}]})
         proc, report = self.check_json(save, "--baseline", base)
         self.assertEqual(len(self.findings(report)), 1)
@@ -3511,6 +3522,43 @@ class TestBaseline(DoctorTestCase):
         for base in cases:
             proc = run_cli("check", save, "--baseline", base)
             self.assertEqual(proc.returncode, 2, (base, proc.stdout))
+
+    def test_write_baseline_refuses_foreign_file(self):
+        save, schema = self.bad_save(), self.schema_file()
+        for content in ("notes", "[]", '{"tool": "other", "findings": []}',
+                        '{"tool": "godot-save-doctor", "files": []}'):
+            with self.subTest(content=content):
+                other = self.write("other.json", content)
+                before = other.read_bytes()
+                proc, _ = self.write_baseline(save, schema, other.name)
+                self.assertEqual(proc.returncode, 2, proc.stdout)
+                self.assertIn("--force", proc.stderr)
+                self.assertEqual(other.read_bytes(), before)
+                proc = run_cli("check", save, "--schema", schema,
+                               "--write-baseline", other, "--force")
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertTrue(json.loads(other.read_text(
+                    encoding="utf-8"))["findings"])
+
+    def test_write_baseline_regenerates_own_and_empty_file(self):
+        save, schema = self.bad_save(), self.schema_file()
+        base = self.write("base.json", "")
+        for _ in range(2):
+            proc, _ = self.write_baseline(save, schema)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+        data = json.loads(base.read_text(encoding="utf-8"))
+        data["version"] = "0.1.0"
+        base.write_text(json.dumps(data), encoding="utf-8")
+        proc, _ = self.write_baseline(save, schema)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+
+    def test_force_never_overwrites_an_input(self):
+        save, schema = self.bad_save(), self.schema_file()
+        before = save.read_bytes()
+        proc = run_cli("check", save, "--schema", schema,
+                       "--write-baseline", save, "--force")
+        self.assertEqual(proc.returncode, 2, proc.stdout)
+        self.assertEqual(save.read_bytes(), before)
 
     def test_write_baseline_refuses_input_schema_and_hardlink(self):
         save, schema = self.bad_save(), self.schema_file()
@@ -5014,6 +5062,7 @@ class TestReport(DoctorTestCase):
         self.assertEqual(hashlib.sha256(a.read_bytes()).hexdigest(),
                          before)
 
+    @unittest.skipIf(os.name == "nt", "Windows cannot create these names")
     def test_html_report(self):
         a = self.write_json("slot<script>.json", VALID_SAVE)
         b = self.write_json("slot2.json", dict(VALID_SAVE, coins=1))
@@ -5581,6 +5630,7 @@ class TestCloudCheck(DoctorTestCase):
                        self.dir / "cloud", "--config", bad)
         self.assertEqual(proc.returncode, 2)
 
+    @unittest.skipIf(os.name == "nt", "Windows cannot create these names")
     def test_html_and_completion(self):
         self.write_json("local/save<script>.json", VALID_SAVE)
         self.write_json("cloud/save<script>.json",
@@ -5612,38 +5662,61 @@ class TestWatch(DoctorTestCase):
         proc = subprocess.Popen(
             [sys.executable, str(CLI), "check",
              *[str(a) for a in args]],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        proc._watch_buf = b""
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        # One reader thread per pipe: select() does not work on
+        # pipes on Windows.
+        proc._watch_streams = []
+        for pipe in (proc.stdout, proc.stderr):
+            buf = bytearray()
+            reader = threading.Thread(
+                target=self._pump, args=(pipe, buf), daemon=True)
+            reader.start()
+            proc._watch_streams.append((buf, reader))
+        self.addCleanup(self._stop, proc)
         return proc
 
+    @staticmethod
+    def _pump(pipe, buf):
+        while True:
+            chunk = os.read(pipe.fileno(), 4096)
+            if not chunk:
+                break
+            buf += chunk
+
+    @staticmethod
+    def _stop(proc):
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for _buf, reader in proc._watch_streams:
+            reader.join(10)
+        proc.stdout.close()
+        proc.stderr.close()
+
     def read_until(self, proc, needle, timeout=30):
-        # Read raw chunks (select + buffered readline can strand
-        # lines in the wrapper buffer).  Waiting for the first
-        # summary line, instead of sleeping a fixed time, keeps
-        # the modify-after-start steps race-free on slow machines.
+        # Waiting for the first summary line, instead of sleeping a
+        # fixed time, keeps the modify-after-start steps race-free
+        # on slow machines.
+        buf, reader = proc._watch_streams[0]
         deadline = time.time() + timeout
-        while needle.encode() not in proc._watch_buf:
+        while needle.encode() not in bytes(buf) and reader.is_alive():
             if time.time() > deadline:
-                proc.kill()
                 raise AssertionError(
                     "timed out waiting for %r; got %r"
-                    % (needle, proc._watch_buf))
-            ready, _, _ = select.select([proc.stdout], [], [], 0.5)
-            if ready:
-                chunk = os.read(proc.stdout.fileno(), 4096)
-                if not chunk:
-                    break
-                proc._watch_buf += chunk
-        return proc._watch_buf.decode("utf-8", "replace")
+                    % (needle, bytes(buf)))
+            time.sleep(0.01)
+        return bytes(buf).decode("utf-8", "replace")
 
     def finish(self, proc, timeout=30):
         try:
-            rest, err = proc.communicate(timeout=timeout)
+            proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            proc.kill()
             raise AssertionError("watch process did not exit")
-        out = proc._watch_buf.decode("utf-8", "replace") + rest
-        return proc.returncode, out, err
+        texts = []
+        for buf, reader in proc._watch_streams:
+            reader.join(10)
+            texts.append(bytes(buf).decode("utf-8", "replace"))
+        return (proc.returncode, *texts)
 
     def test_max_runs_one_valid_and_corrupt(self):
         good = self.write_json("save.json", VALID_SAVE)
@@ -5710,6 +5783,7 @@ class TestWatch(DoctorTestCase):
         self.assertIn("watch: error:", err)
         self.assertEqual(out.count("watch: run"), 2)
 
+    @unittest.skipIf(os.name == "nt", "SIGINT cannot be sent on Windows")
     def test_ctrl_c_exits_zero(self):
         save = self.write_json("save.json", VALID_SAVE)
         proc = self.start_watch(save, "--watch", "--watch-interval",
@@ -5861,7 +5935,7 @@ elif _mode == "replace":
         env.update(extra_env or {})
         return subprocess.run(
             [sys.executable, str(CLI), *[str(a) for a in args]],
-            capture_output=True, text=True, timeout=60,
+            capture_output=True, text=True, encoding="utf-8", timeout=60,
             cwd=cwd, env=env)
 
     def names(self, report):
@@ -6117,6 +6191,21 @@ class TestMigrateBatch(DoctorTestCase):
             proc = run_cli("completion", shell)
             self.assertIn("expect-versions", proc.stdout)
             self.assertIn("determinism-check", proc.stdout)
+
+
+class TestLinearTimeParsing(DoctorTestCase):
+    """Long runs that made a regex rescan the text from every
+    position; run_cli would time out."""
+
+    def test_long_runs(self):
+        self.write("slashes.json", '{"a":"\\"' + "\\" * 1000000)
+        self.write("blanks.tres",
+                   "[gd_resource format=3]\n\n[resource" + " " * 1000000
+                   + "x\nhp = 1\n")
+        for name in ("slashes.json", "blanks.tres"):
+            with self.subTest(name=name):
+                proc = run_cli("check", self.dir / name)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
 
 
 if __name__ == "__main__":
