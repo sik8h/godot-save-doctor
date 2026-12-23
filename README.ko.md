@@ -100,7 +100,8 @@ godot-save-doctor --help
 | `--checksum auto\|off` | 체크섬 사이드카(`<파일>.sha256` / `<파일>.md5`)가 있으면 검증 (기본값 `auto`). `migrate`·`triage`·`report`·`diff`·`init-schema`·`init-rules`에도 있음 |
 | `--config FILE` | 설정 JSON 파일에서 설정 읽기 (아래 참조, `migrate`·`triage`·`report`·`diff`도 가능) |
 | `--baseline FILE` | 기준선 `FILE`에 기록된 알려진 finding 억제 (`check` 전용, 아래 참조) |
-| `--write-baseline FILE` | 현재 finding을 기준선 `FILE`에 기록 (활성+억제, 종료코드는 활성 finding 기준 유지) |
+| `--write-baseline FILE` | 현재 finding을 기준선 `FILE`에 기록 (활성+억제, 종료코드는 활성 finding 기준 유지; 기준선이 아닌 기존 파일은 `--force` 없이는 거부) |
+| `--force` | `--write-baseline`이 이 도구의 기준선이 아닌 기존 파일을 덮어쓰도록 허용 (입력 파일은 항상 거부) |
 | `--exclude GLOB` | 디렉터리 스캔 시 `GLOB`에 맞는 발견 경로 제외 (반복 지정 가능, `triage`·`report`에도 있음, 아래 디렉터리 스캔 참조) |
 | `--include-hidden` | 디렉터리 스캔 시 숨김 파일·디렉터리 포함 (`triage`·`report`에도 있음) |
 | `--max-files N` | 처리할 저장 파일 최대 개수 (기본값 `check` 10000, `triage` 1000, `report` 100, 초과 시 사용법 오류) |

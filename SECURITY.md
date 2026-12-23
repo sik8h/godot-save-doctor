@@ -7,7 +7,7 @@ backports to older versions; please upgrade before reporting.
 
 | Version | Supported |
 |---|---|
-| Latest release (currently 0.4.x) | Yes |
+| Latest release (currently 0.5.x) | Yes |
 | Older releases | No |
 
 ## Reporting a vulnerability

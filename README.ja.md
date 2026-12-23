@@ -100,7 +100,8 @@ godot-save-doctor --help
 | `--checksum auto\|off` | チェックサムサイドカー（`<file>.sha256` / `<file>.md5`）があれば検証（デフォルト `auto`）。`migrate`・`triage`・`report`・`diff`・`init-schema`・`init-rules` にもあります |
 | `--config FILE` | 設定 JSON ファイルから設定を読む（下記参照。`migrate`・`triage`・`report`・`diff` でも可） |
 | `--baseline FILE` | ベースライン `FILE` に記録された既知の指摘を抑制（`check` 専用、下記参照） |
-| `--write-baseline FILE` | 現在の指摘をベースライン `FILE` に記録（有効＋抑制済み、終了コードは有効な指摘基準のまま） |
+| `--write-baseline FILE` | 現在の指摘をベースライン `FILE` に記録（有効＋抑制済み、終了コードは有効な指摘基準のまま、ベースラインではない既存ファイルは `--force` なしでは拒否） |
+| `--force` | `--write-baseline` がこのツールのベースラインではない既存ファイルを上書きすることを許可（入力ファイルは常に拒否） |
 | `--exclude GLOB` | ディレクトリスキャン時に `GLOB` に一致する発見パスを除外（繰り返し可、`triage`・`report` にもあります。下記ディレクトリスキャン参照） |
 | `--include-hidden` | ディレクトリスキャン時に隠しファイル／ディレクトリを含める（`triage`・`report` にもあります） |
 | `--max-files N` | 処理するセーブファイルの最大数（デフォルト `check` 10000、`triage` 1000, `report` 100。超過は使用法エラー） |

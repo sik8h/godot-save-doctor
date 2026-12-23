@@ -105,7 +105,8 @@ schema violations.
 | `--checksum auto\|off` | Verify checksum sidecars (`<file>.sha256` / `<file>.md5`) when present (default `auto`); also available on `migrate`, `triage`, `report`, `diff`, `init-schema`, and `init-rules` |
 | `--config FILE` | Read settings from a config JSON file (see below; also on `migrate`, `triage`, `report`, and `diff`) |
 | `--baseline FILE` | Suppress known findings recorded in baseline `FILE` (`check` only; see below) |
-| `--write-baseline FILE` | Record current findings to baseline `FILE` (active + suppressed; exit code still reflects active findings) |
+| `--write-baseline FILE` | Record current findings to baseline `FILE` (active + suppressed; exit code still reflects active findings; existing file that is not a baseline is refused unless `--force` is given) |
+| `--force` | Let `--write-baseline` overwrite an existing file that is not a baseline of this tool (an input file is always refused) |
 | `--exclude GLOB` | Exclude discovered paths matching `GLOB` when scanning directories (repeatable; also on `triage` and `report`; see Directory scanning) |
 | `--include-hidden` | Include hidden files/directories when scanning directories (also on `triage` and `report`) |
 | `--max-files N` | Maximum save files to process (default `10000` for `check`, `1000` for `triage`, `100` for `report`; exceeding it is a usage error) |
